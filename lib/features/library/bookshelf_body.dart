@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/theme/app_theme.dart';
@@ -45,30 +46,32 @@ class BookshelfBody extends ConsumerWidget {
     BuildContext context,
     WidgetRef ref,
   ) async {
-    final ctrl = TextEditingController();
-    final created = await showDialog<String>(
+    final created = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新建收藏夹'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: '输入收藏夹名称，如“必读经典”'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('ctrl');
+        return AlertDialog(
+          title: const Text('新建收藏夹'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: '输入收藏夹名称，如“必读经典”'),
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('创建'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('创建'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (created != null && created.isNotEmpty) {
+
+    if (context.mounted && created != null && created.isNotEmpty) {
       await ref.read(libraryProvider.notifier).createCollection(created);
     }
   }

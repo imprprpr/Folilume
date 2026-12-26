@@ -82,6 +82,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
     bool favorite = false;
     if (askCollection) {
       final picked = await showPickCollectionDialog(context, ref);
+      if (!mounted) return;
       if (picked == null) return;
       targetCollections = picked;
       favorite = true;

@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
 import 'book_source_detail_screen.dart';
 import 'discover_providers.dart';
@@ -41,61 +42,68 @@ class _BookSourceManagerSheetState
   }
 
   Future<void> _promptCreateParentGroup() async {
-    final ctrl = TextEditingController();
-    final name = await showDialog<String>(
+    final name = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新建父书源'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: '输入自定义父书源名称（如：漫画库 / 轻小说）',
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('ctrl');
+        return AlertDialog(
+          title: const Text('新建父书源'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: '输入自定义父书源名称（如：漫画库 / 轻小说）',
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('创建'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('创建'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (name != null && name.isNotEmpty) {
+
+    if (mounted && name != null && name.isNotEmpty) {
       await ref.read(parentGroupsProvider.notifier).ensureGroup(name);
     }
   }
 
   Future<void> _promptRenameParentGroup(String oldName) async {
-    final ctrl = TextEditingController(text: oldName);
-    final nextName = await showDialog<String>(
+    final nextName = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名父书源'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '新的父书源名称'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('ctrl', text: oldName);
+        return AlertDialog(
+          title: const Text('重命名父书源'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '新的父书源名称'),
           ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (nextName != null && nextName.isNotEmpty && nextName != oldName) {
+
+    if (mounted &&
+        nextName != null &&
+        nextName.isNotEmpty &&
+        nextName != oldName) {
       await ref
           .read(bookSourcesProvider.notifier)
           .renameParentGroup(oldName, nextName);
@@ -131,7 +139,7 @@ class _BookSourceManagerSheetState
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true) return;
     final removed = await ref
         .read(bookSourcesProvider.notifier)
         .removeParentGroup(groupName);
@@ -165,7 +173,7 @@ class _BookSourceManagerSheetState
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (!mounted || confirmed != true) return;
     final removed = await ref
         .read(bookSourcesProvider.notifier)
         .removeSources(Set<String>.from(_selectedIds));

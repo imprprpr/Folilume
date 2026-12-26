@@ -394,7 +394,9 @@ class BookGridCard extends StatelessWidget {
                       ),
                     ),
                   );
-                  if (result != null) onUpdateCollections(result);
+                  if (context.mounted && result != null) {
+                    onUpdateCollections(result);
+                  }
                 },
               ),
               ListTile(

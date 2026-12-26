@@ -1,7 +1,10 @@
 import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
 import 'discover_providers.dart';
@@ -24,9 +27,9 @@ class _BookSourceDetailScreenState
 
   BookSource? _currentSource(List<BookSource> list) {
     return list.cast<BookSource?>().firstWhere(
-          (s) => s?.id == widget.sourceId,
-          orElse: () => null,
-        );
+      (s) => s?.id == widget.sourceId,
+      orElse: () => null,
+    );
   }
 
   Future<void> _editParentGroup(BookSource source) async {
@@ -34,56 +37,61 @@ class _BookSourceDetailScreenState
       ...ref.read(parentGroupsProvider),
       ...ref.read(bookSourcesProvider).map((s) => s.effectiveParentGroup),
     }.toList();
-    final ctrl = TextEditingController(text: source.effectiveParentGroup);
 
-    final picked = await showDialog<String>(
+    final picked = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('修改所属父书源'),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: '父书源名称（可输入新名称自动创建）',
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller(
+          'ctrl',
+          text: source.effectiveParentGroup,
+        );
+        return AlertDialog(
+          title: const Text('修改所属父书源'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '父书源名称（可输入新名称自动创建）',
+                  ),
                 ),
-              ),
-              if (existingGroups.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final g in existingGroups)
-                      ActionChip(
-                        label: Text(g),
-                        onPressed: () => ctrl.text = g,
-                      ),
-                  ],
-                ),
+                if (existingGroups.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final g in existingGroups)
+                        ActionChip(
+                          label: Text(g),
+                          onPressed: () => ctrl.text = g,
+                        ),
+                    ],
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (picked != null && picked.isNotEmpty) {
+
+    if (mounted && picked != null && picked.isNotEmpty) {
       await ref
           .read(bookSourcesProvider.notifier)
           .updateSource(source.copyWith(parentGroup: picked));
@@ -91,53 +99,55 @@ class _BookSourceDetailScreenState
   }
 
   Future<void> _editUserAgent(BookSource source) async {
-    final ctrl = TextEditingController(text: source.userAgent);
-    final result = await showDialog<String>(
+    final result = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('UserAgent 标识'),
-        content: SizedBox(
-          width: 440,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '留空则使用默认标识：${BookSource.defaultUserAgent}',
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: ctrl,
-                maxLines: 3,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  hintText: '输入自定义 User-Agent…',
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('ctrl', text: source.userAgent);
+        return AlertDialog(
+          title: const Text('UserAgent 标识'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '留空则使用默认标识：${BookSource.defaultUserAgent}',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctrl,
+                  maxLines: 3,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    hintText: '输入自定义 User-Agent…',
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, ''),
-            child: const Text('恢复默认'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, ''),
+              child: const Text('恢复默认'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (result != null) {
+
+    if (mounted && result != null) {
       await ref
           .read(bookSourcesProvider.notifier)
           .updateSource(source.copyWith(userAgent: result));
@@ -145,61 +155,71 @@ class _BookSourceDetailScreenState
   }
 
   Future<void> _editDomainAndUrls(BookSource source) async {
-    final nameCtrl = TextEditingController(text: source.name);
-    final baseCtrl = TextEditingController(text: source.baseUrl);
-    final searchCtrl = TextEditingController(text: source.searchUrlTemplate);
-
-    final saved = await showDialog<bool>(
+    final saved = await showInputDialog<(String, String, String)>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('书源域名与接口地址'),
-        content: SizedBox(
-          width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(labelText: '书源名称'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: baseCtrl,
-                decoration: const InputDecoration(
-                  labelText: '书源地址 / 域名 (Base URL)',
-                  hintText: 'https://example.org/opds',
+      builder: (ctx, dialogRef, fields) {
+        final nameCtrl = fields.controller('nameCtrl', text: source.name);
+        final baseCtrl = fields.controller('baseCtrl', text: source.baseUrl);
+        final searchCtrl = fields.controller(
+          'searchCtrl',
+          text: source.searchUrlTemplate,
+        );
+        return AlertDialog(
+          title: const Text('书源域名与接口地址'),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: '书源名称'),
                 ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: searchCtrl,
-                decoration: const InputDecoration(
-                  labelText: '搜索 URL 模板（含 {query}）',
-                  hintText: 'https://example.org/opds/search?q={query}',
+                const SizedBox(height: 10),
+                TextField(
+                  controller: baseCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '书源地址 / 域名 (Base URL)',
+                    hintText: 'https://example.org/opds',
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 10),
+                TextField(
+                  controller: searchCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '搜索 URL 模板（含 {query}）',
+                    hintText: 'https://example.org/opds/search?q={query}',
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, (
+                nameCtrl.text.trim(),
+                baseCtrl.text.trim(),
+                searchCtrl.text.trim(),
+              )),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
 
-    if (saved == true) {
-      final newBase = baseCtrl.text.trim();
-      final newName = nameCtrl.text.trim();
-      final newSearch = searchCtrl.text.trim();
+    if (mounted && saved != null) {
+      final newBase = saved.$2;
+      final newName = saved.$1;
+      final newSearch = saved.$3;
       if (newBase.isNotEmpty) {
-        await ref.read(bookSourcesProvider.notifier).updateSource(
+        await ref
+            .read(bookSourcesProvider.notifier)
+            .updateSource(
               source.copyWith(
                 name: newName.isEmpty ? source.name : newName,
                 baseUrl: newBase,
@@ -208,186 +228,191 @@ class _BookSourceDetailScreenState
             );
       }
     }
-    nameCtrl.dispose();
-    baseCtrl.dispose();
-    searchCtrl.dispose();
   }
 
   Future<void> _editRuleJson(BookSource source) async {
-    final ctrl = TextEditingController(text: source.ruleJson);
-    final result = await showDialog<String>(
+    final result = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('JS/Jsoup 漫画书源规则'),
-        content: SizedBox(
-          width: 620,
-          height: 500,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '支持 Legado 格式：searchUrl / ruleSearch / ruleBookInfo / ruleToc / ruleContent，规则内可使用 @js: 与 org.jsoup.Jsoup。',
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                      height: 1.4,
-                    ),
-              ),
-              const SizedBox(height: 10),
-              Expanded(
-                child: TextField(
-                  controller: ctrl,
-                  maxLines: null,
-                  expands: true,
-                  textAlignVertical: TextAlignVertical.top,
-                  style: const TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 12.5,
-                  ),
-                  decoration: const InputDecoration(
-                    border: OutlineInputBorder(),
-                    hintText:
-                        '{ "bookSourceName": "...", "bookSourceUrl": "...", "ruleSearch": { ... } }',
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('ctrl', text: source.ruleJson);
+        return AlertDialog(
+          title: const Text('JS/Jsoup 漫画书源规则'),
+          content: SizedBox(
+            width: 620,
+            height: 500,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '支持 Legado 格式：searchUrl / ruleSearch / ruleBookInfo / ruleToc / ruleContent，规则内可使用 @js: 与 org.jsoup.Jsoup。',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    height: 1.4,
                   ),
                 ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final text = ctrl.text.trim();
-              try {
-                final decoded = jsonDecode(text);
-                if (decoded is! Map) {
-                  throw const FormatException('规则必须为 JSON 对象');
-                }
-              } catch (e) {
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  SnackBar(
-                    behavior: SnackBarBehavior.floating,
-                    content: Text('规则 JSON 无效：$e'),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: TextField(
+                    controller: ctrl,
+                    maxLines: null,
+                    expands: true,
+                    textAlignVertical: TextAlignVertical.top,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 12.5,
+                    ),
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      hintText: '{ "bookSourceName": "...", "bookSourceUrl": "...", "ruleSearch": { ... } }',
+                    ),
                   ),
-                );
-                return;
-              }
-              Navigator.pop(ctx, text);
-            },
-            child: const Text('保存'),
+                ),
+              ],
+            ),
           ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final text = ctrl.text.trim();
+                try {
+                  final decoded = jsonDecode(text);
+                  if (decoded is! Map) {
+                    throw const FormatException('规则必须为 JSON 对象');
+                  }
+                } catch (e) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(
+                      behavior: SnackBarBehavior.floating,
+                      content: Text('规则 JSON 无效：$e'),
+                    ),
+                  );
+                  return;
+                }
+                Navigator.pop(ctx, text);
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (result != null) {
-      await ref.read(bookSourcesProvider.notifier).updateSource(
-            source.copyWith(ruleJson: result),
-          );
+
+    if (mounted && result != null) {
+      await ref
+          .read(bookSourcesProvider.notifier)
+          .updateSource(source.copyWith(ruleJson: result));
     }
   }
 
   Future<void> _editBasicAuth(BookSource source) async {
-    final userCtrl = TextEditingController(text: source.authUsername);
-    final passCtrl = TextEditingController(text: source.authPassword);
-
-    final saved = await showDialog<bool>(
+    final saved = await showInputDialog<(String, String)>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('HTTP Basic Auth 认证'),
-        content: SizedBox(
-          width: 400,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '用于登录自建 Komga、Calibre-Web 等需要账号密码的 OPDS 书库。',
-                style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: userCtrl,
-                decoration: const InputDecoration(labelText: '用户名 / 邮箱'),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: passCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: '密码'),
-              ),
-            ],
+      builder: (ctx, dialogRef, fields) {
+        final userCtrl = fields.controller(
+          'userCtrl',
+          text: source.authUsername,
+        );
+        final passCtrl = fields.controller(
+          'passCtrl',
+          text: source.authPassword,
+        );
+        return AlertDialog(
+          title: const Text('HTTP Basic Auth 认证'),
+          content: SizedBox(
+            width: 400,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '用于登录自建 Komga、Calibre-Web 等需要账号密码的 OPDS 书库。',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(labelText: '用户名 / 邮箱'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: passCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(labelText: '密码'),
+                ),
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              userCtrl.clear();
-              passCtrl.clear();
-              Navigator.pop(ctx, true);
-            },
-            child: const Text('清空认证'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                userCtrl.clear();
+                passCtrl.clear();
+                Navigator.pop(ctx, (userCtrl.text.trim(), passCtrl.text));
+              },
+              child: const Text('清空认证'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.pop(ctx, (userCtrl.text.trim(), passCtrl.text)),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
 
-    if (saved == true) {
-      await ref.read(bookSourcesProvider.notifier).updateSource(
-            source.copyWith(
-              authUsername: userCtrl.text.trim(),
-              authPassword: passCtrl.text,
-            ),
+    if (mounted && saved != null) {
+      await ref
+          .read(bookSourcesProvider.notifier)
+          .updateSource(
+            source.copyWith(authUsername: saved.$1, authPassword: saved.$2),
           );
     }
-    userCtrl.dispose();
-    passCtrl.dispose();
   }
 
   Future<void> _editCookies(BookSource source) async {
-    final ctrl = TextEditingController(text: source.cookieHeader);
-    final result = await showDialog<String>(
+    final result = await showInputDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('自定义 Cookies'),
-        content: SizedBox(
-          width: 440,
-          child: TextField(
-            controller: ctrl,
-            maxLines: 3,
-            decoration: const InputDecoration(
-              hintText: '可选：key1=value1; key2=value2',
-              border: OutlineInputBorder(),
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('ctrl', text: source.cookieHeader);
+        return AlertDialog(
+          title: const Text('自定义 Cookies'),
+          content: SizedBox(
+            width: 440,
+            child: TextField(
+              controller: ctrl,
+              maxLines: 3,
+              decoration: const InputDecoration(
+                hintText: '可选：key1=value1; key2=value2',
+                border: OutlineInputBorder(),
+              ),
             ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
     );
-    ctrl.dispose();
-    if (result != null) {
+
+    if (mounted && result != null) {
       await ref
           .read(bookSourcesProvider.notifier)
           .updateSource(source.copyWith(cookieHeader: result));
@@ -491,7 +516,7 @@ class _BookSourceDetailScreenState
                   ],
                 ),
               );
-              if (ok == true) {
+              if (context.mounted && ok == true) {
                 await notifier.removeSource(source.id);
                 if (context.mounted) Navigator.pop(context);
               }
@@ -534,9 +559,7 @@ class _BookSourceDetailScreenState
                           children: [
                             Text(
                               '开启书源 / 图源',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .titleMedium
+                              style: Theme.of(context).textTheme.titleMedium
                                   ?.copyWith(
                                     fontWeight: FontWeight.w700,
                                     color: source.enabled
@@ -549,13 +572,12 @@ class _BookSourceDetailScreenState
                               source.enabled
                                   ? '已启用 · 显示在发现页并参与搜索'
                                   : '已停用 · 暂不在发现页展示',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodySmall
+                              style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(
                                     color: source.enabled
-                                        ? scheme.onPrimaryContainer
-                                            .withValues(alpha: 0.78)
+                                        ? scheme.onPrimaryContainer.withValues(
+                                            alpha: 0.78,
+                                          )
                                         : scheme.onSurfaceVariant,
                                   ),
                             ),
@@ -607,17 +629,16 @@ class _BookSourceDetailScreenState
                   ),
                   if (source.type == BookSourceType.legadoJs)
                     ListTile(
-                      leading: Icon(
-                        Icons.code_rounded,
-                        color: scheme.primary,
-                      ),
+                      leading: Icon(Icons.code_rounded, color: scheme.primary),
                       title: const Text('JS/Jsoup 爬虫规则'),
                       subtitle: Text(
                         '内置 Rhino JS + Jsoup 引擎 · 点击编辑规则 JSON',
                         style: TextStyle(color: scheme.onSurfaceVariant),
                       ),
-                      trailing:
-                          const Icon(Icons.chevron_right_rounded, size: 20),
+                      trailing: const Icon(
+                        Icons.chevron_right_rounded,
+                        size: 20,
+                      ),
                       onTap: () => _editRuleJson(source),
                     ),
                   ListTile(
@@ -773,10 +794,7 @@ class _BookSourceDetailScreenState
 }
 
 class _SettingsSectionCard extends StatelessWidget {
-  const _SettingsSectionCard({
-    required this.title,
-    required this.children,
-  });
+  const _SettingsSectionCard({required this.title, required this.children});
 
   final String title;
   final List<Widget> children;
@@ -791,10 +809,8 @@ class _SettingsSectionCard extends StatelessWidget {
           padding: const EdgeInsets.only(left: 12, bottom: 8),
           child: Text(
             title,
-            style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                  color: scheme.primary,
-                  fontWeight: FontWeight.w700,
-                ),
+            style: Theme.of(context).textTheme.labelLarge
+                ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
           ),
         ),
         Card(
