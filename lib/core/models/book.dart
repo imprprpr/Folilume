@@ -524,6 +524,8 @@ class ReaderSettings {
     this.defaultUserAgent = '',
     this.shelfSortMode = BookSortMode.addedNewest,
     this.comicSortMode = BookSortMode.addedNewest,
+    this.autoCheckUpdates = true,
+    this.ignoredUpdateTag = '',
   });
 
   final bool darkMode;
@@ -548,6 +550,8 @@ class ReaderSettings {
   final String defaultUserAgent;
   final BookSortMode shelfSortMode;
   final BookSortMode comicSortMode;
+  final bool autoCheckUpdates;
+  final String ignoredUpdateTag;
 
   bool get hasCustomWallpaper =>
       customBackgroundPath != null && customBackgroundPath!.trim().isNotEmpty;
@@ -579,6 +583,8 @@ class ReaderSettings {
     String? defaultUserAgent,
     BookSortMode? shelfSortMode,
     BookSortMode? comicSortMode,
+    bool? autoCheckUpdates,
+    String? ignoredUpdateTag,
   }) {
     return ReaderSettings(
       darkMode: darkMode ?? this.darkMode,
@@ -608,6 +614,8 @@ class ReaderSettings {
       defaultUserAgent: defaultUserAgent ?? this.defaultUserAgent,
       shelfSortMode: shelfSortMode ?? this.shelfSortMode,
       comicSortMode: comicSortMode ?? this.comicSortMode,
+      autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
+      ignoredUpdateTag: ignoredUpdateTag ?? this.ignoredUpdateTag,
     );
   }
 
@@ -634,6 +642,8 @@ class ReaderSettings {
     'defaultUserAgent': defaultUserAgent,
     'shelfSortMode': shelfSortMode.id,
     'comicSortMode': comicSortMode.id,
+    'autoCheckUpdates': autoCheckUpdates,
+    'ignoredUpdateTag': ignoredUpdateTag,
   };
 
   factory ReaderSettings.fromJson(Map<String, dynamic> json) => ReaderSettings(
@@ -666,5 +676,7 @@ class ReaderSettings {
     defaultUserAgent: (json['defaultUserAgent'] as String?)?.trim() ?? '',
     shelfSortMode: BookSortMode.fromId(json['shelfSortMode'] as String?),
     comicSortMode: BookSortMode.fromId(json['comicSortMode'] as String?),
+    autoCheckUpdates: json['autoCheckUpdates'] as bool? ?? true,
+    ignoredUpdateTag: (json['ignoredUpdateTag'] as String?)?.trim() ?? '',
   );
 }

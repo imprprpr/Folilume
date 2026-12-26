@@ -11,8 +11,11 @@ import '../../core/parsers/media_format_utils.dart';
 import '../../core/sources/user_agent_resolver.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/paper_theme.dart';
+import '../../core/update/app_update_provider.dart';
+import '../../core/update/app_update_service.dart';
 import '../../core/widgets/input_dialog.dart';
 import '../settings/settings_provider.dart';
+import '../update/app_update_dialog.dart';
 
 class AppearanceTab extends ConsumerStatefulWidget {
   const AppearanceTab({super.key});
@@ -140,10 +143,28 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
     }
   }
 
+  Future<void> _handleCheckUpdates() async {
+    final result = await ref
+        .read(appUpdateProvider.notifier)
+        .checkForUpdates(silent: false);
+    if (!mounted || result == null) return;
+    if (result.hasUpdate) {
+      await showAppUpdateDialog(context);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text(result.message),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final notifier = ref.read(settingsProvider.notifier);
+    final updateState = ref.watch(appUpdateProvider);
     final activePaper = PaperPreset.fromId(settings.paperPresetId);
     final resolvedGlobalUa = UserAgentResolver.resolveGlobal(
       settings.defaultUserAgent,
@@ -762,6 +783,137 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                         color: scheme.onSurfaceVariant,
                         height: 1.4,
                       ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.system_update_rounded,
+                          size: 20,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '应用版本与更新',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: updateState.availableRelease != null
+                                ? scheme.primaryContainer
+                                : scheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            updateState.currentInfo?.displayVersion ??
+                                'v${AppUpdateService.fallbackVersionName}+${AppUpdateService.fallbackBuildNumber}',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: updateState.availableRelease != null
+                                      ? scheme.onPrimaryContainer
+                                      : scheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '检查 GitHub Releases（${AppUpdateService.defaultRepoOwner}/${AppUpdateService.defaultRepoName}）并自动匹配当前设备安装包。',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('启动时自动检查更新'),
+                      subtitle: const Text('每 24 小时最多静默检查一次正式 Release'),
+                      value: settings.autoCheckUpdates,
+                      onChanged: notifier.setAutoCheckUpdates,
+                    ),
+                    if (updateState.lastResult != null ||
+                        updateState.error != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        updateState.error ?? updateState.lastResult!.message,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: updateState.error != null
+                              ? scheme.error
+                              : (updateState.availableRelease != null
+                                    ? scheme.primary
+                                    : scheme.onSurfaceVariant),
+                          fontWeight: updateState.availableRelease != null
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        if (updateState.availableRelease != null)
+                          FilledButton.icon(
+                            onPressed: () => showAppUpdateDialog(context),
+                            icon: const Icon(
+                              Icons.download_rounded,
+                              size: 17,
+                            ),
+                            label: Text(
+                              '查看新版本 ${updateState.availableRelease!.version.displayLabel}',
+                            ),
+                          ),
+                        FilledButton.tonalIcon(
+                          onPressed: updateState.isChecking
+                              ? null
+                              : _handleCheckUpdates,
+                          icon: updateState.isChecking
+                              ? const SizedBox(
+                                  width: 15,
+                                  height: 15,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.refresh_rounded, size: 17),
+                          label: Text(
+                            updateState.isChecking ? '正在检查…' : '检查更新',
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () => ref
+                              .read(appUpdateProvider.notifier)
+                              .openReleasePage(),
+                          icon: const Icon(
+                            Icons.open_in_new_rounded,
+                            size: 16,
+                          ),
+                          label: const Text('GitHub Releases'),
+                        ),
+                      ],
                     ),
                   ],
                 ),

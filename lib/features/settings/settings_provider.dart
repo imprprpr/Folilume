@@ -145,6 +145,12 @@ class SettingsNotifier extends Notifier<ReaderSettings> {
 
   void setComicSortMode(BookSortMode mode) =>
       _update(state.copyWith(comicSortMode: mode), immediate: true);
+
+  void setAutoCheckUpdates(bool enabled) =>
+      _update(state.copyWith(autoCheckUpdates: enabled), immediate: true);
+
+  void setIgnoredUpdateTag(String tag) =>
+      _update(state.copyWith(ignoredUpdateTag: tag.trim()), immediate: true);
 }
 
 final settingsProvider = NotifierProvider<SettingsNotifier, ReaderSettings>(

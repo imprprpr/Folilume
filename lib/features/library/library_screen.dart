@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -7,9 +9,11 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/update/app_update_provider.dart';
 import '../discover/discover_providers.dart';
 import '../discover/discover_screen.dart';
 import '../reader/reader_router.dart';
+import '../update/app_update_dialog.dart';
 import 'library_providers.dart';
 
 import 'appearance_tab.dart';
@@ -32,6 +36,21 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   final _searchController = TextEditingController();
   final _shelfSearchFocus = FocusNode();
   final _comicSearchFocus = FocusNode();
+  Timer? _silentUpdateTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _silentUpdateTimer = Timer(const Duration(seconds: 3), () async {
+      if (!mounted) return;
+      final result = await ref
+          .read(appUpdateProvider.notifier)
+          .checkForUpdates(silent: true);
+      if (mounted && result != null && result.hasUpdate) {
+        await showAppUpdateDialog(context);
+      }
+    });
+  }
 
   void _enterSelectionMode(String bookId) {
     _dismissSearchFocus();
@@ -73,6 +92,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
 
   @override
   void dispose() {
+    _silentUpdateTimer?.cancel();
     _searchController.dispose();
     _shelfSearchFocus.dispose();
     _comicSearchFocus.dispose();
