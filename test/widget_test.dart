@@ -17,12 +17,45 @@ import 'package:lumina_read/core/parsers/mobi_azw_parser.dart';
 import 'package:lumina_read/core/parsers/txt_fb2_parser.dart';
 import 'package:lumina_read/core/sources/book_source_service.dart';
 import 'package:lumina_read/core/sources/source_import_export.dart';
+import 'package:lumina_read/core/storage/library_store.dart';
 import 'package:lumina_read/core/theme/paper_theme.dart';
 import 'package:lumina_read/core/theme/wallpaper_theme_extractor.dart';
 import 'package:lumina_read/features/discover/discover_providers.dart';
+import 'package:lumina_read/features/library/library_providers.dart';
 import 'package:lumina_read/features/reader/widgets/chapter_paginator.dart';
 import 'package:lumina_read/main.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _InMemoryBookStore extends LibraryStore {
+  _InMemoryBookStore(this.books);
+
+  final List<BookItem> books;
+
+  @override
+  Future<ReaderSettings> loadSettings() async => const ReaderSettings();
+
+  @override
+  Future<void> saveSettings(ReaderSettings settings) async {}
+
+  @override
+  Future<List<BookItem>> loadBooks() async => books;
+
+  @override
+  Future<void> saveBooks(List<BookItem> next) async {}
+
+  @override
+  Future<List<BookSource>> loadBookSources() async => const [];
+
+  @override
+  Future<void> saveBookSources(List<BookSource> sources) async {}
+
+  @override
+  Future<List<String>> loadParentGroups() async => const [];
+
+  @override
+  Future<void> saveParentGroups(List<String> groups) async {}
+}
 
 Uint8List _buildSampleEpub() {
   final archive = Archive();
@@ -574,6 +607,76 @@ void main() {
       expect(restored.wallpaperPalette.length, mixedRes.palette.length);
       expect(restored.backgroundOpacity, 0.55);
       expect(restored.backgroundBlur, 4.0);
+    },
+  );
+
+  testWidgets(
+    'focusing bookshelf or comic search bar then entering and exiting manga never re-focuses search IME',
+    (tester) async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final manga = BookItem(
+        id: 'manga_focus_test',
+        title: '测试漫画作品',
+        author: '测试作者',
+        filePath: '',
+        fileHash: 'hash_focus_test',
+        fileSize: 0,
+        accentColorValue: 0xFF6750A4,
+        format: BookFormat.onlineManga,
+        addedAt: DateTime(2026, 12, 26),
+        sourceId: 'src_missing_ok',
+        sourceName: '测试图源',
+        remoteBookUrl: 'https://manga.example.test/book/1',
+      );
+      final store = _InMemoryBookStore([manga]);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [libraryStoreProvider.overrideWithValue(store)],
+          child: const LuminaReadApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Tap bookshelf search field -> verify it receives focus
+      final shelfFieldFinder = find.byType(TextField).first;
+      await tester.tap(shelfFieldFinder);
+      await tester.pump();
+      final shelfFocus = tester.widget<TextField>(shelfFieldFinder).focusNode!;
+      expect(shelfFocus.hasFocus, isTrue);
+
+      // 2. Tap manga card to enter reader -> search bar must unfocus immediately
+      await tester.tap(find.text('测试漫画作品').first);
+      await tester.pumpAndSettle();
+      expect(shelfFocus.hasFocus, isFalse);
+
+      // 3. Exit reader back to bookshelf -> search bar MUST NOT regain focus
+      final nav = tester.state<NavigatorState>(find.byType(Navigator));
+      nav.pop();
+      await tester.pumpAndSettle();
+      expect(shelfFocus.hasFocus, isFalse);
+      expect(FocusManager.instance.primaryFocus, isNot(shelfFocus));
+
+      // 4. Switch to 漫画 tab -> uses a separate FocusNode & also stays unfocused on exit
+      await tester.tap(find.text('漫画'));
+      await tester.pumpAndSettle();
+      final comicFieldFinder = find.byType(TextField).first;
+      final comicFocus = tester.widget<TextField>(comicFieldFinder).focusNode!;
+      expect(identical(shelfFocus, comicFocus), isFalse);
+
+      await tester.tap(comicFieldFinder);
+      await tester.pump();
+      expect(comicFocus.hasFocus, isTrue);
+
+      await tester.tap(find.text('测试漫画作品').first);
+      await tester.pumpAndSettle();
+      expect(comicFocus.hasFocus, isFalse);
+
+      nav.pop();
+      await tester.pumpAndSettle();
+      expect(comicFocus.hasFocus, isFalse);
+      expect(shelfFocus.hasFocus, isFalse);
+      expect(tester.takeException(), isNull);
     },
   );
 }

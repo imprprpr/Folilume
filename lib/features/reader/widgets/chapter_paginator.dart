@@ -8,11 +8,13 @@ class ChapterPage {
     required this.pageIndex,
     required this.blocks,
     this.isFirstPageOfChapter = false,
+    this.isIllustrationPlatePage = false,
   });
 
   final int pageIndex;
   final List<ContentBlock> blocks;
   final bool isFirstPageOfChapter;
+  final bool isIllustrationPlatePage;
 }
 
 /// Line-accurate paginator using Flutter's [TextPainter] so long paragraphs break
@@ -114,12 +116,45 @@ class ChapterPaginator {
       }
 
       if (block.type == ContentBlockType.image) {
-        final imgH = (maxHeight * 0.45).clamp(160.0, 320.0);
-        if (usedHeight + imgH > maxHeight && currentBlocks.isNotEmpty) {
+        if (block.imageBytes == null || block.imageBytes!.isEmpty) continue;
+        // Full-page portrait inserts / color plates (彩插 / 整页插图) get a
+        // dedicated centered plate page just like a printed light novel.
+        if (block.isBookPlate) {
+          if (currentBlocks.isNotEmpty) {
+            finishPage();
+          }
+          pages.add(
+            ChapterPage(
+              pageIndex: pages.length,
+              blocks: [block],
+              isFirstPageOfChapter: pages.isEmpty,
+              isIllustrationPlatePage: true,
+            ),
+          );
+          usedHeight = 0.0;
+          continue;
+        }
+
+        final captionExtra =
+            (block.caption != null && block.caption!.isNotEmpty) ? 28.0 : 0.0;
+        final double imgH;
+        if (block.isSmallOrnament) {
+          imgH = (block.imageHeight?.toDouble() ?? 96.0).clamp(48.0, 140.0);
+        } else {
+          final ratio = block.aspectRatio;
+          final naturalH = ratio != null && ratio > 0
+              ? (maxWidth / ratio)
+              : maxHeight * 0.45;
+          final maxInlineH =
+              maxHeight * (block.isWideSpread ? 0.56 : 0.62);
+          imgH = naturalH.clamp(140.0, maxInlineH.clamp(160.0, maxHeight - 60));
+        }
+        final totalH = imgH + captionExtra + 28.0;
+        if (usedHeight + totalH > maxHeight && currentBlocks.isNotEmpty) {
           finishPage();
         }
         currentBlocks.add(block);
-        usedHeight += imgH + 20;
+        usedHeight += totalH;
         continue;
       }
 
@@ -180,7 +215,7 @@ class ChapterPaginator {
           end += clusters.current.length;
           boundaries.add(end);
         }
-        final prefix = start == 0 ? '　　' : '';
+        final prefix = (start == 0 && !block.centered) ? '　　' : '';
         final painter = TextPainter(
           text: TextSpan(
             text: prefix + text.substring(start, end),
@@ -223,7 +258,8 @@ class ChapterPaginator {
           ContentBlock(
             type: ContentBlockType.paragraph,
             text: text.substring(start, cut),
-            indent: start == 0,
+            indent: start == 0 && !block.centered,
+            centered: block.centered,
           ),
         );
         boundaries.removeRange(0, boundaries.indexOf(cut) + 1);

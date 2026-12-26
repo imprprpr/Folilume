@@ -415,6 +415,19 @@ class LibraryNotifier extends Notifier<LibraryState> {
     return book;
   });
 
+  Future<void> markBookOpened(String bookId) => _commit<void>(null, () async {
+    var matched = false;
+    final now = DateTime.now();
+    final updated = state.books.map((b) {
+      if (b.id != bookId) return b;
+      matched = true;
+      return b.copyWith(lastOpenedAt: now);
+    }).toList();
+    if (matched) {
+      await _publish(updated);
+    }
+  });
+
   Future<void> updateBookProgress({
     required String bookId,
     required double progress,
@@ -481,6 +494,90 @@ class LibraryNotifier extends Notifier<LibraryState> {
     await _publish(updated);
     await store.deleteBookFiles(book);
   });
+
+  /// Atomically deletes multiple selected books/comics from the library and
+  /// cleans up their vault files in one index save.
+  Future<int> deleteBooks(Set<String> bookIds) => _commit<int>(0, () async {
+    if (bookIds.isEmpty) return 0;
+    final store = ref.read(libraryStoreProvider);
+    final removed = <BookItem>[];
+    final kept = <BookItem>[];
+    for (final book in state.books) {
+      if (bookIds.contains(book.id)) {
+        removed.add(book);
+      } else {
+        kept.add(book);
+      }
+    }
+    if (removed.isEmpty) return 0;
+    await _publish(kept);
+    for (final book in removed) {
+      await store.deleteBookFiles(book);
+    }
+    return removed.length;
+  });
+
+  /// Batch-adds selected books/comics into one or more collections.
+  Future<int> addBooksToCollections(
+    Set<String> bookIds,
+    List<String> targetCollections, {
+    bool markFavorite = true,
+  }) => _commit<int>(0, () async {
+    if (bookIds.isEmpty || targetCollections.isEmpty) return 0;
+    var count = 0;
+    final updated = state.books.map((b) {
+      if (!bookIds.contains(b.id)) return b;
+      count++;
+      final merged = {...b.collections, ...targetCollections}.toList();
+      return b.copyWith(
+        collections: merged,
+        isFavorite: b.isFavorite || markFavorite,
+      );
+    }).toList();
+    if (count > 0) {
+      await _publish(updated);
+    }
+    return count;
+  });
+
+  /// Batch-removes selected books/comics from a specific collection without
+  /// deleting them from the main library.
+  Future<int> removeBooksFromCollection(
+    Set<String> bookIds,
+    String collectionName,
+  ) => _commit<int>(0, () async {
+    if (bookIds.isEmpty || collectionName.trim().isEmpty) return 0;
+    var count = 0;
+    final updated = state.books.map((b) {
+      if (!bookIds.contains(b.id) || !b.collections.contains(collectionName)) {
+        return b;
+      }
+      count++;
+      return b.copyWith(
+        collections: b.collections.where((c) => c != collectionName).toList(),
+      );
+    }).toList();
+    if (count > 0) {
+      await _publish(updated);
+    }
+    return count;
+  });
+
+  /// Batch-updates favorite status for selected books/comics.
+  Future<int> setBooksFavorite(Set<String> bookIds, bool favorite) =>
+      _commit<int>(0, () async {
+        if (bookIds.isEmpty) return 0;
+        var count = 0;
+        final updated = state.books.map((b) {
+          if (!bookIds.contains(b.id)) return b;
+          count++;
+          return b.copyWith(isFavorite: favorite);
+        }).toList();
+        if (count > 0) {
+          await _publish(updated);
+        }
+        return count;
+      });
 }
 
 final libraryProvider = NotifierProvider<LibraryNotifier, LibraryState>(

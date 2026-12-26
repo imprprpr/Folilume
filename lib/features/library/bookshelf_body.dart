@@ -27,6 +27,12 @@ class BookshelfBody extends ConsumerWidget {
     required this.onImport,
     required this.onOpenBook,
     required this.onOpenDiscover,
+    this.isSelectionMode = false,
+    this.selectedIds = const <String>{},
+    this.onEnterSelection,
+    this.onToggleSelection,
+    this.onSelectAll,
+    this.onExitSelection,
   });
 
   final bool darkMode;
@@ -41,6 +47,12 @@ class BookshelfBody extends ConsumerWidget {
   final VoidCallback onImport;
   final ValueChanged<BookItem> onOpenBook;
   final VoidCallback onOpenDiscover;
+  final bool isSelectionMode;
+  final Set<String> selectedIds;
+  final ValueChanged<String>? onEnterSelection;
+  final ValueChanged<String>? onToggleSelection;
+  final ValueChanged<List<String>>? onSelectAll;
+  final VoidCallback? onExitSelection;
 
   Future<void> _promptCreateCollection(
     BuildContext context,
@@ -76,14 +88,183 @@ class BookshelfBody extends ConsumerWidget {
     }
   }
 
+  Future<void> _batchAssignCollections(
+    BuildContext context,
+    WidgetRef ref,
+    Set<String> targetIds,
+    List<String> collections,
+  ) async {
+    if (targetIds.isEmpty) return;
+    final picked = <String>{};
+    final chosen = await showDialog<List<String>>(
+      context: context,
+      builder: (dCtx) => StatefulBuilder(
+        builder: (dCtx, setModalState) => AlertDialog(
+          scrollable: true,
+          title: Text('整理 ${targetIds.length} 本到收藏夹'),
+          content: collections.isEmpty
+              ? const Text('暂无收藏夹，请先在顶部新建一个收藏夹。')
+              : Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final col in collections)
+                      FilterChip(
+                        label: Text(col),
+                        selected: picked.contains(col),
+                        onSelected: (v) {
+                          setModalState(() {
+                            if (v) {
+                              picked.add(col);
+                            } else {
+                              picked.remove(col);
+                            }
+                          });
+                        },
+                      ),
+                  ],
+                ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dCtx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: picked.isEmpty
+                  ? null
+                  : () => Navigator.pop(dCtx, picked.toList()),
+              child: const Text('确认添加'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!context.mounted || chosen == null || chosen.isEmpty) return;
+    final count = await ref
+        .read(libraryProvider.notifier)
+        .addBooksToCollections(targetIds, chosen);
+    onExitSelection?.call();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text('已将 $count 本书目加入收藏夹：${chosen.join("、")}'),
+      ),
+    );
+  }
+
+  Future<void> _batchRemoveFromCollection(
+    BuildContext context,
+    WidgetRef ref,
+    Set<String> targetIds,
+    String collectionName,
+  ) async {
+    if (targetIds.isEmpty) return;
+    final count = await ref
+        .read(libraryProvider.notifier)
+        .removeBooksFromCollection(targetIds, collectionName);
+    onExitSelection?.call();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text('已从「$collectionName」移出 $count 本书目（仍保留在书库）'),
+      ),
+    );
+  }
+
+  Future<void> _batchUnfavorite(
+    BuildContext context,
+    WidgetRef ref,
+    Set<String> targetIds,
+  ) async {
+    if (targetIds.isEmpty) return;
+    final count = await ref
+        .read(libraryProvider.notifier)
+        .setBooksFavorite(targetIds, false);
+    onExitSelection?.call();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text('已取消收藏 $count 本书目'),
+      ),
+    );
+  }
+
+  Future<void> _batchDelete(
+    BuildContext context,
+    WidgetRef ref,
+    Set<String> targetIds,
+  ) async {
+    if (targetIds.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        title: const Text('批量删除书目'),
+        content: Text(
+          '确定要删除选中的 ${targetIds.length} 本书籍或漫画吗？本地导入文件将一并从书库移除，在线漫画将从书架移出。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(dCtx).colorScheme.error,
+              foregroundColor: Theme.of(dCtx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(dCtx, true),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (!context.mounted || confirmed != true) return;
+    final deleted = await ref
+        .read(libraryProvider.notifier)
+        .deleteBooks(targetIds);
+    onExitSelection?.call();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text('已从书库删除 $deleted 本书目'),
+      ),
+    );
+  }
+
+  static IconData _iconForSortMode(BookSortMode mode) {
+    switch (mode) {
+      case BookSortMode.recentRead:
+        return Icons.history_rounded;
+      case BookSortMode.addedNewest:
+        return Icons.schedule_rounded;
+      case BookSortMode.addedOldest:
+        return Icons.update_rounded;
+      case BookSortMode.titleAsc:
+        return Icons.sort_by_alpha_rounded;
+      case BookSortMode.progressDesc:
+        return Icons.donut_large_rounded;
+      case BookSortMode.authorAsc:
+        return Icons.person_outline_rounded;
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
     // Filter per-tab independently so Bookshelf <-> Comic tab crossfades never
     // flash the wrong dataset on the outgoing tab.
     final library = ref.watch(libraryProvider);
+    final sortMode = ref.watch(
+      settingsProvider.select(
+        (s) => isComicTab ? s.comicSortMode : s.shelfSortMode,
+      ),
+    );
     final q = library.searchQuery.trim().toLowerCase();
-    final books = isComicTab
+    final rawBooks = isComicTab
         ? library.books.where((b) {
             if (!b.format.isComic) return false;
             if (q.isEmpty) return true;
@@ -92,25 +273,91 @@ class BookshelfBody extends ConsumerWidget {
                 b.format.badge.toLowerCase().contains(q);
           }).toList()
         : library.filteredBooks;
+    final books = sortMode.sortBooks(rawBooks);
     final lastBook = library.lastReadBook;
     final paper = PaperPreset.fromId(paperPresetId);
     final favCount = library.books.where((b) => b.isFavorite).length;
     final hPad = isDesktop ? 24.0 : 16.0;
 
-    return CustomScrollView(
-      scrollCacheExtent: const ScrollCacheExtent.viewport(1.2),
-      physics: const BouncingScrollPhysics(
-        parent: AlwaysScrollableScrollPhysics(),
-      ),
-      slivers: [
-        // Compact, airy top search bar + single-row filter strip
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+    final visibleIds = books.map((b) => b.id).toList();
+    final activeSelectedIds = selectedIds
+        .where((id) => visibleIds.contains(id))
+        .toSet();
+    final allVisibleSelected =
+        visibleIds.isNotEmpty &&
+        visibleIds.every((id) => activeSelectedIds.contains(id));
+
+    return Stack(
+      children: [
+        CustomScrollView(
+          scrollCacheExtent: const ScrollCacheExtent.viewport(1.2),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          physics: const BouncingScrollPhysics(
+            parent: AlwaysScrollableScrollPhysics(),
+          ),
+          slivers: [
+            // Compact top search bar (or selection bar in multi-select mode)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(hPad, 14, hPad, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (isSelectionMode)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: scheme.secondaryContainer,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          children: [
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: '退出多选',
+                              onPressed: onExitSelection,
+                              icon: Icon(
+                                Icons.close_rounded,
+                                color: scheme.onSecondaryContainer,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              child: Text(
+                                '已选择 ${activeSelectedIds.length} 项',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: scheme.onSecondaryContainer,
+                                    ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: visibleIds.isEmpty
+                                  ? null
+                                  : () => onSelectAll?.call(
+                                      allVisibleSelected
+                                          ? const []
+                                          : visibleIds,
+                                    ),
+                              child: Text(
+                                allVisibleSelected ? '取消全选' : '全选',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSecondaryContainer,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Row(
                   children: [
                     Expanded(
                       child: ListenableBuilder(
@@ -138,6 +385,9 @@ class BookshelfBody extends ConsumerWidget {
                         child: TextField(
                           controller: searchController,
                           focusNode: searchFocus,
+                          textInputAction: TextInputAction.search,
+                          onSubmitted: (_) => searchFocus.unfocus(),
+                          onTapOutside: (_) => searchFocus.unfocus(),
                           onChanged: (v) => ref
                               .read(libraryProvider.notifier)
                               .setSearchQuery(v),
@@ -366,8 +616,9 @@ class BookshelfBody extends ConsumerWidget {
           ),
         ),
 
-        // Continue Reading Hero Card (hidden in Comic tab or when filtering)
+        // Continue Reading Hero Card (hidden in Comic tab, filtering, or selection)
         if (!isComicTab &&
+            !isSelectionMode &&
             lastBook != null &&
             library.searchQuery.isEmpty &&
             !library.favoritesOnly &&
@@ -383,6 +634,9 @@ class BookshelfBody extends ConsumerWidget {
                 gradientColors: gradientColors,
                 isDesktop: isDesktop,
                 onContinue: () => onOpenBook(lastBook),
+                onLongPress: onEnterSelection == null
+                    ? null
+                    : () => onEnterSelection!(lastBook.id),
               ),
             ),
           ),
@@ -413,31 +667,135 @@ class BookshelfBody extends ConsumerWidget {
               padding: EdgeInsets.fromLTRB(hPad, 2, hPad, 10),
               child: Row(
                 children: [
-                  Text(
-                    isComicTab
-                        ? '漫画书架 (${books.length})'
-                        : (library.selectedCollection ??
-                              (library.favoritesOnly
-                                  ? '我的收藏 (${books.length})'
-                                  : '全部藏书 (${books.length})')),
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurfaceVariant,
+                  Expanded(
+                    child: Text(
+                      isComicTab
+                          ? '漫画书架 (${books.length})'
+                          : (library.selectedCollection ??
+                                (library.favoritesOnly
+                                    ? '我的收藏 (${books.length})'
+                                    : '全部藏书 (${books.length})')),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
-                  const Spacer(),
-                  if (isDesktop)
+                  const SizedBox(width: 8),
+                  if (isSelectionMode)
                     Text(
-                      '支持拖放文件导入',
+                      '点选封面多选 · 返回键退出',
                       style: Theme.of(context).textTheme.bodySmall
                           ?.copyWith(color: scheme.onSurfaceVariant),
+                    )
+                  else
+                    PopupMenuButton<BookSortMode>(
+                      tooltip: '排序方式',
+                      initialValue: sortMode,
+                      onSelected: (selectedMode) {
+                        HapticFeedback.selectionClick();
+                        final notifier = ref.read(settingsProvider.notifier);
+                        if (isComicTab) {
+                          notifier.setComicSortMode(selectedMode);
+                        } else {
+                          notifier.setShelfSortMode(selectedMode);
+                        }
+                      },
+                      itemBuilder: (ctx) => [
+                        for (final mode in BookSortMode.values)
+                          PopupMenuItem<BookSortMode>(
+                            value: mode,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  mode == sortMode
+                                      ? Icons.check_rounded
+                                      : _iconForSortMode(mode),
+                                  size: 18,
+                                  color: mode == sortMode
+                                      ? scheme.primary
+                                      : scheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 10),
+                                Text(
+                                  mode.label,
+                                  style: TextStyle(
+                                    fontWeight: mode == sortMode
+                                        ? FontWeight.w700
+                                        : FontWeight.w400,
+                                    color: mode == sortMode
+                                        ? scheme.primary
+                                        : null,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: sortMode != BookSortMode.addedNewest
+                              ? scheme.primaryContainer
+                              : scheme.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: sortMode != BookSortMode.addedNewest
+                                ? Colors.transparent
+                                : scheme.outlineVariant.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.sort_rounded,
+                              size: 15,
+                              color: sortMode != BookSortMode.addedNewest
+                                  ? scheme.onPrimaryContainer
+                                  : scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              sortMode.shortLabel,
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: sortMode != BookSortMode.addedNewest
+                                    ? scheme.onPrimaryContainer
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 15,
+                              color: sortMode != BookSortMode.addedNewest
+                                  ? scheme.onPrimaryContainer
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                 ],
               ),
             ),
           ),
           SliverPadding(
-            padding: EdgeInsets.fromLTRB(hPad, 0, hPad, isDesktop ? 32 : 88),
+            padding: EdgeInsets.fromLTRB(
+              hPad,
+              0,
+              hPad,
+              isSelectionMode ? 112 : (isDesktop ? 32 : 88),
+            ),
             sliver: SliverGrid(
               gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
                 maxCrossAxisExtent: isDesktop ? 176 : 168,
@@ -447,10 +805,18 @@ class BookshelfBody extends ConsumerWidget {
               ),
               delegate: SliverChildBuilderDelegate((context, index) {
                 final book = books[index];
+                final isSelected = activeSelectedIds.contains(book.id);
                 return BookGridCard(
                   book: book,
                   allCollections: library.collections,
-                  onTap: () => onOpenBook(book),
+                  selectionMode: isSelectionMode,
+                  selected: isSelected,
+                  onEnterSelection: onEnterSelection == null
+                      ? null
+                      : () => onEnterSelection!(book.id),
+                  onTap: isSelectionMode
+                      ? () => onToggleSelection?.call(book.id)
+                      : () => onOpenBook(book),
                   onToggleFavorite: () => ref
                       .read(libraryProvider.notifier)
                       .toggleFavorite(book.id),
@@ -464,6 +830,162 @@ class BookshelfBody extends ConsumerWidget {
             ),
           ),
         ],
+      ],
+    ),
+        if (isSelectionMode)
+          Positioned(
+            left: hPad,
+            right: hPad,
+            bottom: 14,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: Material(
+                  elevation: 6,
+                  borderRadius: BorderRadius.circular(24),
+                  color: scheme.surfaceContainerHighest,
+                  shadowColor: Colors.black.withValues(alpha: 0.25),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: scheme.outlineVariant.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 10,
+                              ),
+                            ),
+                            onPressed: activeSelectedIds.isEmpty
+                                ? null
+                                : () => _batchAssignCollections(
+                                    context,
+                                    ref,
+                                    activeSelectedIds,
+                                    library.collections,
+                                  ),
+                            icon: const Icon(
+                              Icons.folder_copy_outlined,
+                              size: 17,
+                            ),
+                            label: const Text(
+                              '收藏夹',
+                              maxLines: 1,
+                              softWrap: false,
+                            ),
+                          ),
+                        ),
+                        if (!isComicTab &&
+                            library.selectedCollection != null) ...[
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 10,
+                                ),
+                              ),
+                              onPressed: activeSelectedIds.isEmpty
+                                  ? null
+                                  : () => _batchRemoveFromCollection(
+                                      context,
+                                      ref,
+                                      activeSelectedIds,
+                                      library.selectedCollection!,
+                                    ),
+                              icon: const Icon(
+                                Icons.folder_off_outlined,
+                                size: 17,
+                              ),
+                              label: const Text(
+                                '移出此夹',
+                                maxLines: 1,
+                                softWrap: false,
+                              ),
+                            ),
+                          ),
+                        ] else if (!isComicTab && library.favoritesOnly) ...[
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 10,
+                                ),
+                              ),
+                              onPressed: activeSelectedIds.isEmpty
+                                  ? null
+                                  : () => _batchUnfavorite(
+                                      context,
+                                      ref,
+                                      activeSelectedIds,
+                                    ),
+                              icon: const Icon(
+                                Icons.star_border_rounded,
+                                size: 17,
+                              ),
+                              label: const Text(
+                                '取消收藏',
+                                maxLines: 1,
+                                softWrap: false,
+                              ),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              backgroundColor: scheme.error,
+                              foregroundColor: scheme.onError,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 10,
+                              ),
+                            ),
+                            onPressed: activeSelectedIds.isEmpty
+                                ? null
+                                : () => _batchDelete(
+                                    context,
+                                    ref,
+                                    activeSelectedIds,
+                                  ),
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 17,
+                            ),
+                            label: Text(
+                              activeSelectedIds.isEmpty
+                                  ? '删除'
+                                  : '删除 (${activeSelectedIds.length})',
+                              maxLines: 1,
+                              softWrap: false,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }

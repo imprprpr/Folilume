@@ -124,10 +124,30 @@ class EpubParser {
 
       if (blocks.isEmpty) continue;
 
+      final isImageOnlyChapter = blocks.every(
+        (b) => b.type == ContentBlockType.image,
+      );
+      final normalizedBlocks = isImageOnlyChapter
+          ? blocks
+                .map(
+                  (b) => b.imageBytes != null
+                      ? ContentBlock(
+                          type: ContentBlockType.image,
+                          imageBytes: b.imageBytes,
+                          imageWidth: b.imageWidth,
+                          imageHeight: b.imageHeight,
+                          caption: b.caption,
+                          isFullPageIllustration: true,
+                        )
+                      : b,
+                )
+                .toList()
+          : blocks;
+
       // Determine best chapter title: TOC label -> first heading -> <title> -> fallback
       var chapterTitle = tocLabels[chapterPath.toLowerCase()];
       if (chapterTitle == null || chapterTitle.isEmpty) {
-        for (final b in blocks) {
+        for (final b in normalizedBlocks) {
           if (b.type == ContentBlockType.heading1 ||
               b.type == ContentBlockType.heading2) {
             chapterTitle = b.text.trim();
@@ -137,17 +157,26 @@ class EpubParser {
       }
       if (chapterTitle == null || chapterTitle.isEmpty) {
         final htmlTitle = doc.querySelector('title')?.text.trim();
-        if (htmlTitle != null && htmlTitle.isNotEmpty) {
+        if (htmlTitle != null &&
+            htmlTitle.isNotEmpty &&
+            htmlTitle.toLowerCase() != 'unknown' &&
+            htmlTitle.toLowerCase() != 'untitled') {
           chapterTitle = htmlTitle;
         }
       }
-      chapterTitle ??= '第 ${chapters.length + 1} 节';
+      if (chapterTitle == null || chapterTitle.isEmpty) {
+        if (isImageOnlyChapter) {
+          chapterTitle = chapters.isEmpty ? '封面 / 彩插' : '插图';
+        } else {
+          chapterTitle = '第 ${chapters.length + 1} 节';
+        }
+      }
 
       chapters.add(
         BookChapter(
           index: chapters.length,
           title: chapterTitle,
-          blocks: blocks,
+          blocks: normalizedBlocks,
         ),
       );
     }
@@ -338,12 +367,120 @@ class EpubParser {
     if (body == null) return const [];
     final blocks = <ContentBlock>[];
 
+    Uint8List? resolveImageBytes(String rawSrc) {
+      final cleaned = rawSrc.trim();
+      if (cleaned.isEmpty) return null;
+      if (cleaned.toLowerCase().startsWith('data:image/') &&
+          cleaned.contains('base64,')) {
+        try {
+          final b64 = cleaned
+              .split('base64,')
+              .last
+              .replaceAll(RegExp(r'\s+'), '');
+          return base64Decode(b64);
+        } catch (_) {
+          return null;
+        }
+      }
+
+      final stripped = cleaned.split('#').first.split('?').first.trim();
+      if (stripped.isEmpty) return null;
+      final decoded = _safeDecodeUri(stripped);
+      final candidates = <String>{
+        _resolveZipPath(chapterDir, decoded).toLowerCase(),
+        _resolveZipPath(chapterDir, stripped).toLowerCase(),
+        _normalizeZipPath(decoded).toLowerCase(),
+      };
+      for (final path in candidates) {
+        final exact = fileMap[path];
+        if (exact != null) {
+          return Uint8List.fromList(exact.content as List<int>);
+        }
+      }
+      // Fuzzy fallback for fan-translated light-novel EPUBs with mismatched
+      // relative prefixes (e.g. `Images/01.jpg` vs `OEBPS/Images/01.jpg`).
+      final baseName = p.posix.basename(decoded).toLowerCase();
+      if (baseName.isNotEmpty) {
+        final suffix = '/$baseName';
+        for (final entry in fileMap.entries) {
+          if (entry.key == baseName || entry.key.endsWith(suffix)) {
+            return Uint8List.fromList(entry.value.content as List<int>);
+          }
+        }
+      }
+      return null;
+    }
+
+    String? imageSrcOf(dom.Element el) {
+      for (final key in const [
+        'src',
+        'xlink:href',
+        'href',
+        'data-src',
+        'data-original',
+      ]) {
+        final val = el.attributes[key]?.trim();
+        if (val != null && val.isNotEmpty) return val;
+      }
+      for (final entry in el.attributes.entries) {
+        final k = entry.key.toString().toLowerCase();
+        if (k.endsWith(':href') || k == 'href' || k == 'src') {
+          final v = entry.value.trim();
+          if (v.isNotEmpty) return v;
+        }
+      }
+      return null;
+    }
+
+    void addParagraphOrDivider(String rawText, {bool centered = false}) {
+      final t = NovelTextNormalizer.cleanParagraph(rawText);
+      if (t.isEmpty) return;
+      if (NovelTextNormalizer.isSceneBreak(t)) {
+        blocks.add(const ContentBlock(type: ContentBlockType.divider));
+      } else {
+        blocks.add(
+          ContentBlock(
+            type: ContentBlockType.paragraph,
+            text: t,
+            centered: centered,
+          ),
+        );
+      }
+    }
+
+    void emitImageElement(
+      dom.Element imgEl, {
+      String? explicitCaption,
+      bool isFullPage = false,
+    }) {
+      final src = imageSrcOf(imgEl);
+      if (src == null) return;
+      final bytes = resolveImageBytes(src);
+      if (bytes == null || bytes.isEmpty) return;
+      blocks.add(
+        ContentBlock.illustration(
+          bytes: bytes,
+          caption: explicitCaption ?? imgEl.attributes['alt'],
+          isFullPage: isFullPage,
+        ),
+      );
+    }
+
+    bool isCenteredElement(dom.Element el) {
+      final cls = (el.attributes['class'] ?? '').toLowerCase();
+      final style = (el.attributes['style'] ?? '').toLowerCase();
+      final align = (el.attributes['align'] ?? '').toLowerCase();
+      return el.localName?.toLowerCase() == 'center' ||
+          align == 'center' ||
+          cls.contains('center') ||
+          cls.contains('duokan-image') ||
+          style.contains('text-align:center') ||
+          style.contains('text-align: center');
+    }
+
     void walk(dom.Node node) {
       if (node is dom.Text) {
-        final t = _cleanInlineText(node.text);
-        if (t.isNotEmpty) {
-          blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
-        }
+        addParagraphOrDivider(node.text);
         return;
       }
       if (node is! dom.Element) return;
@@ -352,22 +489,35 @@ class EpubParser {
       if (tag == 'script' || tag == 'style' || tag == 'head') return;
 
       if (tag == 'img' || tag == 'image') {
-        final src = node.attributes['src'] ??
-            node.attributes['xlink:href'] ??
-            node.attributes['href'];
-        if (src != null && src.isNotEmpty) {
-          final resolved =
-              _resolveZipPath(chapterDir, Uri.decodeFull(src)).toLowerCase();
-          final imgFile = fileMap[resolved];
-          if (imgFile != null) {
-            blocks.add(
-              ContentBlock(
-                type: ContentBlockType.image,
-                imageBytes: Uint8List.fromList(imgFile.content as List<int>),
-                caption: node.attributes['alt'],
-              ),
+        emitImageElement(node);
+        return;
+      }
+
+      if (tag == 'svg') {
+        final imgs = node.querySelectorAll('image, img');
+        for (final img in imgs) {
+          emitImageElement(img, isFullPage: true);
+        }
+        return;
+      }
+
+      if (tag == 'figure') {
+        final captionEl = node.querySelector('figcaption');
+        final caption = captionEl != null
+            ? _extractInlineWithRuby(captionEl)
+            : null;
+        final imgs = node.querySelectorAll('img, image');
+        if (imgs.isNotEmpty) {
+          for (var i = 0; i < imgs.length; i++) {
+            emitImageElement(
+              imgs[i],
+              explicitCaption: i == imgs.length - 1 ? caption : null,
             );
           }
+          return;
+        }
+        for (final child in node.nodes) {
+          walk(child);
         }
         return;
       }
@@ -378,16 +528,21 @@ class EpubParser {
       }
 
       if (tag == 'h1' || tag == 'h2' || tag == 'h3' || tag == 'h4') {
-        final t = _cleanInlineText(node.text);
+        final imgs = node.querySelectorAll('img, image');
+        for (final img in imgs) {
+          emitImageElement(img);
+        }
+        final t = _extractInlineWithRuby(node);
         if (t.isNotEmpty) {
           blocks.add(
             ContentBlock(
               type: tag == 'h1'
                   ? ContentBlockType.heading1
                   : tag == 'h2'
-                      ? ContentBlockType.heading2
-                      : ContentBlockType.heading3,
+                  ? ContentBlockType.heading2
+                  : ContentBlockType.heading3,
               text: t,
+              centered: isCenteredElement(node),
             ),
           );
         }
@@ -395,7 +550,10 @@ class EpubParser {
       }
 
       if (tag == 'blockquote') {
-        final t = _cleanInlineText(node.text);
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImageElement(img);
+        }
+        final t = _extractInlineWithRuby(node);
         if (t.isNotEmpty) {
           blocks.add(ContentBlock(type: ContentBlockType.quote, text: t));
         }
@@ -403,59 +561,106 @@ class EpubParser {
       }
 
       if (tag == 'p' || tag == 'li') {
-        // Check for embedded images inside paragraphs
-        for (final img in node.querySelectorAll('img, image')) {
-          walk(img);
+        final centered = isCenteredElement(node);
+        // Preserve interleaved order of inline text & images inside <p>
+        final imgs = node.querySelectorAll('img, image, svg');
+        if (imgs.isNotEmpty) {
+          final textBuf = StringBuffer();
+          void flushText() {
+            final t = NovelTextNormalizer.cleanParagraph(textBuf.toString());
+            textBuf.clear();
+            if (t.isEmpty) return;
+            addParagraphOrDivider(
+              tag == 'li' ? '• $t' : t,
+              centered: centered,
+            );
+          }
+
+          void walkInline(dom.Node child) {
+            if (child is dom.Text) {
+              textBuf.write(child.text);
+              return;
+            }
+            if (child is! dom.Element) return;
+            final ct = child.localName?.toLowerCase() ?? '';
+            if (ct == 'img' || ct == 'image') {
+              flushText();
+              emitImageElement(child);
+            } else if (ct == 'svg') {
+              flushText();
+              for (final svgImg in child.querySelectorAll('image, img')) {
+                emitImageElement(svgImg, isFullPage: true);
+              }
+            } else if (ct == 'br') {
+              flushText();
+            } else if (ct == 'ruby') {
+              textBuf.write(_extractRuby(child));
+            } else {
+              for (final grand in child.nodes) {
+                walkInline(grand);
+              }
+            }
+          }
+
+          for (final child in node.nodes) {
+            walkInline(child);
+          }
+          flushText();
+          return;
         }
-        final t = _cleanInlineText(node.text);
+
+        final t = _extractInlineWithRuby(node);
         if (t.isNotEmpty) {
-          blocks.add(
-            ContentBlock(
-              type: ContentBlockType.paragraph,
-              text: tag == 'li' ? '• $t' : t,
-            ),
+          addParagraphOrDivider(
+            tag == 'li' ? '• $t' : t,
+            centered: centered,
           );
         }
         return;
       }
 
-      if (tag == 'svg') {
-        for (final img in node.querySelectorAll('image')) {
-          walk(img);
-        }
-        return;
-      }
-
-      // Container tags (div, section, article, body, etc.)
-      final hasBlockChildren = node.children.any((c) {
-        final ct = c.localName?.toLowerCase() ?? '';
-        return const {
-          'p',
-          'div',
-          'section',
-          'article',
-          'h1',
-          'h2',
-          'h3',
-          'h4',
-          'blockquote',
-          'ul',
-          'ol',
-          'img',
-          'svg',
-          'figure',
-          'hr',
-        }.contains(ct);
-      });
+      // Container tags (div, section, article, center, a, span, table, etc.)
+      // ALWAYS recurse when the subtree contains any image/svg or block tag so
+      // wrapped light-novel illustrations like `<div><a><img/></a></div>` are
+      // never silently dropped!
+      final hasEmbeddedMedia = node.querySelector('img, image, svg') != null;
+      final hasBlockChildren =
+          hasEmbeddedMedia ||
+          node.children.any((c) {
+            final ct = c.localName?.toLowerCase() ?? '';
+            return const {
+              'p',
+              'div',
+              'section',
+              'article',
+              'h1',
+              'h2',
+              'h3',
+              'h4',
+              'blockquote',
+              'ul',
+              'ol',
+              'img',
+              'image',
+              'svg',
+              'figure',
+              'hr',
+              'center',
+              'table',
+              'tbody',
+              'tr',
+              'td',
+            }.contains(ct);
+          });
 
       if (hasBlockChildren) {
         for (final child in node.nodes) {
           walk(child);
         }
       } else {
-        final t = _cleanInlineText(node.text);
+        final t = _extractInlineWithRuby(node);
         if (t.isNotEmpty) {
-          blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
+          addParagraphOrDivider(t, centered: isCenteredElement(node));
         }
       }
     }
@@ -465,6 +670,66 @@ class EpubParser {
     }
 
     return blocks;
+  }
+
+  static String _extractInlineWithRuby(dom.Element element) {
+    final buf = StringBuffer();
+    void collect(dom.Node node) {
+      if (node is dom.Text) {
+        buf.write(node.text);
+        return;
+      }
+      if (node is! dom.Element) return;
+      final tag = node.localName?.toLowerCase() ?? '';
+      if (tag == 'script' || tag == 'style' || tag == 'rp') return;
+      if (tag == 'br') {
+        buf.write('\n');
+        return;
+      }
+      if (tag == 'ruby') {
+        buf.write(_extractRuby(node));
+        return;
+      }
+      for (final child in node.nodes) {
+        collect(child);
+      }
+    }
+
+    collect(element);
+    return NovelTextNormalizer.cleanParagraph(buf.toString());
+  }
+
+  /// Formats Japanese/Chinese light-novel `<ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>`
+  /// cleanly as `漢字（かんじ）` instead of raw concatenated text.
+  static String _extractRuby(dom.Element rubyEl) {
+    final baseBuf = StringBuffer();
+    final rtBuf = StringBuffer();
+    for (final child in rubyEl.nodes) {
+      if (child is dom.Text) {
+        baseBuf.write(child.text);
+      } else if (child is dom.Element) {
+        final ct = child.localName?.toLowerCase() ?? '';
+        if (ct == 'rp') continue;
+        if (ct == 'rt') {
+          rtBuf.write(child.text);
+        } else {
+          baseBuf.write(child.text);
+        }
+      }
+    }
+    final base = baseBuf.toString().trim();
+    final rt = rtBuf.toString().trim();
+    if (rt.isEmpty || rt == base) return base;
+    if (base.isEmpty) return rt;
+    return '$base（$rt）';
+  }
+
+  static String _safeDecodeUri(String input) {
+    try {
+      return Uri.decodeFull(input);
+    } catch (_) {
+      return input;
+    }
   }
 
   static String? _firstTextByLocalName(XmlNode node, String localName) {

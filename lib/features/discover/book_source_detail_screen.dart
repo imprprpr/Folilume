@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -7,6 +8,10 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
+import '../../core/sources/request_scheduler.dart';
+import '../../core/sources/source_diagnostics.dart';
+import '../../core/sources/user_agent_resolver.dart';
+import '../settings/settings_provider.dart';
 import 'discover_providers.dart';
 
 /// Per-source Material 3 Expressive configuration page (master toggle card,
@@ -24,6 +29,15 @@ class BookSourceDetailScreen extends ConsumerStatefulWidget {
 class _BookSourceDetailScreenState
     extends ConsumerState<BookSourceDetailScreen> {
   bool _testingConnection = false;
+  RequestToken? _testToken;
+  SourceDiagnosticReport? _diagnosticReport;
+
+  @override
+  void dispose() {
+    _testToken?.cancel(reason: 'leave_detail');
+    _testToken = null;
+    super.dispose();
+  }
 
   BookSource? _currentSource(List<BookSource> list) {
     return list.cast<BookSource?>().firstWhere(
@@ -99,11 +113,18 @@ class _BookSourceDetailScreenState
   }
 
   Future<void> _editUserAgent(BookSource source) async {
+    final globalDefaultUa = ref.read(settingsProvider).defaultUserAgent;
+    final fallbackUa = UserAgentResolver.resolveFallbackForSource(
+      source,
+      globalDefault: globalDefaultUa,
+    );
     final result = await showInputDialog<String>(
       context: context,
       builder: (ctx, dialogRef, fields) {
         final ctrl = fields.controller('ctrl', text: source.userAgent);
         return AlertDialog(
+          scrollable: true,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
           title: const Text('UserAgent 标识'),
           content: SizedBox(
             width: 440,
@@ -112,29 +133,40 @@ class _BookSourceDetailScreenState
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  '留空则使用默认标识：${BookSource.defaultUserAgent}',
+                  '留空则回退到「${fallbackUa.layer.label}」：${fallbackUa.value}',
                   style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                     color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    height: 1.4,
                   ),
                 ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: ctrl,
+                  minLines: 2,
                   maxLines: 3,
                   autofocus: true,
                   decoration: const InputDecoration(
-                    hintText: '输入自定义 User-Agent…',
+                    hintText: '输入自定义 User-Agent（空白视为未设置）…',
                   ),
                 ),
               ],
             ),
           ),
+          actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
           actions: [
             TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ),
               onPressed: () => Navigator.pop(ctx, ''),
               child: const Text('恢复默认'),
             ),
             TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ),
               onPressed: () => Navigator.pop(ctx),
               child: const Text('取消'),
             ),
@@ -420,43 +452,132 @@ class _BookSourceDetailScreenState
   }
 
   Future<void> _clearCookies(BookSource source) async {
-    await ref
-        .read(bookSourcesProvider.notifier)
-        .updateSource(source.copyWith(cookieHeader: ''));
+    final hasManual = source.cookieHeader.trim().isNotEmpty;
+    final hasRuntime = ref
+        .read(sourceCookieStoreProvider)
+        .hasRuntimeSession(source.id);
+
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+        title: const Text('清除本源会话'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '仅作用于「${source.name}」（${source.displayDomain}），不影响其他同域或跨域书源。',
+              style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                height: 1.45,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              '当前状态：${hasRuntime ? '存在运行期登录会话' : '无缓存运行期会话'} · ${hasManual ? '已配置手工 Cookies' : '未配置手工 Cookies'}',
+              style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                color: Theme.of(ctx).colorScheme.onSurface,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+        actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+        actions: [
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            ),
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          if (hasManual)
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+              ),
+              onPressed: () => Navigator.pop(ctx, 'session_only'),
+              child: const Text('仅清会话（保留手工）'),
+            ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(ctx, hasManual ? 'all' : 'session_only'),
+            child: Text(hasManual ? '全部清除' : '清除会话'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || choice == null) return;
+    ref.read(bookSourceServiceProvider).clearSession(source.id);
+    await ref.read(mangaSourceEngineProvider).clearSession(source.id);
+    ref.read(sourceSessionRevisionsProvider.notifier).bump(source.id);
+    if (choice == 'all' && hasManual) {
+      await ref
+          .read(bookSourcesProvider.notifier)
+          .updateSource(source.copyWith(cookieHeader: ''));
+    }
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        content: Text('已清除 ${source.displayDomain} 的 Cookies'),
+        content: Text(
+          choice == 'all'
+              ? '已清除 ${source.name} 的运行期会话与手工 Cookies'
+              : '已清除 ${source.name} 的运行期会话${hasManual ? '（已保留手工 Cookies）' : ''}',
+        ),
       ),
     );
   }
 
   Future<void> _testConnectivity(BookSource source) async {
     if (_testingConnection) return;
+    _testToken?.cancel(reason: 'retest');
+    final token = RequestToken(timeout: const Duration(seconds: 22));
+    _testToken = token;
     setState(() => _testingConnection = true);
     try {
-      final results = await ref
-          .read(bookSourceServiceProvider)
-          .searchOrBrowse(source, query: '');
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('连接成功：解析到 ${results.length} 条可用书籍'),
-        ),
-      );
+      final report = await ref
+          .read(sourceDiagnosticsServiceProvider)
+          .diagnose(source, token: token);
+      if (!mounted || token.isCancelled) return;
+      setState(() => _diagnosticReport = report);
+    } on RequestCancelledException {
+      return;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,
-          content: Text('连接测试失败：$e'),
+          content: Text(
+            '诊断执行异常：${DiagnosticSanitizer.sanitizeText(e.toString(), source: source)}',
+          ),
         ),
       );
     } finally {
+      if (identical(_testToken, token)) {
+        _testToken = null;
+      }
       if (mounted) setState(() => _testingConnection = false);
     }
+  }
+
+  Future<void> _copyDiagnosticReport(SourceDiagnosticReport report) async {
+    await Clipboard.setData(ClipboardData(text: report.toSanitizedLog()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text('已复制脱敏诊断报告（已自动移除 Cookie、密码与查询参数）'),
+      ),
+    );
   }
 
   Future<void> _openInBrowser(BookSource source) async {
@@ -487,6 +608,22 @@ class _BookSourceDetailScreenState
     }
 
     final notifier = ref.read(bookSourcesProvider.notifier);
+    final globalDefaultUa = ref.watch(
+      settingsProvider.select((s) => s.defaultUserAgent),
+    );
+    final resolvedUa = source.resolveUserAgent(globalDefault: globalDefaultUa);
+    final uaBadgeBg = switch (resolvedUa.layer) {
+      UserAgentLayer.sourceOverride => scheme.primaryContainer,
+      UserAgentLayer.ruleBuiltIn => scheme.secondaryContainer,
+      UserAgentLayer.globalDefault => scheme.tertiaryContainer,
+      _ => scheme.surfaceContainerHighest,
+    };
+    final uaBadgeFg = switch (resolvedUa.layer) {
+      UserAgentLayer.sourceOverride => scheme.onPrimaryContainer,
+      UserAgentLayer.ruleBuiltIn => scheme.onSecondaryContainer,
+      UserAgentLayer.globalDefault => scheme.onTertiaryContainer,
+      _ => scheme.onSurfaceVariant,
+    };
 
     return Scaffold(
       appBar: AppBar(
@@ -646,16 +783,42 @@ class _BookSourceDetailScreenState
                       Icons.devices_other_rounded,
                       color: scheme.onSurfaceVariant,
                     ),
-                    title: const Text('UserAgent 标识'),
-                    subtitle: Text(
-                      source.userAgent.trim().isEmpty
-                          ? '默认：${BookSource.defaultUserAgent}'
-                          : source.userAgent,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: scheme.onSurfaceVariant,
-                        height: 1.35,
+                    title: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        const Text('UserAgent 标识'),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: uaBadgeBg,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            resolvedUa.layer.label,
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: uaBadgeFg,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        resolvedUa.value,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: scheme.onSurfaceVariant,
+                          height: 1.35,
+                        ),
                       ),
                     ),
                     trailing: const Icon(Icons.chevron_right_rounded, size: 20),
@@ -705,9 +868,9 @@ class _BookSourceDetailScreenState
                       Icons.cleaning_services_outlined,
                       color: scheme.onSurfaceVariant,
                     ),
-                    title: const Text('清除 Cookies'),
+                    title: const Text('清除本源会话'),
                     subtitle: Text(
-                      '仅清除当前书源域名的授权 Cookie',
+                      '仅清除当前书源的运行期登录态，可选是否保留手工 Cookies',
                       style: TextStyle(color: scheme.onSurfaceVariant),
                     ),
                     onTap: () => _clearCookies(source),
@@ -764,11 +927,29 @@ class _BookSourceDetailScreenState
                           ),
                     title: const Text('测试书源连通性'),
                     subtitle: Text(
-                      '验证当前 UserAgent、认证与地址是否可正常解析',
+                      _testingConnection
+                          ? '正在依次检测平台能力、连接、响应、登录、规则解析与封面图…'
+                          : '分阶段诊断连接、响应、登录、规则解析、空结果与图片加载',
                       style: TextStyle(color: scheme.onSurfaceVariant),
                     ),
+                    trailing: _testingConnection
+                        ? TextButton(
+                            onPressed: () {
+                              _testToken?.cancel(reason: 'user_cancelled');
+                              setState(() => _testingConnection = false);
+                            },
+                            child: const Text('停止'),
+                          )
+                        : null,
                     onTap: () => _testConnectivity(source),
                   ),
+                  if (_diagnosticReport != null &&
+                      _diagnosticReport!.sourceId == source.id)
+                    _DiagnosticReportPanel(
+                      report: _diagnosticReport!,
+                      onCopy: () => _copyDiagnosticReport(_diagnosticReport!),
+                      onClear: () => setState(() => _diagnosticReport = null),
+                    ),
                   ListTile(
                     leading: Icon(
                       Icons.open_in_new_rounded,
@@ -788,6 +969,199 @@ class _BookSourceDetailScreenState
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _DiagnosticReportPanel extends StatelessWidget {
+  const _DiagnosticReportPanel({
+    required this.report,
+    required this.onCopy,
+    required this.onClear,
+  });
+
+  final SourceDiagnosticReport report;
+  final VoidCallback onCopy;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isOk = report.outcome.isHealthy;
+    final isWarn =
+        report.outcome == DiagnosticOutcome.emptyResult ||
+        report.outcome == DiagnosticOutcome.platformUnsupported ||
+        report.outcome == DiagnosticOutcome.imageFailed;
+    final badgeBg = isOk
+        ? scheme.primaryContainer
+        : isWarn
+        ? scheme.tertiaryContainer
+        : scheme.errorContainer;
+    final badgeFg = isOk
+        ? scheme.onPrimaryContainer
+        : isWarn
+        ? scheme.onTertiaryContainer
+        : scheme.onErrorContainer;
+    final statusIcon = isOk
+        ? Icons.check_circle_rounded
+        : isWarn
+        ? Icons.warning_amber_rounded
+        : Icons.error_outline_rounded;
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(14, 2, 14, 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: badgeFg.withValues(alpha: 0.22),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: badgeBg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(statusIcon, size: 15, color: badgeFg),
+                    const SizedBox(width: 5),
+                    Text(
+                      report.outcome.label,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: badgeFg,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (report.failedStage != null)
+                Text(
+                  '阶段：${report.failedStage!.label}',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: badgeFg,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              const Spacer(),
+              Text(
+                '${report.totalDurationMs} ms',
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            report.summary,
+            style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+              height: 1.4,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '平台能力：${report.platformSummary}\nUA 层级：${report.uaLayerLabel} · 脱敏入口：${report.sanitizedBaseUrl}',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: scheme.onSurfaceVariant,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 10),
+          for (final step in report.steps)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 5),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Icon(
+                      step.skipped
+                          ? Icons.remove_circle_outline_rounded
+                          : step.passed
+                          ? Icons.check_circle_outline_rounded
+                          : Icons.cancel_outlined,
+                      size: 15,
+                      color: step.skipped
+                          ? scheme.onSurfaceVariant
+                          : step.passed
+                          ? scheme.primary
+                          : scheme.error,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '${step.stage.label}（${step.durationMs}ms）：${step.summary}',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: step.passed || step.skipped
+                            ? scheme.onSurface
+                            : scheme.error,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (report.nextActions.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              '建议下一步',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: scheme.primary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 4),
+            for (final action in report.nextActions)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  '• $action',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    height: 1.38,
+                  ),
+                ),
+              ),
+          ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: onCopy,
+                icon: const Icon(Icons.copy_rounded, size: 15),
+                label: const Text('复制脱敏报告'),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: onClear,
+                child: const Text('清除'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

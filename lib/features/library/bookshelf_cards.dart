@@ -14,6 +14,7 @@ class ContinueReadingCard extends StatelessWidget {
     required this.gradientColors,
     required this.isDesktop,
     required this.onContinue,
+    this.onLongPress,
   });
 
   final BookItem book;
@@ -22,6 +23,7 @@ class ContinueReadingCard extends StatelessWidget {
   final List<Color> gradientColors;
   final bool isDesktop;
   final VoidCallback onContinue;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +32,7 @@ class ContinueReadingCard extends StatelessWidget {
 
     return LuminaSpringPressable(
       onTap: onContinue,
+      onLongPress: onLongPress,
       pressedScale: 0.982,
       hoverScale: 1.008,
       borderRadius: BorderRadius.circular(20),
@@ -181,6 +184,9 @@ class BookGridCard extends StatelessWidget {
     required this.onToggleFavorite,
     required this.onUpdateCollections,
     required this.onDelete,
+    this.selectionMode = false,
+    this.selected = false,
+    this.onEnterSelection,
   });
 
   final BookItem book;
@@ -189,6 +195,9 @@ class BookGridCard extends StatelessWidget {
   final VoidCallback onToggleFavorite;
   final ValueChanged<List<String>> onUpdateCollections;
   final VoidCallback onDelete;
+  final bool selectionMode;
+  final bool selected;
+  final VoidCallback? onEnterSelection;
 
   @override
   Widget build(BuildContext context) {
@@ -201,111 +210,164 @@ class BookGridCard extends StatelessWidget {
       hoverScale: 1.022,
       enableHaptics: true,
       onTap: onTap,
-      onLongPress: () => _showActions(context),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(16),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.08),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-              ),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  BookCoverArt(book: book, borderRadius: 16),
-                  if (book.isFavorite)
-                    Positioned(
-                      top: 7,
-                      right: 7,
-                      child: Container(
-                        padding: const EdgeInsets.all(4),
+      onLongPress: selectionMode
+          ? onTap
+          : (onEnterSelection ?? () => _showActions(context)),
+      child: AnimatedScale(
+        scale: selectionMode && selected ? 0.96 : 1.0,
+        duration: LuminaMotion.microDuration,
+        curve: LuminaMotion.emphasizedDecelerate,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: AnimatedContainer(
+                duration: LuminaMotion.microDuration,
+                curve: LuminaMotion.emphasizedDecelerate,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(16),
+                  border: selectionMode && selected
+                      ? Border.all(color: scheme.primary, width: 2.5)
+                      : null,
+                  boxShadow: [
+                    BoxShadow(
+                      color: selectionMode && selected
+                          ? scheme.primary.withValues(alpha: 0.24)
+                          : Colors.black.withValues(alpha: 0.08),
+                      blurRadius: selectionMode && selected ? 14 : 12,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    BookCoverArt(book: book, borderRadius: 14),
+                    if (selectionMode && selected)
+                      DecoratedBox(
                         decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.50),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.star_rounded,
-                          size: 13,
-                          color: Color(0xFFFFCA28),
+                          borderRadius: BorderRadius.circular(14),
+                          color: scheme.primary.withValues(alpha: 0.16),
                         ),
                       ),
-                    ),
-                  if (book.progress > 0.005)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: ClipRRect(
-                        borderRadius: const BorderRadius.vertical(
-                          bottom: Radius.circular(16),
-                        ),
-                        child: LinearProgressIndicator(
-                          value: book.progress,
-                          minHeight: 3.5,
-                          backgroundColor: Colors.black.withValues(alpha: 0.28),
+                    if (selectionMode)
+                      Positioned(
+                        top: 8,
+                        left: 8,
+                        child: AnimatedContainer(
+                          duration: LuminaMotion.microDuration,
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: selected
+                                ? scheme.primary
+                                : Colors.black.withValues(alpha: 0.45),
+                            border: Border.all(
+                              color: selected
+                                  ? scheme.primary
+                                  : Colors.white.withValues(alpha: 0.90),
+                              width: 1.8,
+                            ),
+                          ),
+                          child: selected
+                              ? Icon(
+                                  Icons.check_rounded,
+                                  size: 15,
+                                  color: scheme.onPrimary,
+                                )
+                              : null,
                         ),
                       ),
-                    ),
-                ],
+                    if (book.isFavorite)
+                      Positioned(
+                        top: 7,
+                        right: 7,
+                        child: Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.50),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.star_rounded,
+                            size: 13,
+                            color: Color(0xFFFFCA28),
+                          ),
+                        ),
+                      ),
+                    if (book.progress > 0.005)
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: ClipRRect(
+                          borderRadius: const BorderRadius.vertical(
+                            bottom: Radius.circular(14),
+                          ),
+                          child: LinearProgressIndicator(
+                            value: book.progress,
+                            minHeight: 3.5,
+                            backgroundColor: Colors.black.withValues(
+                              alpha: 0.28,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  book.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodyMedium
-                      ?.copyWith(fontWeight: FontWeight.w600),
-                ),
-              ),
-              SizedBox(
-                width: 24,
-                height: 24,
-                child: IconButton(
-                  padding: EdgeInsets.zero,
-                  iconSize: 16,
-                  tooltip: '更多操作',
-                  onPressed: () => _showActions(context),
-                  icon: Icon(
-                    Icons.more_vert_rounded,
-                    color: scheme.onSurfaceVariant,
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    book.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodyMedium
+                        ?.copyWith(fontWeight: FontWeight.w600),
                   ),
                 ),
-              ),
-            ],
-          ),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  book.author,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
+                if (!selectionMode)
+                  SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      iconSize: 16,
+                      tooltip: '更多操作',
+                      onPressed: () => _showActions(context),
+                      icon: Icon(
+                        Icons.more_vert_rounded,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    book.author,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
                 ),
-              ),
-              if (pct > 0)
-                Text(
-                  '$pct%',
-                  style: Theme.of(context).textTheme.labelSmall
-                      ?.copyWith(color: scheme.onSurfaceVariant),
-                ),
-            ],
-          ),
-        ],
+                if (pct > 0)
+                  Text(
+                    '$pct%',
+                    style: Theme.of(context).textTheme.labelSmall
+                        ?.copyWith(color: scheme.onSurfaceVariant),
+                  ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -399,6 +461,16 @@ class BookGridCard extends StatelessWidget {
                   }
                 },
               ),
+              if (onEnterSelection != null)
+                ListTile(
+                  leading: const Icon(Icons.checklist_rounded),
+                  title: const Text('批量选择管理'),
+                  subtitle: const Text('长按任意书籍或漫画也可直接进入多选'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    onEnterSelection!();
+                  },
+                ),
               ListTile(
                 leading: Icon(
                   Icons.delete_outline_rounded,

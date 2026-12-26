@@ -24,7 +24,9 @@ import 'widgets/realistic_page_turn_view.dart';
 Future<ParsedReflowableBook> _parseReflowableFileTask(
   ({String path, BookFormat format, String fallbackTitle}) args,
 ) async {
-  final bytes = await File(args.path).readAsBytes();
+  final file = File(args.path);
+  final bytes = await file.readAsBytes();
+  final baseDir = file.parent.path;
   switch (args.format) {
     case BookFormat.epub:
       return EpubParser.parse(bytes, fallbackTitle: args.fallbackTitle);
@@ -33,13 +35,25 @@ Future<ParsedReflowableBook> _parseReflowableFileTask(
     case BookFormat.docx:
       return DocxParser.parse(bytes, fallbackTitle: args.fallbackTitle);
     case BookFormat.html:
-      return HtmlNovelParser.parse(bytes, fallbackTitle: args.fallbackTitle);
+      return HtmlNovelParser.parse(
+        bytes,
+        fallbackTitle: args.fallbackTitle,
+        baseDirectory: baseDir,
+      );
     case BookFormat.markdown:
-      return MarkdownParser.parse(bytes, fallbackTitle: args.fallbackTitle);
+      return MarkdownParser.parse(
+        bytes,
+        fallbackTitle: args.fallbackTitle,
+        baseDirectory: baseDir,
+      );
     case BookFormat.rtf:
       return RtfParser.parse(bytes, fallbackTitle: args.fallbackTitle);
     case BookFormat.txt:
-      return TxtParser.parse(bytes, fallbackTitle: args.fallbackTitle);
+      return TxtParser.parse(
+        bytes,
+        fallbackTitle: args.fallbackTitle,
+        baseDirectory: baseDir,
+      );
     case BookFormat.fb2:
       return Fb2Parser.parse(
         unwrapFb2Bytes(bytes),
@@ -823,6 +837,7 @@ class _ReflowableReaderScreenState
               topPad: topPad,
               bottomPad: bottomPad,
               horizontalPad: hPad,
+              usableHeight: usableH,
             );
           },
         );
@@ -896,6 +911,7 @@ class _SingleBookPageView extends StatelessWidget {
     required this.topPad,
     required this.bottomPad,
     required this.horizontalPad,
+    required this.usableHeight,
   });
 
   final BookChapter chapter;
@@ -908,6 +924,7 @@ class _SingleBookPageView extends StatelessWidget {
   final double topPad;
   final double bottomPad;
   final double horizontalPad;
+  final double usableHeight;
 
   @override
   Widget build(BuildContext context) {
@@ -953,33 +970,46 @@ class _SingleBookPageView extends StatelessWidget {
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 720),
-              child: ClipRect(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (page.isFirstPageOfChapter) ...[
-                      Text(
-                        '${chapterIndex + 1} / $totalChapters · ${chapter.title}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          letterSpacing: 0.6,
-                          color: paper.mutedForeground,
-                        ),
+              child: page.isIllustrationPlatePage && page.blocks.length == 1
+                  ? Center(
+                      child: _IllustrationPlateWidget(
+                        block: page.blocks.first,
+                        paper: paper,
+                        maxHeight: (usableHeight * 0.90).clamp(220.0, 960.0),
+                        isDedicatedPlate: true,
+                        isPaginated: true,
                       ),
-                      const SizedBox(height: 8),
-                      Divider(
-                        color: paper.mutedForeground.withValues(alpha: 0.2),
-                        height: 1,
+                    )
+                  : ClipRect(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (page.isFirstPageOfChapter &&
+                              !chapter.isIllustrationOnly) ...[
+                            Text(
+                              '${chapterIndex + 1} / $totalChapters · ${chapter.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                letterSpacing: 0.6,
+                                color: paper.mutedForeground,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Divider(
+                              color: paper.mutedForeground.withValues(
+                                alpha: 0.2,
+                              ),
+                              height: 1,
+                            ),
+                            const SizedBox(height: 16),
+                          ],
+                          for (final b in page.blocks)
+                            _buildBlockWidget(context, b, baseStyle),
+                        ],
                       ),
-                      const SizedBox(height: 16),
-                    ],
-                    for (final b in page.blocks)
-                      _buildBlockWidget(b, baseStyle),
-                  ],
-                ),
-              ),
+                    ),
             ),
           ),
         ),
@@ -1018,40 +1048,56 @@ class _SingleBookPageView extends StatelessWidget {
     );
   }
 
-  Widget _buildBlockWidget(ContentBlock b, TextStyle baseStyle) {
+  Widget _buildBlockWidget(
+    BuildContext context,
+    ContentBlock b,
+    TextStyle baseStyle,
+  ) {
     switch (b.type) {
       case ContentBlockType.heading1:
         return Padding(
           padding: const EdgeInsets.only(top: 6, bottom: 14),
-          child: Text(
-            b.text,
-            style: baseStyle.copyWith(
-              fontSize: settings.fontSize * 1.44,
-              fontWeight: FontWeight.w700,
-              height: 1.38,
+          child: SizedBox(
+            width: double.infinity,
+            child: Text(
+              b.text,
+              textAlign: b.centered ? TextAlign.center : TextAlign.start,
+              style: baseStyle.copyWith(
+                fontSize: settings.fontSize * 1.44,
+                fontWeight: FontWeight.w700,
+                height: 1.38,
+              ),
             ),
           ),
         );
       case ContentBlockType.heading2:
         return Padding(
           padding: const EdgeInsets.only(top: 8, bottom: 12),
-          child: Text(
-            b.text,
-            style: baseStyle.copyWith(
-              fontSize: settings.fontSize * 1.24,
-              fontWeight: FontWeight.w700,
-              height: 1.38,
+          child: SizedBox(
+            width: double.infinity,
+            child: Text(
+              b.text,
+              textAlign: b.centered ? TextAlign.center : TextAlign.start,
+              style: baseStyle.copyWith(
+                fontSize: settings.fontSize * 1.24,
+                fontWeight: FontWeight.w700,
+                height: 1.38,
+              ),
             ),
           ),
         );
       case ContentBlockType.heading3:
         return Padding(
           padding: const EdgeInsets.only(top: 8, bottom: 8),
-          child: Text(
-            b.text,
-            style: baseStyle.copyWith(
-              fontSize: settings.fontSize * 1.12,
-              fontWeight: FontWeight.w600,
+          child: SizedBox(
+            width: double.infinity,
+            child: Text(
+              b.text,
+              textAlign: b.centered ? TextAlign.center : TextAlign.start,
+              style: baseStyle.copyWith(
+                fontSize: settings.fontSize * 1.12,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         );
@@ -1072,41 +1118,34 @@ class _SingleBookPageView extends StatelessWidget {
           ),
         );
       case ContentBlockType.divider:
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          child: Divider(color: paper.mutedForeground.withValues(alpha: 0.25)),
-        );
+        return _SceneDividerWidget(paper: paper, verticalPadding: 10);
       case ContentBlockType.image:
         if (b.imageBytes == null) return const SizedBox.shrink();
-        final isAnim = MediaFormatUtils.isAnimatedImageBytes(b.imageBytes!);
+        final double maxH = b.isSmallOrnament
+            ? 128.0
+            : (usableHeight * (b.isWideSpread ? 0.54 : 0.60)).clamp(
+                160.0,
+                520.0,
+              );
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 10),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 280),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: Image.memory(
-                  b.imageBytes!,
-                  fit: BoxFit.contain,
-                  gaplessPlayback: true,
-                  color: (!paper.isDark && !isAnim) ? paper.background : null,
-                  colorBlendMode: (!paper.isDark && !isAnim)
-                      ? BlendMode.multiply
-                      : null,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
-              ),
-            ),
+          child: _IllustrationPlateWidget(
+            block: b,
+            paper: paper,
+            maxHeight: maxH,
+            isPaginated: true,
           ),
         );
       case ContentBlockType.paragraph:
         return Padding(
           padding: const EdgeInsets.only(bottom: 12),
-          child: Text(
-            b.indent ? '　　${b.text}' : b.text,
-            textAlign: TextAlign.justify,
-            style: baseStyle,
+          child: SizedBox(
+            width: double.infinity,
+            child: Text(
+              b.indent ? '　　${b.text}' : b.text,
+              textAlign: b.centered ? TextAlign.center : TextAlign.justify,
+              style: baseStyle,
+            ),
           ),
         );
     }
@@ -1260,40 +1299,34 @@ class _ChapterReadingView extends StatelessWidget {
             ),
           );
         case ContentBlockType.divider:
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 20),
-            child: Divider(
-              color: paper.mutedForeground.withValues(alpha: 0.25),
-            ),
-          );
+          return _SceneDividerWidget(paper: paper, verticalPadding: 16);
         case ContentBlockType.image:
           if (b.imageBytes == null) return const SizedBox.shrink();
-          final isAnim = MediaFormatUtils.isAnimatedImageBytes(b.imageBytes!);
+          final screenH = MediaQuery.sizeOf(context).height;
+          final double maxH = b.isSmallOrnament
+              ? 140.0
+              : b.isBookPlate
+              ? (screenH * 0.78).clamp(320.0, 900.0)
+              : (screenH * 0.62).clamp(240.0, 620.0);
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 18),
-            child: Center(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.memory(
-                  b.imageBytes!,
-                  fit: BoxFit.contain,
-                  gaplessPlayback: true,
-                  color: (!paper.isDark && !isAnim) ? paper.background : null,
-                  colorBlendMode: (!paper.isDark && !isAnim)
-                      ? BlendMode.multiply
-                      : null,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                ),
-              ),
+            child: _IllustrationPlateWidget(
+              block: b,
+              paper: paper,
+              maxHeight: maxH,
+              isDedicatedPlate: b.isBookPlate,
             ),
           );
         case ContentBlockType.paragraph:
           return Padding(
             padding: const EdgeInsets.only(bottom: 14),
-            child: Text(
-              '　　${b.text}',
-              textAlign: TextAlign.justify,
-              style: baseStyle,
+            child: SizedBox(
+              width: double.infinity,
+              child: Text(
+                b.centered ? b.text : '　　${b.text}',
+                textAlign: b.centered ? TextAlign.center : TextAlign.justify,
+                style: baseStyle,
+              ),
             ),
           );
       }
@@ -1485,6 +1518,303 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
           child: const Text('关闭'),
         ),
       ],
+    );
+  }
+}
+
+/// Editorial light-novel scene break divider (`── ◇ ──`).
+class _SceneDividerWidget extends StatelessWidget {
+  const _SceneDividerWidget({
+    required this.paper,
+    this.verticalPadding = 14,
+  });
+
+  final PaperPreset paper;
+  final double verticalPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final lineColor = paper.mutedForeground.withValues(alpha: 0.24);
+    final glyphColor = paper.mutedForeground.withValues(alpha: 0.52);
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: verticalPadding),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          SizedBox(width: 48, child: Divider(color: lineColor, height: 1)),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Text(
+              '◇',
+              style: TextStyle(fontSize: 11, color: glyphColor, height: 1.0),
+            ),
+          ),
+          SizedBox(width: 48, child: Divider(color: lineColor, height: 1)),
+        ],
+      ),
+    );
+  }
+}
+
+/// True-color light-novel illustration plate supporting full-page inserts,
+/// double-page spreads, captions, and tap-to-zoom full-screen lightbox.
+class _IllustrationPlateWidget extends StatelessWidget {
+  const _IllustrationPlateWidget({
+    required this.block,
+    required this.paper,
+    required this.maxHeight,
+    this.isDedicatedPlate = false,
+    this.isPaginated = false,
+  });
+
+  final ContentBlock block;
+  final PaperPreset paper;
+  final double maxHeight;
+  final bool isDedicatedPlate;
+
+  /// In paginated (curl/slide) mode, keep single-taps on the image body
+  /// transparent to page-turn & center-menu zones; open the zoom lightbox via
+  /// the dedicated zoom pill or double-tap so edge taps always turn pages.
+  final bool isPaginated;
+
+  void _openLightbox(BuildContext context) {
+    final bytes = block.imageBytes;
+    if (bytes == null || bytes.isEmpty) return;
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: '关闭插图预览',
+      barrierColor: Colors.black.withValues(alpha: 0.92),
+      transitionDuration: const Duration(milliseconds: 220),
+      pageBuilder: (ctx, _, _) =>
+          _IllustrationLightboxView(bytes: bytes, caption: block.caption),
+      transitionBuilder: (_, anim, _, child) => FadeTransition(
+        opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
+        child: child,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = block.imageBytes;
+    if (bytes == null || bytes.isEmpty) return const SizedBox.shrink();
+
+    final isAnim = MediaFormatUtils.isAnimatedImageBytes(bytes);
+    final caption = block.caption;
+    final hasCaption = caption != null && caption.isNotEmpty;
+    final showZoomBadge = !block.isSmallOrnament;
+    final captionReserve = hasCaption ? 34.0 : 0.0;
+    final effectiveImageMaxH = (maxHeight - captionReserve).clamp(80.0, 960.0);
+
+    final ratio = block.aspectRatio;
+    final baseImage = Image.memory(
+      bytes,
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+      cacheWidth: isAnim ? null : 1440,
+      filterQuality: FilterQuality.medium,
+      errorBuilder: (_, _, _) => const SizedBox.shrink(),
+    );
+    final sizedImage = ratio != null && ratio > 0
+        ? AspectRatio(aspectRatio: ratio, child: baseImage)
+        : baseImage;
+
+    final imageChild = ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: effectiveImageMaxH),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: paper.mutedForeground.withValues(alpha: 0.16),
+          ),
+          boxShadow: paper.isDark || block.isSmallOrnament
+              ? null
+              : [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.08),
+                    blurRadius: isDedicatedPlate ? 16 : 10,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              sizedImage,
+              if (showZoomBadge)
+                Positioned(
+                  right: 10,
+                  bottom: 10,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _openLightbox(context),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.62),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.16),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.zoom_in_rounded,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            block.isWideSpread ? '跨页插图' : '查看大图',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (block.isSmallOrnament || isPaginated)
+            imageChild
+          else
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _openLightbox(context),
+              child: imageChild,
+            ),
+          if (hasCaption) ...[
+            const SizedBox(height: 8),
+            Text(
+              caption,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.4,
+                color: paper.mutedForeground,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _IllustrationLightboxView extends StatefulWidget {
+  const _IllustrationLightboxView({required this.bytes, this.caption});
+
+  final Uint8List bytes;
+  final String? caption;
+
+  @override
+  State<_IllustrationLightboxView> createState() =>
+      _IllustrationLightboxViewState();
+}
+
+class _IllustrationLightboxViewState extends State<_IllustrationLightboxView> {
+  final _transformCtrl = TransformationController();
+
+  @override
+  void dispose() {
+    _transformCtrl.dispose();
+    super.dispose();
+  }
+
+  void _toggleDoubleTapZoom() {
+    final zoomed = _transformCtrl.value.getMaxScaleOnAxis() > 1.2;
+    _transformCtrl.value = zoomed
+        ? Matrix4.identity()
+        : (Matrix4.identity()..scaleByDouble(2.2, 2.2, 1.0, 1.0));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          GestureDetector(
+            onDoubleTap: _toggleDoubleTapZoom,
+            child: InteractiveViewer(
+              transformationController: _transformCtrl,
+              minScale: 1.0,
+              maxScale: 4.5,
+              child: Center(
+                child: Image.memory(
+                  widget.bytes,
+                  fit: BoxFit.contain,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.high,
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: MediaQuery.paddingOf(context).top + 12,
+            right: 14,
+            child: IconButton.filledTonal(
+              style: IconButton.styleFrom(
+                backgroundColor: Colors.black.withValues(alpha: 0.6),
+                foregroundColor: Colors.white,
+              ),
+              tooltip: '关闭',
+              onPressed: () => Navigator.of(context).pop(),
+              icon: const Icon(Icons.close_rounded),
+            ),
+          ),
+          if (widget.caption != null && widget.caption!.isNotEmpty)
+            Positioned(
+              left: 20,
+              right: 20,
+              bottom: MediaQuery.paddingOf(context).bottom + 20,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.66),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    widget.caption!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

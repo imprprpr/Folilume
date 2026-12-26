@@ -1,5 +1,7 @@
 # Lumina Read
 
+[后续迭代开发计划与验收清单](docs/development-roadmap.md)
+
 跨平台电子书与漫画阅读器（**Windows · macOS · Android**），基于 **Flutter + Material 3 Expressive** 与 **Google AI-Era Visual Identity** 设计语言构建。
 
 ## 已实现核心能力
@@ -38,6 +40,22 @@ flutter run -d <device-id>
 # 4. macOS 运行（需在 macOS 环境下）
 flutter run -d macos
 ```
+
+## v1.4.2+9
+
+- **网络请求与书源兼容性（N1–N7）**：
+  - 分层 User-Agent 解析（请求显式头 > 规则内置 > 书源独立配置 > 用户全局默认 > 应用内置默认），外观页与书源详情页支持生效层级展示与恢复默认，兼容旧版平铺规则与旧包导入；
+  - 按书源隔离 Cookie 会话（区分手工配置、运行期服务端会话与脚本读写，支持过期/登出、重定向跨域剥离凭据、以及「仅清会话保留手工 / 全部清除」）；
+  - 统一远端封面、书架封面、正文、预取与失败重试的图片请求头与作用域缓存键（`ScopedNetworkImage`），会话刷新自动失效旧缓存且同 URL 跨源不串用；
+  - Dart 与 Android 原生双侧任务取消令牌（`RequestToken` / `EngineTaskControl`）与优先级并发调度（`SourceRequestScheduler` / `SourceTaskScheduler`），切源、重复搜索、离页或点击「停止」立即中止在途 HTTP/OkHttp/Rhino 任务且不误伤并发下载，交互加载预留独占槽位，GET 429/5xx 有界退避且不重试 POST/4xx；
+  - 书源详情页新增 N7 分阶段连通性诊断（平台能力、连接建立、响应状态、登录与鉴权、规则解析、结果校验、封面图加载）与一键复制脱敏诊断报告。
+- **轻小说多格式插图排版与阅读体验优化**：
+  - 适配 EPUB / MOBI / AZW3 / KF8 / FB2 / DOCX / HTML / Markdown / RTF / TXT 多格式内嵌与引用插图解析，保留原色画框排版、分页独立插图页与全屏缩放灯箱；
+  - 修复进入漫画/阅读页前点击过搜索栏、退出后自动恢复焦点并拉起输入法的问题，独立拆分书架与漫画页搜索焦点。
+- **书架与漫画管理增强**：
+  - 新增书架、漫画页与收藏夹长按进入批量多选模式（全选、批量整理到收藏夹、批量从当前夹移出/取消收藏、二次确认原子批量删除、系统返回键退出多选）；
+  - 新增书架与漫画页独立 6 种持久化排序方式（最近观看、添加时间新→旧/旧→新、书名 A→Z、阅读进度高→低、作者 A→Z）。
+- **验证基线**：`flutter analyze --no-pub` 0 告警，`flutter test --no-pub` **99 / 99 通过**，Android Kotlin 原生引擎单元测试 **10 / 10 通过**；在 Android 17（V2454A）独立 QA 测试包上完成原地升级、数据留存与全链路 ADB 真机实测。
 
 ## v1.4.1+8
 

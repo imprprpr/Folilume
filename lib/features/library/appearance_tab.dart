@@ -5,10 +5,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
+import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/parsers/media_format_utils.dart';
+import '../../core/sources/user_agent_resolver.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/paper_theme.dart';
+import '../../core/widgets/input_dialog.dart';
 import '../settings/settings_provider.dart';
 
 class AppearanceTab extends ConsumerStatefulWidget {
@@ -70,11 +73,81 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
     }
   }
 
+  Future<void> _editGlobalUserAgent(String currentGlobalUa) async {
+    final result = await showInputDialog<String>(
+      context: context,
+      builder: (ctx, dialogRef, fields) {
+        final ctrl = fields.controller('globalUaCtrl', text: currentGlobalUa);
+        return AlertDialog(
+          scrollable: true,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          title: const Text('全局默认 User-Agent'),
+          content: SizedBox(
+            width: 460,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '仅在书源未设置独立 UA 且规则未内置 UA 时生效，不会改写已有书源配置。\n留空则使用应用内置默认：${BookSource.defaultUserAgent}',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: ctrl,
+                  minLines: 2,
+                  maxLines: 3,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    hintText: '输入全局默认 User-Agent（空白视为未设置）…',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+          actions: [
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ),
+              onPressed: () => Navigator.pop(ctx, ''),
+              child: const Text('恢复默认'),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              ),
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (mounted && result != null) {
+      ref.read(settingsProvider.notifier).setDefaultUserAgent(result);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final notifier = ref.read(settingsProvider.notifier);
     final activePaper = PaperPreset.fromId(settings.paperPresetId);
+    final resolvedGlobalUa = UserAgentResolver.resolveGlobal(
+      settings.defaultUserAgent,
+    );
     final scheme = Theme.of(context).colorScheme;
     final hasWallpaper = settings.hasCustomWallpaper;
 
@@ -593,6 +666,101 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                             ),
                           ),
                         ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.public_rounded,
+                          size: 20,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '默认 User-Agent',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        if (settings.hasCustomDefaultUserAgent)
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: notifier.resetDefaultUserAgent,
+                            child: const Text(
+                              '恢复默认',
+                              maxLines: 1,
+                              softWrap: false,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color:
+                            resolvedGlobalUa.layer ==
+                                UserAgentLayer.globalDefault
+                            ? scheme.primaryContainer
+                            : scheme.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '当前来源：${resolvedGlobalUa.layer.label}',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color:
+                              resolvedGlobalUa.layer ==
+                                  UserAgentLayer.globalDefault
+                              ? scheme.onPrimaryContainer
+                              : scheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('全局默认 User-Agent'),
+                      subtitle: Text(
+                        resolvedGlobalUa.value,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: scheme.onSurfaceVariant,
+                          height: 1.4,
+                        ),
+                      ),
+                      trailing: const Icon(
+                        Icons.chevron_right_rounded,
+                        size: 20,
+                      ),
+                      onTap: () =>
+                          _editGlobalUserAgent(settings.defaultUserAgent),
+                    ),
+                    Text(
+                      '优先级：单次请求显式头 > 书源独立设置 > 规则内置 UA > 用户全局默认 > 应用内置默认。修改全局默认不会改写已有书源。',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        height: 1.4,
                       ),
                     ),
                   ],

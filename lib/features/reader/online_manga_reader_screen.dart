@@ -11,6 +11,9 @@ import '../../core/models/book_source.dart';
 import '../../core/models/manga.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/platform/brightness_service.dart';
+import '../../core/sources/image_request_headers.dart';
+import '../../core/sources/request_scheduler.dart';
+import '../../core/sources/scoped_network_image.dart';
 import '../../core/theme/paper_theme.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
@@ -44,6 +47,9 @@ class _OnlineMangaReaderScreenState
   Timer? _toastTimer;
   bool _boundaryJumpPending = false;
   late PageController _pageController;
+  RequestToken? _chaptersToken;
+  RequestToken? _pagesToken;
+  int _chapterLoadGeneration = 0;
 
   @override
   void initState() {
@@ -60,6 +66,10 @@ class _OnlineMangaReaderScreenState
 
   @override
   void dispose() {
+    _chaptersToken?.cancel(reason: 'leave_reader');
+    _chaptersToken = null;
+    _pagesToken?.cancel(reason: 'leave_reader');
+    _pagesToken = null;
     _toastTimer?.cancel();
     _pageController.dispose();
     BrightnessService.instance.resetReaderBrightness();
@@ -109,12 +119,25 @@ class _OnlineMangaReaderScreenState
       return;
     }
     _source = source;
+    _chaptersToken?.cancel(reason: 'reload_chapters');
+    final token = RequestToken(timeout: const Duration(seconds: 30));
+    _chaptersToken = token;
 
     try {
       final engine = ref.read(mangaSourceEngineProvider);
       MangaBookInfo info;
       try {
-        info = await engine.bookInfo(source, bookUrl);
+        info = await engine.bookInfo(
+          source,
+          bookUrl,
+          token: token.createChild(
+            suffix: 'info',
+            maxTimeout: const Duration(seconds: 15),
+          ),
+          priority: RequestPriority.interactive,
+        );
+      } on RequestCancelledException {
+        rethrow;
       } catch (_) {
         info = MangaBookInfo(
           title: widget.book.title,
@@ -127,8 +150,13 @@ class _OnlineMangaReaderScreenState
         source,
         bookUrl,
         book: info.toMap(),
+        token: token.createChild(
+          suffix: 'toc',
+          maxTimeout: const Duration(seconds: 25),
+        ),
+        priority: RequestPriority.interactive,
       );
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       if (chapters.isEmpty) {
         setState(() {
           _loadingChapters = false;
@@ -149,12 +177,18 @@ class _OnlineMangaReaderScreenState
         _loadingChapters = false;
       });
       await _loadChapter(target, targetPage: targetPage);
+    } on RequestCancelledException {
+      return;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || token.isCancelled) return;
       setState(() {
         _loadingChapters = false;
         _error = '加载漫画目录失败：$e';
       });
+    } finally {
+      if (identical(_chaptersToken, token)) {
+        _chaptersToken = null;
+      }
     }
   }
 
@@ -167,6 +201,11 @@ class _OnlineMangaReaderScreenState
     if (source == null || _chapters.isEmpty) return;
     final safeIndex = index.clamp(0, _chapters.length - 1).toInt();
     final chapter = _chapters[safeIndex];
+    final gen = ++_chapterLoadGeneration;
+    _pagesToken?.cancel(reason: 'chapter_switched');
+    final token = RequestToken(timeout: const Duration(seconds: 30));
+    _pagesToken = token;
+
     setState(() {
       _loadingPages = true;
       _error = null;
@@ -189,8 +228,12 @@ class _OnlineMangaReaderScreenState
               'bookUrl': widget.book.remoteBookUrl ?? '',
             },
         chapter: chapter.toMap(),
+        token: token,
+        priority: RequestPriority.interactive,
       );
-      if (!mounted) return;
+      if (!mounted || gen != _chapterLoadGeneration || token.isCancelled) {
+        return;
+      }
       if (bundle.images.isEmpty) {
         setState(() {
           _loadingPages = false;
@@ -223,28 +266,68 @@ class _OnlineMangaReaderScreenState
       });
       _saveProgress(safePage);
       _prefetchAround(safePage);
+    } on RequestCancelledException {
+      return;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _chapterLoadGeneration || token.isCancelled) {
+        return;
+      }
       setState(() {
         _loadingPages = false;
         _images = const [];
         _error = '加载章节失败：$e';
       });
+    } finally {
+      if (identical(_pagesToken, token)) {
+        _pagesToken = null;
+      }
     }
   }
 
-  /// Silently precaches the next 3 manga pages so swiping feels instantaneous.
+  ResolvedImageRequest _resolvePageImage(
+    MangaImage img, {
+    int retryAttempt = 0,
+  }) {
+    final sourceId = _source?.id ?? widget.book.sourceId;
+    final liveSource = sourceId == null
+        ? _source
+        : ref
+              .read(bookSourcesProvider)
+              .cast<BookSource?>()
+              .firstWhere((s) => s?.id == sourceId, orElse: () => _source);
+    final chapterUrl =
+        _chapters.isNotEmpty &&
+            _chapterIndex >= 0 &&
+            _chapterIndex < _chapters.length
+        ? _chapters[_chapterIndex].url
+        : null;
+    final sessionRev = sourceId == null
+        ? 0
+        : (ref.read(sourceSessionRevisionsProvider)[sourceId] ?? 0);
+    return ImageRequestHeaders.resolve(
+      imageUrl: img.url,
+      source: liveSource,
+      fallbackSourceId: sourceId,
+      globalDefaultUserAgent: ref.read(settingsProvider).defaultUserAgent,
+      cookieStore: ref.read(sourceCookieStoreProvider),
+      perImageHeaders: img.headers,
+      legacySnapshotHeaders: widget.book.remoteHeaders,
+      referer: chapterUrl,
+      sessionRevision: sessionRev,
+      retryAttempt: retryAttempt,
+    );
+  }
+
+  /// Silently precaches the next 3 manga pages using the exact unified N5
+  /// image headers and scoped cache key so swiping hits cache immediately.
   void _prefetchAround(int index) {
     if (!mounted || _images.isEmpty) return;
     for (int offset = 1; offset <= 3; offset++) {
       final nextIdx = index + offset;
       if (nextIdx >= _images.length) break;
-      final img = _images[nextIdx];
+      final resolved = _resolvePageImage(_images[nextIdx]);
       precacheImage(
-        NetworkImage(
-          img.url,
-          headers: img.headers.isEmpty ? null : img.headers,
-        ),
+        ScopedNetworkImage.fromResolved(resolved),
         context,
       ).ignore();
     }
@@ -1048,8 +1131,12 @@ class _OnlineMangaReaderScreenState
         _saveProgress(index);
         _prefetchAround(isDouble ? index + 1 : index);
       },
-      imageBuilder: (index, fit) =>
-          _RemotePageImage(image: images[index], fit: fit),
+      imageBuilder: (index, fit) => _RemotePageImage(
+        image: images[index],
+        fit: fit,
+        resolveRequest: (attempt) =>
+            _resolvePageImage(images[index], retryAttempt: attempt),
+      ),
       footer: (context) {
         return Padding(
           padding: const EdgeInsets.fromLTRB(20, 24, 20, 40),
@@ -1090,10 +1177,15 @@ class _OnlineMangaReaderScreenState
 }
 
 class _RemotePageImage extends StatefulWidget {
-  const _RemotePageImage({required this.image, required this.fit});
+  const _RemotePageImage({
+    required this.image,
+    required this.fit,
+    required this.resolveRequest,
+  });
 
   final MangaImage image;
   final BoxFit fit;
+  final ResolvedImageRequest Function(int retryAttempt) resolveRequest;
 
   @override
   State<_RemotePageImage> createState() => _RemotePageImageState();
@@ -1104,12 +1196,11 @@ class _RemotePageImageState extends State<_RemotePageImage> {
 
   @override
   Widget build(BuildContext context) {
-    final headers = widget.image.headers.isEmpty ? null : widget.image.headers;
-    return Image.network(
-      widget.image.url,
-      key: ValueKey('${widget.image.url}#$_attempt'),
+    final resolved = widget.resolveRequest(_attempt);
+    return Image(
+      image: ScopedNetworkImage.fromResolved(resolved),
+      key: ValueKey('${resolved.url}#${resolved.cacheScope}'),
       fit: widget.fit,
-      headers: headers,
       gaplessPlayback: true,
       filterQuality: FilterQuality.medium,
       frameBuilder: (context, child, frame, wasSync) {

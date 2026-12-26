@@ -244,7 +244,7 @@ class MobiAzwParser {
         map[recIndex] = raw;
       }
       recIndex++;
-      if (recIndex > 400) break; // safety cap
+      if (recIndex > 2000) break; // safety cap for multi-volume omnibuses
     }
     return map;
   }
@@ -485,54 +485,174 @@ class MobiAzwParser {
     return chapters;
   }
 
+  static int? _parseKindleEmbedIndex(String rawSrc) {
+    final match = RegExp(
+      r'kindle:embed:([0-9a-vA-V]+)',
+      caseSensitive: false,
+    ).firstMatch(rawSrc);
+    if (match == null) return null;
+    final token = match.group(1)!.toUpperCase();
+    // Kindle KF8/AZW3 encodes 1-based image resource index in base-32 (0-9, A-V).
+    return int.tryParse(token, radix: 32);
+  }
+
   static List<ContentBlock> _extractHtmlBlocks(
     dom.Element body,
     Map<int, Uint8List> imageRecords,
   ) {
     final blocks = <ContentBlock>[];
 
+    Uint8List? resolveImage(dom.Element el) {
+      final recAttr =
+          el.attributes['recindex'] ?? el.attributes['mediarecindex'] ?? '';
+      final recIdx = int.tryParse(recAttr.trim());
+      if (recIdx != null && imageRecords.containsKey(recIdx)) {
+        return imageRecords[recIdx];
+      }
+      final src =
+          el.attributes['src'] ??
+          el.attributes['xlink:href'] ??
+          el.attributes['href'] ??
+          '';
+      if (src.trim().isEmpty) return null;
+      final embedIdx = _parseKindleEmbedIndex(src);
+      if (embedIdx != null && imageRecords.containsKey(embedIdx)) {
+        return imageRecords[embedIdx];
+      }
+      if (src.toLowerCase().startsWith('data:image/') &&
+          src.contains('base64,')) {
+        try {
+          final b64 = src.split('base64,').last.replaceAll(RegExp(r'\s+'), '');
+          return base64Decode(b64);
+        } catch (_) {
+          return null;
+        }
+      }
+      return null;
+    }
+
+    String extractRuby(dom.Element rubyEl) {
+      final baseBuf = StringBuffer();
+      final rtBuf = StringBuffer();
+      for (final child in rubyEl.nodes) {
+        if (child is dom.Text) {
+          baseBuf.write(child.text);
+        } else if (child is dom.Element) {
+          final ct = child.localName?.toLowerCase() ?? '';
+          if (ct == 'rp') continue;
+          if (ct == 'rt') {
+            rtBuf.write(child.text);
+          } else {
+            baseBuf.write(child.text);
+          }
+        }
+      }
+      final base = baseBuf.toString().trim();
+      final rt = rtBuf.toString().trim();
+      if (rt.isEmpty || rt == base) return base;
+      if (base.isEmpty) return rt;
+      return '$base（$rt）';
+    }
+
+    String extractText(dom.Element element) {
+      final buf = StringBuffer();
+      void collect(dom.Node node) {
+        if (node is dom.Text) {
+          buf.write(node.text);
+          return;
+        }
+        if (node is! dom.Element) return;
+        final tag = node.localName?.toLowerCase() ?? '';
+        if (tag == 'script' || tag == 'style' || tag == 'rp') return;
+        if (tag == 'ruby') {
+          buf.write(extractRuby(node));
+          return;
+        }
+        for (final child in node.nodes) {
+          collect(child);
+        }
+      }
+
+      collect(element);
+      return NovelTextNormalizer.cleanParagraph(buf.toString());
+    }
+
+    void addParagraphOrDivider(String raw) {
+      final t = NovelTextNormalizer.cleanParagraph(raw);
+      if (t.isEmpty) return;
+      if (NovelTextNormalizer.isSceneBreak(t)) {
+        blocks.add(const ContentBlock(type: ContentBlockType.divider));
+      } else {
+        blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
+      }
+    }
+
+    void emitImage(
+      dom.Element imgEl, {
+      String? explicitCaption,
+      bool isFullPage = false,
+    }) {
+      final bytes = resolveImage(imgEl);
+      if (bytes == null || bytes.isEmpty) return;
+      blocks.add(
+        ContentBlock.illustration(
+          bytes: bytes,
+          caption: explicitCaption ?? imgEl.attributes['alt'],
+          isFullPage: isFullPage,
+        ),
+      );
+    }
+
     void walk(dom.Node node) {
       if (node is dom.Text) {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-        if (t.isNotEmpty) {
-          blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
-        }
+        addParagraphOrDivider(node.text);
         return;
       }
       if (node is! dom.Element) return;
       final tag = node.localName?.toLowerCase() ?? '';
       if (tag == 'script' || tag == 'style' || tag == 'head') return;
 
-      if (tag == 'img') {
-        final recAttr = node.attributes['recindex'] ??
-            node.attributes['mediarecindex'] ??
-            '';
-        final recIdx = int.tryParse(recAttr.trim());
-        if (recIdx != null && imageRecords.containsKey(recIdx)) {
-          blocks.add(
-            ContentBlock(
-              type: ContentBlockType.image,
-              imageBytes: imageRecords[recIdx],
-              caption: node.attributes['alt'],
-            ),
-          );
+      if (tag == 'img' || tag == 'image') {
+        emitImage(node);
+        return;
+      }
+      if (tag == 'svg') {
+        for (final img in node.querySelectorAll('image, img')) {
+          emitImage(img, isFullPage: true);
         }
         return;
+      }
+      if (tag == 'figure') {
+        final captionEl = node.querySelector('figcaption');
+        final caption = captionEl != null ? extractText(captionEl) : null;
+        final imgs = node.querySelectorAll('img, image');
+        if (imgs.isNotEmpty) {
+          for (var i = 0; i < imgs.length; i++) {
+            emitImage(
+              imgs[i],
+              explicitCaption: i == imgs.length - 1 ? caption : null,
+            );
+          }
+          return;
+        }
       }
       if (tag == 'hr') {
         blocks.add(const ContentBlock(type: ContentBlockType.divider));
         return;
       }
       if (tag == 'h1' || tag == 'h2' || tag == 'h3' || tag == 'h4') {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImage(img);
+        }
+        final t = extractText(node);
         if (t.isNotEmpty) {
           blocks.add(
             ContentBlock(
               type: tag == 'h1'
                   ? ContentBlockType.heading1
                   : tag == 'h2'
-                      ? ContentBlockType.heading2
-                      : ContentBlockType.heading3,
+                  ? ContentBlockType.heading2
+                  : ContentBlockType.heading3,
               text: t,
             ),
           );
@@ -540,56 +660,58 @@ class MobiAzwParser {
         return;
       }
       if (tag == 'blockquote') {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImage(img);
+        }
+        final t = extractText(node);
         if (t.isNotEmpty) {
           blocks.add(ContentBlock(type: ContentBlockType.quote, text: t));
         }
         return;
       }
       if (tag == 'p' || tag == 'li') {
-        for (final img in node.querySelectorAll('img')) {
-          walk(img);
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImage(img);
         }
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final t = extractText(node);
         if (t.isNotEmpty) {
-          blocks.add(
-            ContentBlock(
-              type: ContentBlockType.paragraph,
-              text: tag == 'li' ? '• $t' : t,
-            ),
-          );
+          addParagraphOrDivider(tag == 'li' ? '• $t' : t);
         }
         return;
       }
 
-      final hasBlocks = node.children.any((c) {
-        final ct = c.localName?.toLowerCase() ?? '';
-        return const {
-          'p',
-          'div',
-          'section',
-          'article',
-          'h1',
-          'h2',
-          'h3',
-          'h4',
-          'blockquote',
-          'ul',
-          'ol',
-          'img',
-          'hr',
-        }.contains(ct);
-      });
+      final hasEmbeddedMedia = node.querySelector('img, image, svg') != null;
+      final hasBlocks =
+          hasEmbeddedMedia ||
+          node.children.any((c) {
+            final ct = c.localName?.toLowerCase() ?? '';
+            return const {
+              'p',
+              'div',
+              'section',
+              'article',
+              'h1',
+              'h2',
+              'h3',
+              'h4',
+              'blockquote',
+              'ul',
+              'ol',
+              'img',
+              'image',
+              'svg',
+              'figure',
+              'hr',
+              'center',
+            }.contains(ct);
+          });
 
       if (hasBlocks) {
         for (final child in node.nodes) {
           walk(child);
         }
       } else {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-        if (t.isNotEmpty) {
-          blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
-        }
+        addParagraphOrDivider(extractText(node));
       }
     }
 

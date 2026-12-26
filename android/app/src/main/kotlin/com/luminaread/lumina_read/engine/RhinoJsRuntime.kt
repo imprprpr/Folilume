@@ -25,9 +25,13 @@ class RhinoJsRuntime {
         bindings: Map<String, Any?>,
         bridge: JsBridge,
         timeoutMs: Long = 15_000L,
+        taskControl: EngineTaskControl? = null,
     ): Any? {
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
-        val factory = TimeoutContextFactory(deadline)
+        taskControl?.checkActive()
+        val remaining = taskControl?.remainingMs()?.coerceAtLeast(200L) ?: timeoutMs
+        val effectiveTimeout = minOf(timeoutMs, remaining)
+        val deadline = System.nanoTime() + effectiveTimeout * 1_000_000L
+        val factory = TimeoutContextFactory(deadline, taskControl)
         val cx = factory.enterContext()
         try {
             cx.optimizationLevel = -1
@@ -44,8 +48,14 @@ class RhinoJsRuntime {
             }
 
             val raw = cx.evaluateString(scope, code, "manga-source-rule.js", 1, null)
+            taskControl?.checkActive()
             return plain(raw)
+        } catch (e: SourceCancelledException) {
+            throw e
         } catch (e: RhinoException) {
+            if (taskControl?.isCancelled() == true) {
+                throw SourceCancelledException("JS 执行已取消")
+            }
             throw SourceEngineException(
                 "JS 执行失败：${e.details()}（第 ${e.lineNumber()} 行）",
                 e,
@@ -55,6 +65,9 @@ class RhinoJsRuntime {
         } catch (e: SourceEngineException) {
             throw e
         } catch (e: Throwable) {
+            if (taskControl?.isCancelled() == true) {
+                throw SourceCancelledException("JS 执行已取消")
+            }
             throw SourceEngineException("JS 执行失败：${e.message ?: e.javaClass.simpleName}", e)
         } finally {
             Context.exit()
@@ -179,6 +192,7 @@ class RhinoJsRuntime {
 
     private class TimeoutContextFactory(
         private val deadlineNanos: Long,
+        private val taskControl: EngineTaskControl?,
     ) : ContextFactory() {
         override fun makeContext(): Context {
             val cx = super.makeContext()
@@ -190,6 +204,9 @@ class RhinoJsRuntime {
         }
 
         override fun observeInstructionCount(cx: Context, instructionCount: Int) {
+            if (taskControl?.isCancelled() == true) {
+                throw SourceCancelledException("JS 执行已取消")
+            }
             if (System.nanoTime() > deadlineNanos) {
                 throw EvaluatorException("JS 执行超时（15 秒）")
             }

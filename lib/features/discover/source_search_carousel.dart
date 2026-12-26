@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
+import '../../core/sources/image_request_headers.dart';
+import '../../core/sources/source_cookie_store.dart';
 import 'discover_providers.dart';
 
 import 'source_actions.dart';
@@ -18,6 +20,9 @@ class SourceSearchCarouselSection extends StatefulWidget {
     required this.section,
     required this.downloadingIds,
     required this.isDesktop,
+    this.globalDefaultUserAgent = '',
+    this.cookieStore,
+    this.sessionRevision = 0,
     required this.onOpenHome,
     required this.onAddToShelf,
     required this.onAddToCollection,
@@ -26,6 +31,9 @@ class SourceSearchCarouselSection extends StatefulWidget {
   final SourceSearchSectionState section;
   final Set<String> downloadingIds;
   final bool isDesktop;
+  final String globalDefaultUserAgent;
+  final SourceCookieStore? cookieStore;
+  final int sessionRevision;
   final VoidCallback onOpenHome;
   final ValueChanged<RemoteBookEntry> onAddToShelf;
   final ValueChanged<RemoteBookEntry> onAddToCollection;
@@ -210,7 +218,16 @@ class _SourceSearchCarouselSectionState
                       child: RemoteBookGridTile(
                         entry: entry,
                         isDownloading: widget.downloadingIds.contains(entry.id),
-                        imageHeaders: source.requestHeaders,
+                        imageRequest: entry.coverUrl == null
+                            ? null
+                            : ImageRequestHeaders.resolve(
+                                imageUrl: entry.coverUrl!,
+                                source: source,
+                                globalDefaultUserAgent:
+                                    widget.globalDefaultUserAgent,
+                                cookieStore: widget.cookieStore,
+                                sessionRevision: widget.sessionRevision,
+                              ),
                         onAddToShelf: () => widget.onAddToShelf(entry),
                         onAddToCollection: () =>
                             widget.onAddToCollection(entry),

@@ -385,17 +385,20 @@ class _FluidTabSwitcherState extends State<FluidTabSwitcher>
 
     return Offstage(
       offstage: !visible,
-      child: IgnorePointer(
-        ignoring: !isCurrent,
-        child: RepaintBoundary(
-          child: Opacity(
-            opacity: visible ? opacity : 0.0,
-            child: Transform.translate(
-              offset: Offset(dx, 0),
-              child: Transform.scale(
-                scale: scale,
-                alignment: Alignment.center,
-                child: widget.tabBuilder(context, index),
+      child: ExcludeFocus(
+        excluding: !isCurrent,
+        child: IgnorePointer(
+          ignoring: !isCurrent,
+          child: RepaintBoundary(
+            child: Opacity(
+              opacity: visible ? opacity : 0.0,
+              child: Transform.translate(
+                offset: Offset(dx, 0),
+                child: Transform.scale(
+                  scale: scale,
+                  alignment: Alignment.center,
+                  child: widget.tabBuilder(context, index),
+                ),
               ),
             ),
           ),

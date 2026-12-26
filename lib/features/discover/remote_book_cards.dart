@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
+import '../../core/sources/image_request_headers.dart';
+import '../../core/sources/scoped_network_image.dart';
 
 class RemoteBookGridTile extends StatelessWidget {
   const RemoteBookGridTile({
@@ -11,6 +13,7 @@ class RemoteBookGridTile extends StatelessWidget {
     required this.onAddToShelf,
     required this.onAddToCollection,
     this.imageHeaders,
+    this.imageRequest,
   });
 
   final RemoteBookEntry entry;
@@ -18,6 +21,7 @@ class RemoteBookGridTile extends StatelessWidget {
   final VoidCallback onAddToShelf;
   final VoidCallback onAddToCollection;
   final Map<String, String>? imageHeaders;
+  final ResolvedImageRequest? imageRequest;
 
   @override
   Widget build(BuildContext context) {
@@ -45,11 +49,17 @@ class RemoteBookGridTile extends StatelessWidget {
                     fit: StackFit.expand,
                     children: [
                       if (entry.coverUrl != null)
-                        Image.network(
-                          entry.coverUrl!,
-                          headers: imageHeaders,
+                        Image(
+                          image: buildScopedImageProvider(
+                            imageRequest ??
+                                ImageRequestHeaders.resolve(
+                                  imageUrl: entry.coverUrl!,
+                                  fallbackSourceId: entry.sourceId,
+                                  perImageHeaders: imageHeaders,
+                                ),
+                            cacheWidth: 340,
+                          ),
                           fit: BoxFit.cover,
-                          cacheWidth: 340,
                           gaplessPlayback: true,
                           filterQuality: FilterQuality.medium,
                           frameBuilder: (ctx, child, frame, wasSync) {
@@ -143,6 +153,7 @@ class RemoteBookCard extends StatelessWidget {
     required this.onAddToShelf,
     this.onAddToCollection,
     this.imageHeaders,
+    this.imageRequest,
   });
 
   final RemoteBookEntry entry;
@@ -150,6 +161,7 @@ class RemoteBookCard extends StatelessWidget {
   final VoidCallback onAddToShelf;
   final VoidCallback? onAddToCollection;
   final Map<String, String>? imageHeaders;
+  final ResolvedImageRequest? imageRequest;
 
   @override
   Widget build(BuildContext context) {
@@ -172,11 +184,17 @@ class RemoteBookCard extends StatelessWidget {
                     width: 68,
                     height: 98,
                     child: entry.coverUrl != null
-                        ? Image.network(
-                            entry.coverUrl!,
-                            headers: imageHeaders,
+                        ? Image(
+                            image: buildScopedImageProvider(
+                              imageRequest ??
+                                  ImageRequestHeaders.resolve(
+                                    imageUrl: entry.coverUrl!,
+                                    fallbackSourceId: entry.sourceId,
+                                    perImageHeaders: imageHeaders,
+                                  ),
+                              cacheWidth: 220,
+                            ),
                             fit: BoxFit.cover,
-                            cacheWidth: 220,
                             gaplessPlayback: true,
                             filterQuality: FilterQuality.medium,
                             frameBuilder: (ctx, child, frame, wasSync) {

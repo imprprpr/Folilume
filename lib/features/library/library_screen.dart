@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/theme/app_theme.dart';
+import '../discover/discover_providers.dart';
 import '../discover/discover_screen.dart';
 import '../reader/reader_router.dart';
 import 'library_providers.dart';
@@ -26,17 +27,66 @@ class LibraryScreen extends ConsumerStatefulWidget {
 class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   int _navIndex = 0; // 0: 书架, 1: 发现, 2: 漫画, 3: 书签, 4: 外观
   bool _isDragging = false;
+  bool _selectionMode = false;
+  final Set<String> _selectedBookIds = <String>{};
   final _searchController = TextEditingController();
-  final _searchFocus = FocusNode();
+  final _shelfSearchFocus = FocusNode();
+  final _comicSearchFocus = FocusNode();
+
+  void _enterSelectionMode(String bookId) {
+    _dismissSearchFocus();
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _selectionMode = true;
+      _selectedBookIds
+        ..clear()
+        ..add(bookId);
+    });
+  }
+
+  void _toggleBookSelection(String bookId) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (!_selectedBookIds.add(bookId)) {
+        _selectedBookIds.remove(bookId);
+      }
+    });
+  }
+
+  void _selectAllBooks(List<String> ids) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _selectedBookIds
+        ..clear()
+        ..addAll(ids);
+    });
+  }
+
+  void _exitSelectionMode() {
+    if (!_selectionMode && _selectedBookIds.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedBookIds.clear();
+    });
+  }
 
   @override
   void dispose() {
     _searchController.dispose();
-    _searchFocus.dispose();
+    _shelfSearchFocus.dispose();
+    _comicSearchFocus.dispose();
     super.dispose();
   }
 
+  void _dismissSearchFocus() {
+    _shelfSearchFocus.unfocus();
+    _comicSearchFocus.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
   Future<void> _pickAndImportFiles() async {
+    _dismissSearchFocus();
     final files = await FilePicker.pickFiles(
       dialogTitle: '选择要导入的电子书或漫画',
       type: FileType.custom,
@@ -54,16 +104,31 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
   }
 
-  void _openBook(BookItem book, [BookmarkEntry? target]) {
-    Navigator.of(context).push(
+  Future<void> _openBook(BookItem book, [BookmarkEntry? target]) async {
+    _dismissSearchFocus();
+    ref.read(libraryProvider.notifier).markBookOpened(book.id);
+    await Navigator.of(context).push(
       LuminaReaderRoute<void>(
         builder: (_) => ReaderRouter(bookId: book.id, target: target),
       ),
     );
+    if (mounted) {
+      _dismissSearchFocus();
+    }
   }
 
   void _onNavSelected(int i) {
     if (i == _navIndex) return;
+    _dismissSearchFocus();
+    if (_selectionMode) {
+      _selectionMode = false;
+      _selectedBookIds.clear();
+    }
+    if (_navIndex == 1 && i != 1) {
+      ref
+          .read(discoverProvider.notifier)
+          .cancelActiveSearch(reason: 'leave_discover_tab');
+    }
     HapticFeedback.selectionClick();
     setState(() => _navIndex = i);
   }
@@ -109,9 +174,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     final scheme = Theme.of(context).colorScheme;
     final width = MediaQuery.sizeOf(context).width;
     final isDesktop = width >= 760;
-    final showMobileFab = !isDesktop && (_navIndex == 0 || _navIndex == 2);
+    final showMobileFab =
+        !isDesktop && !_selectionMode && (_navIndex == 0 || _navIndex == 2);
 
-    return DropTarget(
+    return PopScope(
+      canPop: !_selectionMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selectionMode) {
+          _exitSelectionMode();
+        }
+      },
+      child: DropTarget(
       onDragEntered: (_) => setState(() => _isDragging = true),
       onDragExited: (_) => setState(() => _isDragging = false),
       onDragDone: (details) async {
@@ -227,7 +300,16 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                               isDesktop: isDesktop,
                               isComicTab: tabIndex == 2,
                               searchController: _searchController,
-                              searchFocus: _searchFocus,
+                              searchFocus: tabIndex == 2
+                                  ? _comicSearchFocus
+                                  : _shelfSearchFocus,
+                              isSelectionMode:
+                                  _selectionMode && tabIndex == _navIndex,
+                              selectedIds: _selectedBookIds,
+                              onEnterSelection: _enterSelectionMode,
+                              onToggleSelection: _toggleBookSelection,
+                              onSelectAll: _selectAllBooks,
+                              onExitSelection: _exitSelectionMode,
                               onImport: _pickAndImportFiles,
                               onOpenBook: _openBook,
                               onOpenDiscover: () => _onNavSelected(1),
@@ -373,6 +455,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   ),
           ),
         ],
+      ),
       ),
     );
   }

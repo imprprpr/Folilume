@@ -17,6 +17,15 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.luminaread.lumina_read"
+        val appIdSuffix = providers
+            .gradleProperty("luminaAppIdSuffix")
+            .orElse(providers.environmentVariable("LUMINA_APP_ID_SUFFIX"))
+            .orNull
+            ?.trim()
+            .orEmpty()
+        if (appIdSuffix.isNotEmpty()) {
+            applicationIdSuffix = appIdSuffix
+        }
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
@@ -61,6 +70,9 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.21")
     implementation("org.tukaani:xz:1.9")
     implementation("com.github.junrar:junrar:7.5.5")
+    // 原生引擎离线 JVM 单元测试（锁定 N1/N2 等网络兼容契约）
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
 }
 
 // 每次构建 release APK 时自动按 pubspec.yaml 的 version 生成带版本号的产物，
@@ -68,6 +80,7 @@ dependencies {
 tasks.matching { it.name == "assembleRelease" }.configureEach {
     val versionName = android.defaultConfig.versionName ?: "1.0.0"
     val versionCode = android.defaultConfig.versionCode ?: 1
+    val suffixTag = (android.defaultConfig.applicationIdSuffix ?: "").replace(".", "-")
     val flutterApkDir = layout.buildDirectory.dir("outputs/flutter-apk")
     val rawReleaseApk = layout.buildDirectory.file("outputs/apk/release/app-release.apk")
     doLast {
@@ -78,7 +91,7 @@ tasks.matching { it.name == "assembleRelease" }.configureEach {
             rawReleaseApk.get().asFile,
         ).firstOrNull { it.exists() }
         if (sourceApk != null) {
-            val versionedApk = outDir.resolve("LuminaRead-v${versionName}+${versionCode}.apk")
+            val versionedApk = outDir.resolve("LuminaRead-v${versionName}+${versionCode}${suffixTag}.apk")
             sourceApk.copyTo(versionedApk, overwrite = true)
             println("Versioned release APK created: ${versionedApk.absolutePath}")
         }

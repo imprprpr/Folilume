@@ -202,6 +202,84 @@ enum ComicLayoutMode {
   }
 }
 
+/// Common sort modes shared by Bookshelf and Comic tabs (independently persisted).
+enum BookSortMode {
+  recentRead('recent_read', '最近观看', '最近观看'),
+  addedNewest('added_newest', '添加时间（新→旧）', '最新添加'),
+  addedOldest('added_oldest', '添加时间（旧→新）', '最早添加'),
+  titleAsc('title_asc', '书名（A→Z）', '书名排序'),
+  progressDesc('progress_desc', '阅读进度（高→低）', '阅读进度'),
+  authorAsc('author_asc', '作者（A→Z）', '按作者');
+
+  const BookSortMode(this.id, this.label, this.shortLabel);
+  final String id;
+  final String label;
+  final String shortLabel;
+
+  static BookSortMode fromId(String? id) {
+    return BookSortMode.values.firstWhere(
+      (m) => m.id == id,
+      orElse: () => BookSortMode.addedNewest,
+    );
+  }
+
+  /// Returns a freshly sorted copy of [books] without mutating the input list.
+  List<BookItem> sortBooks(List<BookItem> books) {
+    final sorted = List<BookItem>.from(books);
+    int compareAddedDesc(BookItem a, BookItem b) {
+      final cmp = b.addedAt.compareTo(a.addedAt);
+      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    }
+
+    sorted.sort((a, b) {
+      switch (this) {
+        case BookSortMode.recentRead:
+          final aOpen = a.lastOpenedAt;
+          final bOpen = b.lastOpenedAt;
+          if (aOpen != null && bOpen != null) {
+            final cmp = bOpen.compareTo(aOpen);
+            if (cmp != 0) return cmp;
+          } else if (aOpen != null) {
+            return -1;
+          } else if (bOpen != null) {
+            return 1;
+          }
+          return compareAddedDesc(a, b);
+        case BookSortMode.addedNewest:
+          return compareAddedDesc(a, b);
+        case BookSortMode.addedOldest:
+          final cmp = a.addedAt.compareTo(b.addedAt);
+          return cmp != 0 ? cmp : a.id.compareTo(b.id);
+        case BookSortMode.titleAsc:
+          final cmp = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+          return cmp != 0 ? cmp : compareAddedDesc(a, b);
+        case BookSortMode.progressDesc:
+          final cmp = b.progress.compareTo(a.progress);
+          if (cmp != 0) return cmp;
+          final aOpen = a.lastOpenedAt;
+          final bOpen = b.lastOpenedAt;
+          if (aOpen != null && bOpen != null) {
+            final openCmp = bOpen.compareTo(aOpen);
+            if (openCmp != 0) return openCmp;
+          } else if (aOpen != null) {
+            return -1;
+          } else if (bOpen != null) {
+            return 1;
+          }
+          return compareAddedDesc(a, b);
+        case BookSortMode.authorAsc:
+          final cmp = a.author.toLowerCase().compareTo(b.author.toLowerCase());
+          if (cmp != 0) return cmp;
+          final titleCmp = a.title.toLowerCase().compareTo(
+            b.title.toLowerCase(),
+          );
+          return titleCmp != 0 ? titleCmp : compareAddedDesc(a, b);
+      }
+    });
+    return sorted;
+  }
+}
+
 @immutable
 class BookmarkEntry {
   const BookmarkEntry({
@@ -443,6 +521,9 @@ class ReaderSettings {
     this.comicLayout = ComicLayoutMode.doublePage,
     this.comicRtl = true,
     this.comicApplyPaperTint = false,
+    this.defaultUserAgent = '',
+    this.shelfSortMode = BookSortMode.addedNewest,
+    this.comicSortMode = BookSortMode.addedNewest,
   });
 
   final bool darkMode;
@@ -464,9 +545,14 @@ class ReaderSettings {
   final ComicLayoutMode comicLayout;
   final bool comicRtl;
   final bool comicApplyPaperTint;
+  final String defaultUserAgent;
+  final BookSortMode shelfSortMode;
+  final BookSortMode comicSortMode;
 
   bool get hasCustomWallpaper =>
       customBackgroundPath != null && customBackgroundPath!.trim().isNotEmpty;
+
+  bool get hasCustomDefaultUserAgent => defaultUserAgent.trim().isNotEmpty;
 
   ReaderSettings copyWith({
     bool? darkMode,
@@ -490,6 +576,9 @@ class ReaderSettings {
     ComicLayoutMode? comicLayout,
     bool? comicRtl,
     bool? comicApplyPaperTint,
+    String? defaultUserAgent,
+    BookSortMode? shelfSortMode,
+    BookSortMode? comicSortMode,
   }) {
     return ReaderSettings(
       darkMode: darkMode ?? this.darkMode,
@@ -516,6 +605,9 @@ class ReaderSettings {
       comicLayout: comicLayout ?? this.comicLayout,
       comicRtl: comicRtl ?? this.comicRtl,
       comicApplyPaperTint: comicApplyPaperTint ?? this.comicApplyPaperTint,
+      defaultUserAgent: defaultUserAgent ?? this.defaultUserAgent,
+      shelfSortMode: shelfSortMode ?? this.shelfSortMode,
+      comicSortMode: comicSortMode ?? this.comicSortMode,
     );
   }
 
@@ -539,6 +631,9 @@ class ReaderSettings {
     'comicLayout': comicLayout.id,
     'comicRtl': comicRtl,
     'comicApplyPaperTint': comicApplyPaperTint,
+    'defaultUserAgent': defaultUserAgent,
+    'shelfSortMode': shelfSortMode.id,
+    'comicSortMode': comicSortMode.id,
   };
 
   factory ReaderSettings.fromJson(Map<String, dynamic> json) => ReaderSettings(
@@ -568,5 +663,8 @@ class ReaderSettings {
     comicLayout: ComicLayoutMode.fromId(json['comicLayout'] as String?),
     comicRtl: json['comicRtl'] as bool? ?? true,
     comicApplyPaperTint: json['comicApplyPaperTint'] as bool? ?? false,
+    defaultUserAgent: (json['defaultUserAgent'] as String?)?.trim() ?? '',
+    shelfSortMode: BookSortMode.fromId(json['shelfSortMode'] as String?),
+    comicSortMode: BookSortMode.fromId(json['comicSortMode'] as String?),
   );
 }

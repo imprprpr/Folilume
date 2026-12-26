@@ -4,7 +4,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
+import '../../core/sources/image_request_headers.dart';
+import '../../core/sources/request_scheduler.dart';
 import '../../core/theme/app_theme.dart';
+import '../settings/settings_provider.dart';
 import 'book_source_detail_screen.dart';
 import 'discover_providers.dart';
 
@@ -23,12 +26,15 @@ class SourceHomeScreen extends ConsumerStatefulWidget {
 
 class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
   final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
   List<RemoteBookEntry> _results = const [];
   bool _isLoading = true;
   bool _gridMode = true;
   String? _error;
   String _loadedQuery = '';
   final Set<String> _downloading = <String>{};
+  int _loadGeneration = 0;
+  RequestToken? _activeLoadToken;
 
   @override
   void initState() {
@@ -39,12 +45,25 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
 
   @override
   void dispose() {
+    _activeLoadToken?.cancel(reason: 'leave_source_home');
+    _activeLoadToken = null;
     _searchController.dispose();
+    _searchFocus.dispose();
     super.dispose();
+  }
+
+  void _dismissSearchFocus() {
+    _searchFocus.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
   }
 
   Future<void> _load(String query, {bool showLoading = true}) async {
     final trimmed = query.trim();
+    final gen = ++_loadGeneration;
+    _activeLoadToken?.cancel(reason: 'superseded');
+    final token = RequestToken(timeout: const Duration(seconds: 20));
+    _activeLoadToken = token;
+
     setState(() {
       _loadedQuery = trimmed;
       if (showLoading) {
@@ -55,19 +74,30 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
     try {
       final list = await ref
           .read(bookSourceServiceProvider)
-          .searchOrBrowse(widget.source, query: trimmed);
-      if (!mounted) return;
+          .searchOrBrowse(
+            widget.source,
+            query: trimmed,
+            token: token,
+            priority: RequestPriority.interactive,
+          );
+      if (!mounted || gen != _loadGeneration || token.isCancelled) return;
       setState(() {
         _results = list;
         _isLoading = false;
       });
+    } on RequestCancelledException {
+      return;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _loadGeneration || token.isCancelled) return;
       setState(() {
         _results = const [];
         _isLoading = false;
         _error = '加载失败：$e';
       });
+    } finally {
+      if (identical(_activeLoadToken, token)) {
+        _activeLoadToken = null;
+      }
     }
   }
 
@@ -123,6 +153,30 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final liveSource = ref.watch(
+      bookSourcesProvider.select(
+        (list) => list.cast<BookSource?>().firstWhere(
+          (s) => s?.id == widget.source.id,
+          orElse: () => widget.source,
+        ),
+      ),
+    )!;
+    final globalDefaultUa = ref.watch(
+      settingsProvider.select((s) => s.defaultUserAgent),
+    );
+    final sessionRev = ref.watch(
+      sourceSessionRevisionsProvider.select((m) => m[liveSource.id] ?? 0),
+    );
+    ResolvedImageRequest? resolveCover(String? url) {
+      if (url == null || url.trim().isEmpty) return null;
+      return ImageRequestHeaders.resolve(
+        imageUrl: url,
+        source: liveSource,
+        globalDefaultUserAgent: globalDefaultUa,
+        cookieStore: ref.read(sourceCookieStoreProvider),
+        sessionRevision: sessionRev,
+      );
+    }
     return Scaffold(
       appBar: AppBar(
         title: Row(
@@ -180,13 +234,15 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
           ),
           IconButton(
             tooltip: '书源设置',
-            onPressed: () {
-              Navigator.of(context).push(
+            onPressed: () async {
+              _dismissSearchFocus();
+              await Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) =>
                       BookSourceDetailScreen(sourceId: widget.source.id),
                 ),
               );
+              if (mounted) _dismissSearchFocus();
             },
             icon: const Icon(Icons.tune_rounded),
           ),
@@ -198,9 +254,14 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
             child: TextField(
               controller: _searchController,
+              focusNode: _searchFocus,
               textInputAction: TextInputAction.search,
+              onTapOutside: (_) => _searchFocus.unfocus(),
               onChanged: (_) => setState(() {}),
-              onSubmitted: (_) => _load(_searchController.text),
+              onSubmitted: (_) {
+                _searchFocus.unfocus();
+                _load(_searchController.text);
+              },
               decoration: LuminaTheme.searchPillDecoration(
                 context,
                 hintText: '在 ${widget.source.name} 中搜索…',
@@ -225,9 +286,10 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
                       padding: const EdgeInsets.only(right: 4),
                       child: IconButton.filledTonal(
                         visualDensity: VisualDensity.compact,
-                        onPressed: _isLoading
-                            ? null
-                            : () => _load(_searchController.text),
+                        onPressed: () {
+                          _searchFocus.unfocus();
+                          _load(_searchController.text);
+                        },
                         icon: const Icon(Icons.arrow_forward_rounded, size: 18),
                       ),
                     ),
@@ -241,7 +303,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
               duration: LuminaMotion.shortDuration,
               switchInCurve: LuminaMotion.emphasizedDecelerate,
               switchOutCurve: LuminaMotion.emphasizedAccelerate,
-              child: _buildBody(scheme),
+              child: _buildBody(scheme, resolveCover),
             ),
           ),
         ],
@@ -294,7 +356,10 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
     );
   }
 
-  Widget _buildBody(ColorScheme scheme) {
+  Widget _buildBody(
+    ColorScheme scheme,
+    ResolvedImageRequest? Function(String? url) resolveCover,
+  ) {
     if (_isLoading) {
       return const _SourceHomeSkeleton(key: ValueKey('loading'));
     }
@@ -347,6 +412,8 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
               onRefresh: _refresh,
               child: GridView.builder(
                 scrollCacheExtent: const ScrollCacheExtent.viewport(1.4),
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
                 physics: const BouncingScrollPhysics(
                   parent: AlwaysScrollableScrollPhysics(),
                 ),
@@ -363,7 +430,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
                   return RemoteBookGridTile(
                     entry: entry,
                     isDownloading: _downloading.contains(entry.id),
-                    imageHeaders: widget.source.requestHeaders,
+                    imageRequest: resolveCover(entry.coverUrl),
                     onAddToShelf: () => _download(entry),
                     onAddToCollection: () =>
                         _download(entry, askCollection: true),
@@ -385,6 +452,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
             onRefresh: _refresh,
             child: ListView.separated(
               scrollCacheExtent: const ScrollCacheExtent.viewport(1.4),
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               physics: const BouncingScrollPhysics(
                 parent: AlwaysScrollableScrollPhysics(),
               ),
@@ -396,7 +464,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
                 return RemoteBookCard(
                   entry: entry,
                   isDownloading: _downloading.contains(entry.id),
-                  imageHeaders: widget.source.requestHeaders,
+                  imageRequest: resolveCover(entry.coverUrl),
                   onAddToShelf: () => _download(entry),
                   onAddToCollection: () =>
                       _download(entry, askCollection: true),

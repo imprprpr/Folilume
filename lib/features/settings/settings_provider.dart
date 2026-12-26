@@ -129,6 +129,22 @@ class SettingsNotifier extends Notifier<ReaderSettings> {
       _update(state.copyWith(comicRtl: v), immediate: true);
   void setComicApplyPaperTint(bool v) =>
       _update(state.copyWith(comicApplyPaperTint: v), immediate: true);
+
+  /// Sets the user-level global default User-Agent (whitespace-only clears to
+  /// app built-in default). Never mutates stored [BookSource] configurations.
+  void setDefaultUserAgent(String value) {
+    final normalized = value.trim();
+    if (normalized == state.defaultUserAgent) return;
+    _update(state.copyWith(defaultUserAgent: normalized), immediate: true);
+  }
+
+  void resetDefaultUserAgent() => setDefaultUserAgent('');
+
+  void setShelfSortMode(BookSortMode mode) =>
+      _update(state.copyWith(shelfSortMode: mode), immediate: true);
+
+  void setComicSortMode(BookSortMode mode) =>
+      _update(state.copyWith(comicSortMode: mode), immediate: true);
 }
 
 final settingsProvider = NotifierProvider<SettingsNotifier, ReaderSettings>(

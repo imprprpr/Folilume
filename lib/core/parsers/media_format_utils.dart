@@ -176,4 +176,146 @@ class MediaFormatUtils {
     }
     return 'jpg';
   }
+
+  /// Instant header-only dimension probe for PNG, GIF, JPEG, WebP, and BMP.
+  /// Avoids decoding full image bitmaps during pagination.
+  static ({int width, int height})? probeImageSize(Uint8List bytes) {
+    if (bytes.length < 10) return null;
+
+    // PNG / APNG: IHDR width @ 16..19, height @ 20..23 (big-endian)
+    if (bytes.length >= 24 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      final bd = ByteData.sublistView(bytes);
+      final w = bd.getUint32(16, Endian.big);
+      final h = bd.getUint32(20, Endian.big);
+      if (w > 0 && h > 0) return (width: w, height: h);
+      return null;
+    }
+
+    // GIF87a / GIF89a: width @ 6..7, height @ 8..9 (little-endian)
+    if (bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38) {
+      final bd = ByteData.sublistView(bytes);
+      final w = bd.getUint16(6, Endian.little);
+      final h = bd.getUint16(8, Endian.little);
+      if (w > 0 && h > 0) return (width: w, height: h);
+      return null;
+    }
+
+    // BMP: width @ 18..21, height @ 22..25 (little-endian, signed height)
+    if (bytes.length >= 26 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      final bd = ByteData.sublistView(bytes);
+      final w = bd.getInt32(18, Endian.little).abs();
+      final h = bd.getInt32(22, Endian.little).abs();
+      if (w > 0 && h > 0) return (width: w, height: h);
+      return null;
+    }
+
+    // WebP (RIFF....WEBP)
+    if (bytes.length >= 30 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      final chunk = String.fromCharCodes(bytes.sublist(12, 16));
+      if (chunk == 'VP8X' && bytes.length >= 30) {
+        final w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        final h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+        if (w > 0 && h > 0) return (width: w, height: h);
+      } else if (chunk == 'VP8 ' && bytes.length >= 30) {
+        final bd = ByteData.sublistView(bytes);
+        final w = bd.getUint16(26, Endian.little) & 0x3FFF;
+        final h = bd.getUint16(28, Endian.little) & 0x3FFF;
+        if (w > 0 && h > 0) return (width: w, height: h);
+      } else if (chunk == 'VP8L' && bytes.length >= 25) {
+        final bits =
+            bytes[21] |
+            (bytes[22] << 8) |
+            (bytes[23] << 16) |
+            (bytes[24] << 24);
+        final w = (bits & 0x3FFF) + 1;
+        final h = ((bits >> 14) & 0x3FFF) + 1;
+        if (w > 0 && h > 0) return (width: w, height: h);
+      }
+      return null;
+    }
+
+    // JPEG: scan SOF markers (0xC0..0xC3, 0xC5..0xC7, 0xC9..0xCB, 0xCD..0xCF)
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
+      final bd = ByteData.sublistView(bytes);
+      var i = 2;
+      while (i + 4 <= bytes.length) {
+        while (i < bytes.length && bytes[i] != 0xFF) {
+          i++;
+        }
+        while (i < bytes.length && bytes[i] == 0xFF) {
+          i++;
+        }
+        if (i >= bytes.length) break;
+        final marker = bytes[i++];
+        if (marker == 0xD9 || marker == 0xDA) break; // EOI / SOS
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (i + 2 > bytes.length) break;
+        final segLen = bd.getUint16(i, Endian.big);
+        if (segLen < 2 || i + segLen > bytes.length) break;
+        final isSof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+        if (isSof && segLen >= 7) {
+          final h = bd.getUint16(i + 3, Endian.big);
+          final w = bd.getUint16(i + 5, Endian.big);
+          if (w > 0 && h > 0) return (width: w, height: h);
+          return null;
+        }
+        i += segLen;
+      }
+    }
+
+    return null;
+  }
+
+  /// Filters out noisy placeholder alt-text such as raw image filenames while
+  /// keeping meaningful light-novel illustration captions.
+  static String? sanitizeCaption(String? raw) {
+    if (raw == null) return null;
+    final clean = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (clean.isEmpty) return null;
+    final lower = clean.toLowerCase();
+    if (const {
+      'image',
+      'img',
+      'cover',
+      'cover image',
+      'illustration',
+      'picture',
+      'photo',
+      'pic',
+      '插图',
+      '图片',
+    }.contains(lower)) {
+      return null;
+    }
+    if (RegExp(
+      r'^[a-z0-9_\-\.]+\.(jpe?g|png|webp|gif|bmp|avif|svg)$',
+      caseSensitive: false,
+    ).hasMatch(clean)) {
+      return null;
+    }
+    if (RegExp(r'^(img|image|pic|p|i)?[-_ ]?\d{1,5}$', caseSensitive: false)
+        .hasMatch(clean)) {
+      return null;
+    }
+    return clean;
+  }
 }

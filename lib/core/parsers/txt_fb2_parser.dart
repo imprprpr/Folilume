@@ -1,16 +1,29 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:charset/charset.dart';
+import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 import 'book_content.dart';
+import 'media_format_utils.dart';
 
-/// TXT parser with automatic UTF-8 / GBK / UTF-16 encoding detection and smart
-/// Chinese + English chapter segmentation.
+/// TXT parser with automatic UTF-8 / GBK / UTF-16 encoding detection, light-novel
+/// chapter segmentation, scene-break dividers, and optional local/data illustrations.
 class TxtParser {
   const TxtParser._();
 
   static final RegExp _chapterPattern = RegExp(
-    r'^\s*(第[零一二三四五六七八九十百千万两0-9]+[章节回卷部篇集].*|序章.*|序言.*|前言.*|楔子.*|尾声.*|后记.*|番外.*|Chapter\s+[0-9IVXivx]+.*|CHAPTER\s+[0-9IVXivx]+.*|Part\s+[0-9IVXivx]+.*)$',
+    r'^\s*(第[零一二三四五六七八九十百千万两0-9]+[章节回卷部篇集话幕].*|序章.*|序言.*|前言.*|楔子.*|间章.*|终章.*|尾声.*|后记.*|番外.*|插图.*|彩插.*|Prologue\b.*|Epilogue\b.*|Interlude\b.*|Volume\s+[0-9IVXivx]+.*|Chapter\s+[0-9IVXivx]+.*|CHAPTER\s+[0-9IVXivx]+.*|Part\s+[0-9IVXivx]+.*|Act\s+[0-9IVXivx]+.*)$',
+    caseSensitive: false,
+  );
+
+  static final RegExp _mdImageLine = RegExp(
+    r'^!\[([^\]]*)\]\(([^)]+)\)$',
+  );
+
+  static final RegExp _bracketImageLine = RegExp(
+    r'^\[img:([^\]]+)\]$',
+    caseSensitive: false,
   );
 
   static String decodeSmart(Uint8List bytes) {
@@ -41,11 +54,54 @@ class TxtParser {
     }
   }
 
+  /// Safely resolves an inline `data:image/...` or local relative image path
+  /// confined strictly inside [baseDirectory].
+  static Uint8List? resolveLocalOrDataImage(
+    String rawSrc, {
+    String? baseDirectory,
+  }) {
+    final trimmed = rawSrc.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.toLowerCase().startsWith('data:image/') &&
+        trimmed.contains('base64,')) {
+      try {
+        final b64 = trimmed
+            .split('base64,')
+            .last
+            .replaceAll(RegExp(r'\s+'), '');
+        final bytes = base64Decode(b64);
+        return MediaFormatUtils.isLikelyImageBytes(bytes) ? bytes : null;
+      } catch (_) {
+        return null;
+      }
+    }
+    if (baseDirectory == null || baseDirectory.trim().isEmpty) return null;
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return null;
+    }
+    try {
+      final cleanRel = Uri.decodeFull(trimmed.split('#').first.split('?').first);
+      final root = p.canonicalize(baseDirectory);
+      final candidate = p.canonicalize(p.join(root, cleanRel));
+      // Prevent path traversal outside the book's parent directory.
+      if (candidate != root && !p.isWithin(root, candidate)) return null;
+      final file = File(candidate);
+      if (!file.existsSync()) return null;
+      final bytes = file.readAsBytesSync();
+      return MediaFormatUtils.isLikelyImageBytes(bytes) ? bytes : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static ParsedReflowableBook parse(
     Uint8List bytes, {
     required String fallbackTitle,
+    String? baseDirectory,
   }) {
-    final text = decodeSmart(bytes).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final text = decodeSmart(bytes)
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n');
     final lines = text.split('\n');
 
     final chapters = <BookChapter>[];
@@ -65,10 +121,43 @@ class TxtParser {
     }
 
     for (final rawLine in lines) {
-      final line = rawLine.trim();
+      final line = NovelTextNormalizer.cleanParagraph(rawLine);
       if (line.isEmpty) continue;
 
-      if (line.length <= 42 && _chapterPattern.hasMatch(line)) {
+      final mdImg = _mdImageLine.firstMatch(line);
+      if (mdImg != null) {
+        final imgBytes = resolveLocalOrDataImage(
+          mdImg.group(2)!,
+          baseDirectory: baseDirectory,
+        );
+        if (imgBytes != null) {
+          currentBlocks.add(
+            ContentBlock.illustration(
+              bytes: imgBytes,
+              caption: mdImg.group(1),
+            ),
+          );
+          continue;
+        }
+      }
+      final bracketImg = _bracketImageLine.firstMatch(line);
+      if (bracketImg != null) {
+        final imgBytes = resolveLocalOrDataImage(
+          bracketImg.group(1)!,
+          baseDirectory: baseDirectory,
+        );
+        if (imgBytes != null) {
+          currentBlocks.add(ContentBlock.illustration(bytes: imgBytes));
+          continue;
+        }
+      }
+
+      if (NovelTextNormalizer.isSceneBreak(line)) {
+        currentBlocks.add(const ContentBlock(type: ContentBlockType.divider));
+        continue;
+      }
+
+      if (line.length <= 48 && _chapterPattern.hasMatch(line)) {
         flushChapter();
         currentTitle = line;
         currentBlocks.add(
@@ -125,7 +214,8 @@ class TxtParser {
   }
 }
 
-/// FictionBook 2 (.fb2) XML e-book parser.
+/// FictionBook 2 (.fb2 / .fb2.zip) XML e-book parser with full `<binary>`
+/// illustration extraction, coverpage inserts, epigraphs, poems, and dividers.
 class Fb2Parser {
   const Fb2Parser._();
 
@@ -139,11 +229,15 @@ class Fb2Parser {
       final first = _firstText(doc, 'first-name') ?? '';
       final last = _firstText(doc, 'last-name') ?? '';
       final author = '$first $last'.trim();
-      final coverBytes = _extractBinaryCover(doc);
+      final binaries = _collectBinaries(doc);
+      final coverBytes = _extractCoverBytes(doc, binaries);
       return ParsedMetadata(
         title: title,
         author: author.isEmpty ? '未知作者' : author,
         coverBytes: coverBytes,
+        coverExtension: coverBytes != null
+            ? MediaFormatUtils.detectImageExtension(coverBytes)
+            : 'jpg',
       );
     } catch (_) {
       return ParsedMetadata(title: fallbackTitle, author: '未知作者');
@@ -155,8 +249,38 @@ class Fb2Parser {
     required String fallbackTitle,
   }) {
     final doc = XmlDocument.parse(TxtParser.decodeSmart(bytes));
-    final meta = extractMetadata(bytes, fallbackTitle: fallbackTitle);
+    final title = _firstText(doc, 'book-title') ?? fallbackTitle;
+    final first = _firstText(doc, 'first-name') ?? '';
+    final last = _firstText(doc, 'last-name') ?? '';
+    final author = '$first $last'.trim();
+    final binaries = _collectBinaries(doc);
+    final coverBytes = _extractCoverBytes(doc, binaries);
+
     final chapters = <BookChapter>[];
+
+    // Emit dedicated cover/color-insert page if coverpage defines illustrations
+    final coverImages = <ContentBlock>[];
+    for (final cp in doc.descendants.whereType<XmlElement>()) {
+      if (cp.name.local != 'coverpage') continue;
+      for (final img in cp.descendants.whereType<XmlElement>()) {
+        if (img.name.local != 'image') continue;
+        final bin = _lookupImageBinary(img, binaries);
+        if (bin != null) {
+          coverImages.add(
+            ContentBlock.illustration(
+              bytes: bin,
+              caption: img.getAttribute('alt') ?? img.getAttribute('title'),
+              isFullPage: true,
+            ),
+          );
+        }
+      }
+    }
+    if (coverImages.isNotEmpty) {
+      chapters.add(
+        BookChapter(index: 0, title: '封面 / 彩插', blocks: coverImages),
+      );
+    }
 
     final body = doc.descendants
         .whereType<XmlElement>()
@@ -171,29 +295,115 @@ class Fb2Parser {
 
       for (final section in targets) {
         final blocks = <ContentBlock>[];
-        String? title;
+        String? sectionTitle;
 
-        for (final el in section.descendants.whereType<XmlElement>()) {
+        void walkElement(XmlElement el) {
           final name = el.name.local;
           if (name == 'title') {
-            final t = el.innerText.replaceAll(RegExp(r'\s+'), ' ').trim();
+            final t = NovelTextNormalizer.cleanParagraph(el.innerText);
             if (t.isNotEmpty) {
-              title ??= t;
+              sectionTitle ??= t;
               blocks.add(ContentBlock(type: ContentBlockType.heading2, text: t));
             }
-          } else if (name == 'p' && el.parentElement?.name.local != 'title') {
-            final t = el.innerText.replaceAll(RegExp(r'\s+'), ' ').trim();
+            return;
+          }
+          if (name == 'subtitle') {
+            final t = NovelTextNormalizer.cleanParagraph(el.innerText);
             if (t.isNotEmpty) {
-              blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
+              blocks.add(
+                ContentBlock(
+                  type: ContentBlockType.heading3,
+                  text: t,
+                  centered: true,
+                ),
+              );
             }
+            return;
+          }
+          if (name == 'image') {
+            final bin = _lookupImageBinary(el, binaries);
+            if (bin != null) {
+              blocks.add(
+                ContentBlock.illustration(
+                  bytes: bin,
+                  caption: el.getAttribute('alt') ?? el.getAttribute('title'),
+                ),
+              );
+            }
+            return;
+          }
+          if (name == 'empty-line') {
+            blocks.add(const ContentBlock(type: ContentBlockType.divider));
+            return;
+          }
+          if (name == 'epigraph' || name == 'cite') {
+            final t = NovelTextNormalizer.cleanParagraph(el.innerText);
+            if (t.isNotEmpty) {
+              blocks.add(ContentBlock(type: ContentBlockType.quote, text: t));
+            }
+            return;
+          }
+          if (name == 'poem' || name == 'stanza') {
+            for (final child in el.childElements) {
+              if (child.name.local == 'v') {
+                final line = NovelTextNormalizer.cleanParagraph(child.innerText);
+                if (line.isNotEmpty) {
+                  blocks.add(
+                    ContentBlock(
+                      type: ContentBlockType.quote,
+                      text: line,
+                    ),
+                  );
+                }
+              } else {
+                walkElement(child);
+              }
+            }
+            return;
+          }
+          if (name == 'p') {
+            for (final img in el.descendants.whereType<XmlElement>()) {
+              if (img.name.local == 'image') {
+                final bin = _lookupImageBinary(img, binaries);
+                if (bin != null) {
+                  blocks.add(
+                    ContentBlock.illustration(
+                      bytes: bin,
+                      caption:
+                          img.getAttribute('alt') ?? img.getAttribute('title'),
+                    ),
+                  );
+                }
+              }
+            }
+            final t = NovelTextNormalizer.cleanParagraph(el.innerText);
+            if (t.isNotEmpty) {
+              if (NovelTextNormalizer.isSceneBreak(t)) {
+                blocks.add(const ContentBlock(type: ContentBlockType.divider));
+              } else {
+                blocks.add(
+                  ContentBlock(type: ContentBlockType.paragraph, text: t),
+                );
+              }
+            }
+            return;
+          }
+
+          for (final child in el.childElements) {
+            walkElement(child);
           }
         }
 
+        for (final child in section.childElements) {
+          walkElement(child);
+        }
+
         if (blocks.isNotEmpty) {
+          final isImgOnly = blocks.every((b) => b.type == ContentBlockType.image);
           chapters.add(
             BookChapter(
               index: chapters.length,
-              title: title ?? '第 ${chapters.length + 1} 章',
+              title: sectionTitle ?? (isImgOnly ? '插图' : '第 ${chapters.length + 1} 章'),
               blocks: blocks,
             ),
           );
@@ -214,11 +424,66 @@ class Fb2Parser {
     }
 
     return ParsedReflowableBook(
-      title: meta.title,
-      author: meta.author,
+      title: title.isEmpty ? fallbackTitle : title,
+      author: author.isEmpty ? '未知作者' : author,
       chapters: chapters,
-      coverBytes: meta.coverBytes,
+      coverBytes: coverBytes,
     );
+  }
+
+  static Map<String, Uint8List> _collectBinaries(XmlDocument doc) {
+    final out = <String, Uint8List>{};
+    for (final el in doc.descendants.whereType<XmlElement>()) {
+      if (el.name.local != 'binary') continue;
+      final id = el.getAttribute('id')?.trim();
+      final raw = el.innerText.replaceAll(RegExp(r'\s+'), '');
+      if (raw.isEmpty) continue;
+      try {
+        final decoded = base64Decode(raw);
+        if (decoded.isEmpty) continue;
+        if (id != null && id.isNotEmpty) {
+          out[id.toLowerCase()] = decoded;
+        }
+      } catch (_) {
+        // Ignore malformed binary blocks
+      }
+    }
+    return out;
+  }
+
+  static Uint8List? _lookupImageBinary(
+    XmlElement imgEl,
+    Map<String, Uint8List> binaries,
+  ) {
+    String? href;
+    for (final attr in imgEl.attributes) {
+      if (attr.name.local == 'href' || attr.name.local == 'src') {
+        final v = attr.value.trim();
+        if (v.isNotEmpty) {
+          href = v;
+          break;
+        }
+      }
+    }
+    if (href == null) return null;
+    final cleanId = href.startsWith('#') ? href.substring(1) : href;
+    return binaries[cleanId.toLowerCase()];
+  }
+
+  static Uint8List? _extractCoverBytes(
+    XmlDocument doc,
+    Map<String, Uint8List> binaries,
+  ) {
+    for (final cp in doc.descendants.whereType<XmlElement>()) {
+      if (cp.name.local != 'coverpage') continue;
+      for (final img in cp.descendants.whereType<XmlElement>()) {
+        if (img.name.local == 'image') {
+          final bin = _lookupImageBinary(img, binaries);
+          if (bin != null) return bin;
+        }
+      }
+    }
+    return binaries.values.isNotEmpty ? binaries.values.first : null;
   }
 
   static String? _firstText(XmlDocument doc, String localName) {
@@ -226,22 +491,6 @@ class Fb2Parser {
       if (el.name.local == localName) {
         final t = el.innerText.trim();
         if (t.isNotEmpty) return t;
-      }
-    }
-    return null;
-  }
-
-  static Uint8List? _extractBinaryCover(XmlDocument doc) {
-    for (final el in doc.descendants.whereType<XmlElement>()) {
-      if (el.name.local == 'binary') {
-        final raw = el.innerText.replaceAll(RegExp(r'\s+'), '');
-        if (raw.isNotEmpty) {
-          try {
-            return base64Decode(raw);
-          } catch (_) {
-            return null;
-          }
-        }
       }
     }
     return null;

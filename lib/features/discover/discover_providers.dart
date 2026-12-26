@@ -1,18 +1,68 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/book_source.dart';
 import '../../core/storage/safe_index.dart';
 import '../../core/sources/book_source_service.dart';
+import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/manga_source_engine.dart';
+import '../../core/sources/request_scheduler.dart';
+import '../../core/sources/source_cookie_store.dart';
+import '../../core/sources/source_diagnostics.dart';
 import '../library/library_providers.dart';
 
-final bookSourceServiceProvider = Provider<BookSourceService>(
-  (ref) => BookSourceService(),
+final sourceCookieStoreProvider = Provider<SourceCookieStore>(
+  (ref) => SourceCookieStore(),
 );
 
+final sourceRequestSchedulerProvider = Provider<SourceRequestScheduler>(
+  (ref) => SourceRequestScheduler(),
+);
+
+/// Tracks per-source session/credential revision counters (N3/N5).
+/// Bumped whenever a source's session is cleared or its UA/Cookie/Auth/baseUrl
+/// changes so [ScopedNetworkImage] bypasses stale cached images.
+class SourceSessionRevisionsNotifier extends Notifier<Map<String, int>> {
+  @override
+  Map<String, int> build() => const <String, int>{};
+
+  int bump(String sourceId) {
+    final trimmed = sourceId.trim();
+    if (trimmed.isEmpty) return 0;
+    final nextVal = (state[trimmed] ?? 0) + 1;
+    state = {...state, trimmed: nextVal};
+    return nextVal;
+  }
+}
+
+final sourceSessionRevisionsProvider =
+    NotifierProvider<SourceSessionRevisionsNotifier, Map<String, int>>(
+      SourceSessionRevisionsNotifier.new,
+    );
+
 final mangaSourceEngineProvider = Provider<MangaSourceEngine>(
-  (ref) => const MangaSourceEngine(),
+  (ref) => MangaSourceEngine(
+    globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+  ),
+);
+
+final bookSourceServiceProvider = Provider<BookSourceService>(
+  (ref) => BookSourceService(
+    globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+    mangaEngine: ref.read(mangaSourceEngineProvider),
+    cookieStore: ref.read(sourceCookieStoreProvider),
+    scheduler: ref.read(sourceRequestSchedulerProvider),
+  ),
+);
+
+final sourceDiagnosticsServiceProvider = Provider<SourceDiagnosticsService>(
+  (ref) => SourceDiagnosticsService(
+    bookSourceService: ref.read(bookSourceServiceProvider),
+    cookieStore: ref.read(sourceCookieStoreProvider),
+    globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+  ),
 );
 
 /// Persisted list of user-defined Parent Source Groups (父书源).
@@ -172,11 +222,23 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
   Future<void> updateSource(BookSource updated) => _commit<void>(
     null,
     () async {
+      final previous = state.cast<BookSource?>().firstWhere(
+        (s) => s?.id == updated.id,
+        orElse: () => null,
+      );
       await ref
           .read(parentGroupsProvider.notifier)
           .ensureGroup(updated.effectiveParentGroup);
       final next = state.map((s) => s.id == updated.id ? updated : s).toList();
       await _save(next);
+      if (previous == null ||
+          previous.userAgent != updated.userAgent ||
+          previous.cookieHeader != updated.cookieHeader ||
+          previous.authUsername != updated.authUsername ||
+          previous.authPassword != updated.authPassword ||
+          previous.baseUrl != updated.baseUrl) {
+        ref.read(sourceSessionRevisionsProvider.notifier).bump(updated.id);
+      }
     },
   );
 
@@ -321,17 +383,20 @@ class SourceSearchSectionState {
     required this.source,
     this.results = const [],
     this.isLoading = true,
+    this.cancelled = false,
     this.error,
   });
 
   final BookSource source;
   final List<RemoteBookEntry> results;
   final bool isLoading;
+  final bool cancelled;
   final String? error;
 
   SourceSearchSectionState copyWith({
     List<RemoteBookEntry>? results,
     bool? isLoading,
+    bool? cancelled,
     String? error,
     bool clearError = false,
   }) {
@@ -339,6 +404,7 @@ class SourceSearchSectionState {
       source: source,
       results: results ?? this.results,
       isLoading: isLoading ?? this.isLoading,
+      cancelled: cancelled ?? this.cancelled,
       error: clearError ? null : (error ?? this.error),
     );
   }
@@ -353,6 +419,7 @@ class DiscoverState {
     this.results = const [],
     this.globalSections = const [],
     this.isLoading = false,
+    this.wasCancelled = false,
     this.error,
     this.downloadingIds = const {},
   });
@@ -363,11 +430,12 @@ class DiscoverState {
   final List<RemoteBookEntry> results;
   final List<SourceSearchSectionState> globalSections;
   final bool isLoading;
+  final bool wasCancelled;
   final String? error;
   final Set<String> downloadingIds;
 
   int get globalCompletedCount =>
-      globalSections.where((s) => !s.isLoading).length;
+      globalSections.where((s) => !s.isLoading && !s.cancelled).length;
 
   int get globalTotalHits =>
       globalSections.fold<int>(0, (acc, s) => acc + s.results.length);
@@ -380,6 +448,7 @@ class DiscoverState {
     List<RemoteBookEntry>? results,
     List<SourceSearchSectionState>? globalSections,
     bool? isLoading,
+    bool? wasCancelled,
     String? error,
     bool clearError = false,
     Set<String>? downloadingIds,
@@ -393,6 +462,7 @@ class DiscoverState {
       results: results ?? this.results,
       globalSections: globalSections ?? this.globalSections,
       isLoading: isLoading ?? this.isLoading,
+      wasCancelled: wasCancelled ?? this.wasCancelled,
       error: clearError ? null : (error ?? this.error),
       downloadingIds: downloadingIds ?? this.downloadingIds,
     );
@@ -401,28 +471,77 @@ class DiscoverState {
 
 class DiscoverNotifier extends Notifier<DiscoverState> {
   int _searchGeneration = 0;
+  RequestToken? _activeSearchToken;
 
   @override
-  DiscoverState build() => const DiscoverState();
+  DiscoverState build() {
+    ref.onDispose(() {
+      _cancelActiveToken(reason: 'provider_disposed');
+    });
+    return const DiscoverState();
+  }
+
+  void _cancelActiveToken({String reason = 'superseded'}) {
+    final token = _activeSearchToken;
+    _activeSearchToken = null;
+    if (token == null) return;
+    token.cancel(reason: reason);
+    final group = token.groupId;
+    if (group != null && group.isNotEmpty) {
+      ref.read(mangaSourceEngineProvider).cancelGroup(group);
+    }
+  }
+
+  /// Cancels any active search (global or single-source) cleanly without
+  /// surfacing a network error and without affecting ongoing book downloads.
+  void cancelActiveSearch({String reason = 'user_cancelled'}) {
+    _searchGeneration++;
+    _cancelActiveToken(reason: reason);
+    if (!state.isLoading &&
+        !state.globalSections.any((section) => section.isLoading)) {
+      return;
+    }
+    final settledSections = state.globalSections
+        .map(
+          (section) => section.isLoading
+              ? section.copyWith(
+                  isLoading: false,
+                  cancelled: true,
+                  clearError: true,
+                )
+              : section,
+        )
+        .toList();
+    state = state.copyWith(
+      globalSections: settledSections,
+      isLoading: false,
+      wasCancelled: true,
+      clearError: true,
+    );
+  }
 
   void setGlobalSearchMode(bool enabled) {
     if (state.globalSearchMode == enabled) return;
     _searchGeneration++;
+    _cancelActiveToken(reason: 'mode_switched');
     state = state.copyWith(
       globalSearchMode: enabled,
       isLoading: false,
+      wasCancelled: false,
       clearError: true,
     );
   }
 
   void selectSource(String sourceId) {
     _searchGeneration++;
+    _cancelActiveToken(reason: 'source_switched');
     state = state.copyWith(
       selectedSourceId: sourceId,
       globalSearchMode: false,
       query: '',
       results: const [],
       isLoading: false,
+      wasCancelled: false,
       clearError: true,
     );
   }
@@ -436,6 +555,7 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
   }) async {
     final trimmed = query.trim();
     final gen = ++_searchGeneration;
+    _cancelActiveToken(reason: 'new_search');
 
     if (trimmed.isEmpty) {
       state = state.copyWith(
@@ -474,30 +594,59 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
       query: trimmed,
       globalSections: initialSections,
       isLoading: true,
+      wasCancelled: false,
       clearError: true,
     );
+
+    final groupToken = RequestToken(
+      taskId: 'gsearch_${gen}_${DateTime.now().microsecondsSinceEpoch}',
+      groupId: 'gsearch_$gen',
+    );
+    _activeSearchToken = groupToken;
 
     final svc = ref.read(bookSourceServiceProvider);
     var nextIndex = 0;
 
     Future<void> runWorker() async {
       while (true) {
-        if (gen != _searchGeneration) return;
+        if (gen != _searchGeneration || groupToken.isCancelled) return;
         final currentIdx = nextIndex++;
         if (currentIdx >= targets.length) return;
         final source = targets[currentIdx];
+
+        final childToken = groupToken.createChild(
+          suffix: source.id,
+          maxTimeout: const Duration(seconds: 16),
+        );
 
         List<RemoteBookEntry> hits = const [];
         String? err;
         try {
           hits = await svc
-              .searchOrBrowse(source, query: trimmed)
-              .timeout(const Duration(seconds: 16));
+              .searchOrBrowse(
+                source,
+                query: trimmed,
+                token: childToken,
+                priority: RequestPriority.background,
+              )
+              .timeout(
+                const Duration(seconds: 16),
+                onTimeout: () {
+                  childToken.cancel(reason: 'timeout');
+                  throw TimeoutException('请求超时（16秒）');
+                },
+              );
+        } on RequestCancelledException {
+          return;
+        } on TimeoutException catch (e) {
+          if (groupToken.isCancelled) return;
+          err = e.message ?? '请求超时';
         } catch (e) {
+          if (groupToken.isCancelled) return;
           err = e.toString().replaceFirst('Exception: ', '');
         }
 
-        if (gen != _searchGeneration) return;
+        if (gen != _searchGeneration || groupToken.isCancelled) return;
 
         final updated = List<SourceSearchSectionState>.from(
           state.globalSections,
@@ -523,7 +672,13 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
     final workerCount = targets.length < maxConcurrency
         ? targets.length
         : maxConcurrency;
-    await Future.wait(List.generate(workerCount, (_) => runWorker()));
+    try {
+      await Future.wait(List.generate(workerCount, (_) => runWorker()));
+    } finally {
+      if (identical(_activeSearchToken, groupToken)) {
+        _activeSearchToken = null;
+      }
+    }
   }
 
   Future<void> search({required String query}) async {
@@ -534,6 +689,7 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
 
     final trimmed = query.trim();
     final gen = ++_searchGeneration;
+    _cancelActiveToken(reason: 'new_search');
     if (trimmed.isEmpty) {
       state = state.copyWith(
         query: '',
@@ -565,22 +721,37 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
       selectedSourceId: target.id,
       query: trimmed,
       isLoading: true,
+      wasCancelled: false,
       clearError: true,
     );
+
+    final token = RequestToken(timeout: const Duration(seconds: 20));
+    _activeSearchToken = token;
 
     try {
       final list = await ref
           .read(bookSourceServiceProvider)
-          .searchOrBrowse(target, query: trimmed);
-      if (gen != _searchGeneration) return;
+          .searchOrBrowse(
+            target,
+            query: trimmed,
+            token: token,
+            priority: RequestPriority.interactive,
+          );
+      if (gen != _searchGeneration || token.isCancelled) return;
       state = state.copyWith(results: list, isLoading: false);
+    } on RequestCancelledException {
+      return;
     } catch (e) {
-      if (gen != _searchGeneration) return;
+      if (gen != _searchGeneration || token.isCancelled) return;
       state = state.copyWith(
         results: const [],
         isLoading: false,
         error: '加载书源失败：$e',
       );
+    } finally {
+      if (identical(_activeSearchToken, token)) {
+        _activeSearchToken = null;
+      }
     }
   }
 
@@ -592,6 +763,9 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
     if (state.downloadingIds.contains(entry.id)) return false;
 
     state = state.copyWith(downloadingIds: {...state.downloadingIds, entry.id});
+    // Independent download token so cancelling search/switching sources never
+    // interrupts an in-flight book download (N4).
+    final downloadToken = RequestToken(timeout: const Duration(seconds: 45));
 
     try {
       final svc = ref.read(bookSourceServiceProvider);
@@ -603,6 +777,18 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         if (source == null) {
           throw Exception('找不到对应书源，无法保存在线漫画');
         }
+        final resolvedCoverHeaders = entry.coverUrl != null &&
+                entry.coverUrl!.trim().isNotEmpty
+            ? ImageRequestHeaders.resolve(
+                imageUrl: entry.coverUrl!,
+                source: source,
+                globalDefaultUserAgent:
+                    ref.read(settingsProvider).defaultUserAgent,
+                cookieStore: ref.read(sourceCookieStoreProvider),
+              ).headers
+            : source.buildRequestHeaders(
+                globalDefault: ref.read(settingsProvider).defaultUserAgent,
+              );
         final book = await ref
             .read(libraryProvider.notifier)
             .addOnlineManga(
@@ -612,16 +798,21 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
               sourceId: source.id,
               sourceName: source.name,
               coverUrl: entry.coverUrl,
-              headers: source.requestHeaders,
+              headers: resolvedCoverHeaders,
               favorite: favorite,
               collections: collections,
             );
         return book != null;
       }
-      final bytes = await svc.downloadBytes(entry.downloadUrl, source: source);
+      final bytes = await svc.downloadBytes(
+        entry.downloadUrl,
+        source: source,
+        token: downloadToken,
+      );
       final coverBytes = await svc.downloadOptionalCover(
         entry.coverUrl,
         source: source,
+        token: downloadToken.createChild(maxTimeout: const Duration(seconds: 12)),
       );
 
       final safeName =

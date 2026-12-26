@@ -4,6 +4,7 @@ import 'package:archive/archive.dart';
 import 'package:charset/charset.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
+import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 import 'book_content.dart';
 import 'media_format_utils.dart';
@@ -82,9 +83,10 @@ class DocxParser {
           final id = rel.getAttribute('Id');
           final target = rel.getAttribute('Target');
           if (id != null && target != null) {
-            relMap[id] = target.startsWith('/')
+            final rawTarget = target.startsWith('/')
                 ? target.substring(1)
-                : 'word/$target';
+                : p.posix.normalize('word/$target');
+            relMap[id] = rawTarget;
           }
         }
       } catch (_) {}
@@ -116,24 +118,41 @@ class DocxParser {
     for (final pEl in xmlDoc.descendants.whereType<XmlElement>()) {
       if (pEl.name.local != 'p') continue;
 
-      // Extract embedded drawings/images inside this paragraph
-      for (final blip in pEl.descendants.whereType<XmlElement>()) {
-        if (blip.name.local == 'blip') {
-          final embedId = blip.attributes
+      // Extract embedded drawings/images (DrawingML blip + legacy VML imagedata)
+      String? drawingCaption;
+      for (final docPr in pEl.descendants.whereType<XmlElement>()) {
+        if (docPr.name.local == 'docPr') {
+          final descr = docPr.getAttribute('descr')?.trim();
+          final title = docPr.getAttribute('title')?.trim();
+          drawingCaption = (descr != null && descr.isNotEmpty) ? descr : title;
+          break;
+        }
+      }
+      for (final node in pEl.descendants.whereType<XmlElement>()) {
+        String? embedId;
+        if (node.name.local == 'blip') {
+          embedId = node.attributes
               .cast<XmlAttribute?>()
               .firstWhere((a) => a?.name.local == 'embed', orElse: () => null)
               ?.value;
-          final targetPath = embedId != null ? relMap[embedId] : null;
-          final imgFile =
-              targetPath != null ? _findEntry(archive, targetPath) : null;
-          if (imgFile != null) {
-            currentBlocks.add(
-              ContentBlock(
-                type: ContentBlockType.image,
-                imageBytes: Uint8List.fromList(imgFile.content as List<int>),
-              ),
-            );
-          }
+        } else if (node.name.local == 'imagedata') {
+          embedId = node.attributes
+              .cast<XmlAttribute?>()
+              .firstWhere((a) => a?.name.local == 'id', orElse: () => null)
+              ?.value;
+        }
+        if (embedId == null) continue;
+        final targetPath = relMap[embedId];
+        final imgFile = targetPath != null
+            ? _findEntry(archive, targetPath)
+            : null;
+        if (imgFile != null) {
+          currentBlocks.add(
+            ContentBlock.illustration(
+              bytes: Uint8List.fromList(imgFile.content as List<int>),
+              caption: drawingCaption,
+            ),
+          );
         }
       }
 
@@ -159,8 +178,12 @@ class DocxParser {
           buf.write('\n');
         }
       }
-      final text = buf.toString().replaceAll(RegExp(r'[ \t]+'), ' ').trim();
+      final text = NovelTextNormalizer.cleanParagraph(buf.toString());
       if (text.isEmpty) continue;
+      if (NovelTextNormalizer.isSceneBreak(text)) {
+        currentBlocks.add(const ContentBlock(type: ContentBlockType.divider));
+        continue;
+      }
 
       final lowerStyle = (styleVal ?? '').toLowerCase();
       final isHeading1 = lowerStyle == 'heading1' ||
@@ -270,6 +293,7 @@ class HtmlNovelParser {
   static ParsedReflowableBook parse(
     Uint8List bytes, {
     required String fallbackTitle,
+    String? baseDirectory,
   }) {
     final raw = TxtParser.decodeSmart(bytes);
     final doc = html_parser.parse(raw);
@@ -277,12 +301,90 @@ class HtmlNovelParser {
     final body = doc.body;
     final blocks = <ContentBlock>[];
 
+    String extractRuby(dom.Element rubyEl) {
+      final baseBuf = StringBuffer();
+      final rtBuf = StringBuffer();
+      for (final child in rubyEl.nodes) {
+        if (child is dom.Text) {
+          baseBuf.write(child.text);
+        } else if (child is dom.Element) {
+          final ct = child.localName?.toLowerCase() ?? '';
+          if (ct == 'rp') continue;
+          if (ct == 'rt') {
+            rtBuf.write(child.text);
+          } else {
+            baseBuf.write(child.text);
+          }
+        }
+      }
+      final base = baseBuf.toString().trim();
+      final rt = rtBuf.toString().trim();
+      if (rt.isEmpty || rt == base) return base;
+      if (base.isEmpty) return rt;
+      return '$base（$rt）';
+    }
+
+    String extractText(dom.Element el) {
+      final buf = StringBuffer();
+      void collect(dom.Node node) {
+        if (node is dom.Text) {
+          buf.write(node.text);
+          return;
+        }
+        if (node is! dom.Element) return;
+        final t = node.localName?.toLowerCase() ?? '';
+        if (t == 'script' || t == 'style' || t == 'rp') return;
+        if (t == 'ruby') {
+          buf.write(extractRuby(node));
+          return;
+        }
+        for (final child in node.nodes) {
+          collect(child);
+        }
+      }
+
+      collect(el);
+      return NovelTextNormalizer.cleanParagraph(buf.toString());
+    }
+
+    void emitImage(
+      dom.Element imgEl, {
+      String? explicitCaption,
+      bool isFullPage = false,
+    }) {
+      final src =
+          imgEl.attributes['src'] ??
+          imgEl.attributes['xlink:href'] ??
+          imgEl.attributes['href'] ??
+          imgEl.attributes['data-src'] ??
+          '';
+      final imgBytes = TxtParser.resolveLocalOrDataImage(
+        src,
+        baseDirectory: baseDirectory,
+      );
+      if (imgBytes == null) return;
+      blocks.add(
+        ContentBlock.illustration(
+          bytes: imgBytes,
+          caption: explicitCaption ?? imgEl.attributes['alt'],
+          isFullPage: isFullPage,
+        ),
+      );
+    }
+
+    void addTextOrDivider(String rawText) {
+      final t = NovelTextNormalizer.cleanParagraph(rawText);
+      if (t.isEmpty) return;
+      if (NovelTextNormalizer.isSceneBreak(t)) {
+        blocks.add(const ContentBlock(type: ContentBlockType.divider));
+      } else {
+        blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
+      }
+    }
+
     void walk(dom.Node node) {
       if (node is dom.Text) {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
-        if (t.isNotEmpty) {
-          blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: t));
-        }
+        addTextOrDivider(node.text);
         return;
       }
       if (node is! dom.Element) return;
@@ -290,36 +392,47 @@ class HtmlNovelParser {
       if (tag == 'script' || tag == 'style' || tag == 'head' || tag == 'nav') {
         return;
       }
-      if (tag == 'img') {
-        final src = node.attributes['src'] ?? '';
-        if (src.startsWith('data:image/') && src.contains('base64,')) {
-          try {
-            final b64 = src.split('base64,').last.replaceAll(RegExp(r'\s+'), '');
-            blocks.add(
-              ContentBlock(
-                type: ContentBlockType.image,
-                imageBytes: base64Decode(b64),
-                caption: node.attributes['alt'],
-              ),
-            );
-          } catch (_) {}
+      if (tag == 'img' || tag == 'image') {
+        emitImage(node);
+        return;
+      }
+      if (tag == 'svg') {
+        for (final img in node.querySelectorAll('image, img')) {
+          emitImage(img, isFullPage: true);
         }
         return;
+      }
+      if (tag == 'figure') {
+        final captionEl = node.querySelector('figcaption');
+        final caption = captionEl != null ? extractText(captionEl) : null;
+        final imgs = node.querySelectorAll('img, image');
+        if (imgs.isNotEmpty) {
+          for (var i = 0; i < imgs.length; i++) {
+            emitImage(
+              imgs[i],
+              explicitCaption: i == imgs.length - 1 ? caption : null,
+            );
+          }
+          return;
+        }
       }
       if (tag == 'hr') {
         blocks.add(const ContentBlock(type: ContentBlockType.divider));
         return;
       }
       if (tag == 'h1' || tag == 'h2' || tag == 'h3' || tag == 'h4') {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImage(img);
+        }
+        final t = extractText(node);
         if (t.isNotEmpty) {
           blocks.add(
             ContentBlock(
               type: tag == 'h1'
                   ? ContentBlockType.heading1
                   : tag == 'h2'
-                      ? ContentBlockType.heading2
-                      : ContentBlockType.heading3,
+                  ? ContentBlockType.heading2
+                  : ContentBlockType.heading3,
               text: t,
             ),
           );
@@ -327,24 +440,22 @@ class HtmlNovelParser {
         return;
       }
       if (tag == 'blockquote') {
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImage(img);
+        }
+        final t = extractText(node);
         if (t.isNotEmpty) {
           blocks.add(ContentBlock(type: ContentBlockType.quote, text: t));
         }
         return;
       }
       if (tag == 'p' || tag == 'li') {
-        for (final img in node.querySelectorAll('img')) {
-          walk(img);
+        for (final img in node.querySelectorAll('img, image')) {
+          emitImage(img);
         }
-        final t = node.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final t = extractText(node);
         if (t.isNotEmpty) {
-          blocks.add(
-            ContentBlock(
-              type: ContentBlockType.paragraph,
-              text: tag == 'li' ? '• $t' : t,
-            ),
-          );
+          addTextOrDivider(tag == 'li' ? '• $t' : t);
         }
         return;
       }
@@ -393,6 +504,7 @@ class MarkdownParser {
   static ParsedReflowableBook parse(
     Uint8List bytes, {
     required String fallbackTitle,
+    String? baseDirectory,
   }) {
     final text = TxtParser.decodeSmart(bytes)
         .replaceAll('\r\n', '\n')
@@ -402,6 +514,11 @@ class MarkdownParser {
     final blocks = <ContentBlock>[];
     var inCodeBlock = false;
     final codeBuf = StringBuffer();
+    final mdImgRe = RegExp(r'!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)');
+    final htmlImgRe = RegExp(
+      r'''<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>''',
+      caseSensitive: false,
+    );
 
     for (final rawLine in lines) {
       final line = rawLine.trim();
@@ -426,7 +543,46 @@ class MarkdownParser {
       }
       if (line.isEmpty) continue;
 
-      if (RegExp(r'^(-{3,}|\*{3,}|_{3,})$').hasMatch(line)) {
+      // Extract Markdown / inline HTML images (data URIs + local relative files)
+      final mdMatches = mdImgRe.allMatches(line).toList();
+      final htmlMatches = htmlImgRe.allMatches(line).toList();
+      if (mdMatches.isNotEmpty || htmlMatches.isNotEmpty) {
+        for (final m in mdMatches) {
+          final imgBytes = TxtParser.resolveLocalOrDataImage(
+            m.group(2) ?? '',
+            baseDirectory: baseDirectory,
+          );
+          if (imgBytes != null) {
+            blocks.add(
+              ContentBlock.illustration(
+                bytes: imgBytes,
+                caption: m.group(1),
+              ),
+            );
+          }
+        }
+        for (final m in htmlMatches) {
+          final imgBytes = TxtParser.resolveLocalOrDataImage(
+            m.group(1) ?? '',
+            baseDirectory: baseDirectory,
+          );
+          if (imgBytes != null) {
+            blocks.add(ContentBlock.illustration(bytes: imgBytes));
+          }
+        }
+        final remaining = _stripMdInline(
+          line.replaceAll(mdImgRe, '').replaceAll(htmlImgRe, ''),
+        );
+        if (remaining.isNotEmpty) {
+          blocks.add(
+            ContentBlock(type: ContentBlockType.paragraph, text: remaining),
+          );
+        }
+        continue;
+      }
+
+      if (RegExp(r'^(-{3,}|\*{3,}|_{3,})$').hasMatch(line) ||
+          NovelTextNormalizer.isSceneBreak(line)) {
         blocks.add(const ContentBlock(type: ContentBlockType.divider));
       } else if (line.startsWith('# ')) {
         blocks.add(
@@ -465,12 +621,12 @@ class MarkdownParser {
           ),
         );
       } else {
-        blocks.add(
-          ContentBlock(
-            type: ContentBlockType.paragraph,
-            text: _stripMdInline(line),
-          ),
-        );
+        final cleaned = NovelTextNormalizer.cleanParagraph(_stripMdInline(line));
+        if (cleaned.isNotEmpty) {
+          blocks.add(
+            ContentBlock(type: ContentBlockType.paragraph, text: cleaned),
+          );
+        }
       }
     }
 
@@ -502,26 +658,74 @@ class RtfParser {
     Uint8List bytes, {
     required String fallbackTitle,
   }) {
-    final plain = extractPlainText(bytes);
-    return TxtParser.parse(
-      Uint8List.fromList(utf8.encode(plain)),
-      fallbackTitle: fallbackTitle,
+    final extracted = _extractTextAndImages(bytes);
+    if (extracted.images.isEmpty) {
+      return TxtParser.parse(
+        Uint8List.fromList(utf8.encode(extracted.text)),
+        fallbackTitle: fallbackTitle,
+      );
+    }
+
+    final blocks = <ContentBlock>[];
+    final markerRe = RegExp(r'__LUMINA_RTF_IMG_(\d+)__');
+    for (final rawLine in extracted.text.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      final imgMatch = markerRe.firstMatch(line);
+      if (imgMatch != null) {
+        final idx = int.tryParse(imgMatch.group(1)!) ?? -1;
+        if (idx >= 0 && idx < extracted.images.length) {
+          blocks.add(ContentBlock.illustration(bytes: extracted.images[idx]));
+        }
+        final rest = NovelTextNormalizer.cleanParagraph(
+          line.replaceAll(markerRe, ''),
+        );
+        if (rest.isNotEmpty) {
+          blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: rest));
+        }
+        continue;
+      }
+      final cleaned = NovelTextNormalizer.cleanParagraph(line);
+      if (cleaned.isEmpty) continue;
+      if (NovelTextNormalizer.isSceneBreak(cleaned)) {
+        blocks.add(const ContentBlock(type: ContentBlockType.divider));
+      } else {
+        blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: cleaned));
+      }
+    }
+
+    return ParsedReflowableBook(
+      title: fallbackTitle,
+      author: 'RTF 文档',
+      chapters: _splitBlocksByHeadings(blocks),
+      coverBytes: extracted.images.first,
     );
   }
 
-  static String extractPlainText(Uint8List bytes) {
+  static String extractPlainText(Uint8List bytes) =>
+      _extractTextAndImages(bytes).text.replaceAll(
+        RegExp(r'__LUMINA_RTF_IMG_\d+__'),
+        '',
+      );
+
+  static ({String text, List<Uint8List> images}) _extractTextAndImages(
+    Uint8List bytes,
+  ) {
     final raw = latin1.decode(bytes, allowInvalid: true);
     final out = StringBuffer();
+    final images = <Uint8List>[];
     final hexBuffer = <int>[];
     final skipStack = <bool>[false];
     var skipNextChars = 0;
+    var pictDepth = -1;
+    var pictIsSupported = false;
+    final pictHex = StringBuffer();
 
     const ignoredDestinations = {
       'fonttbl',
       'colortbl',
       'stylesheet',
       'info',
-      'pict',
       'object',
       'header',
       'footer',
@@ -545,6 +749,27 @@ class RtfParser {
       hexBuffer.clear();
     }
 
+    void flushPict() {
+      if (!pictIsSupported || pictHex.length < 24) {
+        pictHex.clear();
+        pictIsSupported = false;
+        return;
+      }
+      final hexStr = pictHex.toString();
+      pictHex.clear();
+      pictIsSupported = false;
+      final byteLen = hexStr.length ~/ 2;
+      final decoded = Uint8List(byteLen);
+      for (var k = 0; k < byteLen; k++) {
+        decoded[k] = int.parse(hexStr.substring(k * 2, k * 2 + 2), radix: 16);
+      }
+      if (MediaFormatUtils.isLikelyImageBytes(decoded)) {
+        final idx = images.length;
+        images.add(decoded);
+        out.write('\n__LUMINA_RTF_IMG_${idx}__\n');
+      }
+    }
+
     var i = 0;
     while (i < raw.length) {
       final ch = raw[i];
@@ -558,6 +783,10 @@ class RtfParser {
       }
       if (ch == '}') {
         flushHex();
+        if (pictDepth == skipStack.length) {
+          flushPict();
+          pictDepth = -1;
+        }
         if (skipStack.length > 1) skipStack.removeLast();
         i++;
         continue;
@@ -572,7 +801,7 @@ class RtfParser {
         final next = raw[i];
         if (next == '\\' || next == '{' || next == '}') {
           flushHex();
-          if (!ignoring) out.write(next);
+          if (!ignoring && pictDepth < 0) out.write(next);
           i++;
           continue;
         }
@@ -585,7 +814,7 @@ class RtfParser {
         if (next == "'" && i + 2 < raw.length) {
           final hex = raw.substring(i + 1, i + 3);
           final val = int.tryParse(hex, radix: 16);
-          if (val != null && !ignoring) {
+          if (val != null && !ignoring && pictDepth < 0) {
             if (skipNextChars > 0) {
               skipNextChars--;
             } else {
@@ -597,13 +826,13 @@ class RtfParser {
         }
         if (next == '~') {
           flushHex();
-          if (!ignoring) out.write(' ');
+          if (!ignoring && pictDepth < 0) out.write(' ');
           i++;
           continue;
         }
         if (next == '\n' || next == '\r') {
           flushHex();
-          if (!ignoring) out.write('\n');
+          if (!ignoring && pictDepth < 0) out.write('\n');
           i++;
           continue;
         }
@@ -621,6 +850,20 @@ class RtfParser {
         }
         final numStr = raw.substring(numStart, i);
         if (i < raw.length && raw[i] == ' ') i++;
+
+        if (word == 'pict' && pictDepth < 0) {
+          flushHex();
+          pictDepth = skipStack.length;
+          pictIsSupported = false;
+          pictHex.clear();
+          continue;
+        }
+        if (pictDepth >= 0) {
+          if (word == 'jpegblip' || word == 'pngblip') {
+            pictIsSupported = true;
+          }
+          continue;
+        }
 
         if (ignoredDestinations.contains(word)) {
           flushHex();
@@ -647,6 +890,17 @@ class RtfParser {
         continue;
       }
 
+      if (pictDepth >= 0) {
+        if (pictIsSupported &&
+            ((ch.codeUnitAt(0) >= 0x30 && ch.codeUnitAt(0) <= 0x39) ||
+                (ch.codeUnitAt(0) >= 0x41 && ch.codeUnitAt(0) <= 0x46) ||
+                (ch.codeUnitAt(0) >= 0x61 && ch.codeUnitAt(0) <= 0x66))) {
+          pictHex.write(ch);
+        }
+        i++;
+        continue;
+      }
+
       flushHex();
       if (!ignoring) {
         if (skipNextChars > 0) {
@@ -658,7 +912,7 @@ class RtfParser {
       i++;
     }
     flushHex();
-    return out.toString();
+    return (text: out.toString(), images: images);
   }
 }
 

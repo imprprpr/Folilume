@@ -1,13 +1,19 @@
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/book.dart';
+import '../../../core/models/book_source.dart';
+import '../../../core/sources/image_request_headers.dart';
+import '../../../core/sources/scoped_network_image.dart';
+import '../../discover/discover_providers.dart';
+import '../../settings/settings_provider.dart';
 
 /// Displays an extracted cover image or a refined Google editorial typographic cover.
 /// Avoids sync filesystem checks in [build] and caps decoded image dimensions via
 /// [cacheWidth] for silky 120fps grid scrolling.
-class BookCoverArt extends StatelessWidget {
+class BookCoverArt extends ConsumerWidget {
   const BookCoverArt({
     super.key,
     required this.book,
@@ -22,10 +28,47 @@ class BookCoverArt extends StatelessWidget {
   final int decodeWidth;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
     final localCover = book.coverPath;
     final remoteCover = book.remoteCoverUrl;
+    final needsRemote =
+        (localCover == null || localCover.isEmpty) &&
+        remoteCover != null &&
+        remoteCover.trim().isNotEmpty;
+
+    ResolvedImageRequest? resolvedRemote;
+    if (needsRemote) {
+      final liveSource = book.sourceId == null
+          ? null
+          : ref.watch(
+              bookSourcesProvider.select(
+                (list) => list.cast<BookSource?>().firstWhere(
+                  (s) => s?.id == book.sourceId,
+                  orElse: () => null,
+                ),
+              ),
+            );
+      final globalDefaultUa = ref.watch(
+        settingsProvider.select((s) => s.defaultUserAgent),
+      );
+      final sessionRev = book.sourceId == null
+          ? 0
+          : ref.watch(
+              sourceSessionRevisionsProvider.select(
+                (m) => m[book.sourceId!] ?? 0,
+              ),
+            );
+      resolvedRemote = ImageRequestHeaders.resolve(
+        imageUrl: remoteCover,
+        source: liveSource,
+        fallbackSourceId: book.sourceId,
+        globalDefaultUserAgent: globalDefaultUa,
+        cookieStore: ref.read(sourceCookieStoreProvider),
+        legacySnapshotHeaders: book.remoteHeaders,
+        sessionRevision: sessionRev,
+      );
+    }
     final localIsAnim =
         localCover != null &&
         (book.format == BookFormat.animatedMedia ||
@@ -68,16 +111,15 @@ class BookCoverArt extends StatelessWidget {
                   },
                   errorBuilder: (_, _, _) => _GeneratedCover(book: book),
                 )
-              else if (remoteCover != null && remoteCover.trim().isNotEmpty)
-                Image.network(
-                  remoteCover,
+              else if (resolvedRemote != null)
+                Image(
+                  image: buildScopedImageProvider(
+                    resolvedRemote,
+                    cacheWidth: remoteIsAnim ? null : decodeWidth,
+                  ),
                   fit: BoxFit.cover,
-                  cacheWidth: remoteIsAnim ? null : decodeWidth,
                   gaplessPlayback: true,
                   filterQuality: FilterQuality.medium,
-                  headers: book.remoteHeaders.isEmpty
-                      ? null
-                      : book.remoteHeaders,
                   frameBuilder: (ctx, child, frame, wasSync) {
                     if (wasSync) return child;
                     return Stack(

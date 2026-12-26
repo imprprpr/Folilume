@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import '../sources/user_agent_resolver.dart';
 
 enum BookSourceType {
   gutendex('gutendex', 'Gutendex JSON API'),
@@ -78,8 +79,23 @@ class BookSource {
   /// 仅 `BookSourceType.legadoJs` 使用，由 Android 侧 Rhino + Jsoup 引擎执行。
   final String ruleJson;
 
-  String get effectiveUserAgent =>
-      userAgent.trim().isEmpty ? defaultUserAgent : userAgent.trim();
+  /// Resolves this source's effective User-Agent and the layer it came from:
+  /// `requestExplicit > sourceOverride > ruleBuiltIn > globalDefault > appBuiltIn`.
+  ResolvedUserAgent resolveUserAgent({
+    String globalDefault = '',
+    Map<String, String>? requestHeaders,
+    Map<String, dynamic>? decodedRules,
+  }) => UserAgentResolver.resolve(
+    source: this,
+    globalDefault: globalDefault,
+    requestHeaders: requestHeaders,
+    decodedRules: decodedRules,
+  );
+
+  String effectiveUserAgentFor({String globalDefault = ''}) =>
+      resolveUserAgent(globalDefault: globalDefault).value;
+
+  String get effectiveUserAgent => effectiveUserAgentFor();
 
   String get effectiveParentGroup =>
       parentGroup.trim().isEmpty ? defaultParentGroup : parentGroup.trim();
@@ -92,10 +108,17 @@ class BookSource {
     return baseUrl;
   }
 
-  /// HTTP 请求头（内置漫画引擎与图片阅读共用）。
-  Map<String, String> get requestHeaders {
+  /// Builds HTTP request headers for this source using layered UA resolution.
+  Map<String, String> buildRequestHeaders({
+    String globalDefault = '',
+    Map<String, String>? extraHeaders,
+  }) {
+    final resolvedUa = resolveUserAgent(
+      globalDefault: globalDefault,
+      requestHeaders: extraHeaders,
+    );
     final headers = <String, String>{
-      'User-Agent': effectiveUserAgent,
+      'User-Agent': resolvedUa.value,
       'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     };
     if (cookieHeader.trim().isNotEmpty) {
@@ -108,8 +131,21 @@ class BookSource {
     if (baseUrl.trim().isNotEmpty) {
       headers['Referer'] = baseUrl.trim();
     }
+    if (extraHeaders != null && extraHeaders.isNotEmpty) {
+      for (final entry in extraHeaders.entries) {
+        final key = entry.key.trim();
+        final value = entry.value.trim();
+        if (key.isEmpty || value.isEmpty) continue;
+        if (key.toLowerCase() == 'user-agent') continue;
+        headers.removeWhere((k, _) => k.toLowerCase() == key.toLowerCase());
+        headers[key] = value;
+      }
+    }
     return headers;
   }
+
+  /// HTTP 请求头（内置漫画引擎与图片阅读共用；未传入全局默认 UA 时按基线行为解析）。
+  Map<String, String> get requestHeaders => buildRequestHeaders();
 
   BookSource copyWith({
     String? name,

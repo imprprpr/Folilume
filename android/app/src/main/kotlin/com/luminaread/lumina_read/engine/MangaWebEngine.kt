@@ -34,6 +34,11 @@ class SourceSpec(
     val headers: Map<String, String>,
     val rules: JSONObject,
     val rateLimit: Boolean,
+    val userAgent: String = "",
+    val hasExplicitUserAgentField: Boolean = false,
+    val globalDefaultUserAgent: String = "",
+    val appDefaultUserAgent: String = "",
+    val manualCookieHeader: String = "",
 )
 
 data class HttpSpec(
@@ -59,11 +64,14 @@ class FetchedPage(
  *   以及 `java.ajax/post/get/put/base64Encode/...`。
  * - 所有操作在插件的后台线程池中执行，Rhino 指令级超时 15 秒。
  */
-class MangaWebEngine {
+class MangaWebEngine(
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
 
-    private val cookieJar = SessionCookieJar()
+    internal val cookieManager = SourceCookieManager(clock)
     private val variables = ConcurrentHashMap<String, ConcurrentHashMap<String, Any?>>()
     private val rhino = RhinoJsRuntime()
+    private val currentTask = ThreadLocal<EngineTaskControl?>()
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -71,14 +79,59 @@ class MangaWebEngine {
         .callTimeout(70, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
-        .cookieJar(cookieJar)
+        .retryOnConnectionFailure(false)
+        // Prevent OkHttp's internal RetryAndFollowUpInterceptor from silently
+        // doubling 503 + Retry-After: 0 attempts (including on POST); our
+        // explicit bounded retry loop below is the single source of truth.
+        .addNetworkInterceptor { chain ->
+            val res = chain.proceed(chain.request())
+            if (res.code == 503) {
+                val retryAfter = res.header("Retry-After")
+                if (retryAfter != null) {
+                    return@addNetworkInterceptor res.newBuilder()
+                        .removeHeader("Retry-After")
+                        .header("X-Lumina-Retry-After", retryAfter)
+                        .build()
+                }
+            }
+            res
+        }
         .build()
+
+    private fun <T> withTaskControl(control: EngineTaskControl?, block: () -> T): T {
+        val previous = currentTask.get()
+        if (control != null) currentTask.set(control)
+        return try {
+            control?.checkActive()
+            block()
+        } finally {
+            if (previous == null) currentTask.remove() else currentTask.set(previous)
+        }
+    }
+
+    internal fun sleepForScript(ms: Long) {
+        val bounded = ms.coerceIn(0L, 5_000L)
+        val control = currentTask.get()
+        if (control != null) {
+            control.sleepCancellable(bounded)
+        } else {
+            try {
+                Thread.sleep(bounded)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
 
     // ---------------------------------------------------------------------
     // Public engine operations
     // ---------------------------------------------------------------------
 
-    fun search(sourceJson: String, query: String): List<Map<String, Any?>> {
+    fun search(
+        sourceJson: String,
+        query: String,
+        taskControl: EngineTaskControl? = null,
+    ): List<Map<String, Any?>> = withTaskControl(taskControl) {
         val source = parseSource(sourceJson)
         val rules = source.rules
         val page = fetch(buildSearchRequest(source, query), source)
@@ -93,6 +146,7 @@ class MangaWebEngine {
         val seen = HashSet<String>()
 
         for (item in items) {
+            currentTask.get()?.checkActive()
             val title = evaluator.evaluateString(
                 ruleSearch.str("name"),
                 item,
@@ -124,10 +178,13 @@ class MangaWebEngine {
             )
             if (results.size >= 200) break
         }
-        return results
+        results
     }
 
-    fun explore(sourceJson: String): List<Map<String, Any?>> {
+    fun explore(
+        sourceJson: String,
+        taskControl: EngineTaskControl? = null,
+    ): List<Map<String, Any?>> = withTaskControl(taskControl) {
         val source = parseSource(sourceJson)
         val rules = source.rules
         val exploreRule = rules.obj("ruleExplore")?.takeIf { it.str("bookList").isNotBlank() }
@@ -136,12 +193,11 @@ class MangaWebEngine {
             throw SourceEngineException("书源缺少 ruleExplore.bookList 或 ruleSearch.bookList 列表规则")
         }
         val page = fetch(buildExploreRequest(source), source)
-        // 有专用首页规则时，不再把搜索规则套在首页 HTML 上。
-        // 很多搜索规则会执行 result.match(...)[0]，首页没有搜索结果时会抛
-        // "Cannot read property \"0\" from null"；这些错误应作为空首页处理。
-        val rule = exploreRule ?: searchRule ?: return emptyList()
-        return try {
+        val rule = exploreRule ?: searchRule ?: return@withTaskControl emptyList()
+        try {
             readBookList(source, page, rule, "")
+        } catch (e: SourceCancelledException) {
+            throw e
         } catch (_: Throwable) {
             emptyList()
         }
@@ -194,7 +250,11 @@ class MangaWebEngine {
         return results
     }
 
-    fun bookInfo(sourceJson: String, bookUrl: String): Map<String, Any?> {
+    fun bookInfo(
+        sourceJson: String,
+        bookUrl: String,
+        taskControl: EngineTaskControl? = null,
+    ): Map<String, Any?> = withTaskControl(taskControl) {
         val source = parseSource(sourceJson)
         val rules = source.rules
         val page = fetch(HttpSpec(url = bookUrl), source)
@@ -217,7 +277,7 @@ class MangaWebEngine {
         val kind = evaluator.evaluateString(rule.str("kind"), root, page.finalUrl)
         val tocRaw = evaluator.evaluateString(rule.str("tocUrl"), root, page.finalUrl)
         val tocUrl = resolveUrl(page.finalUrl, tocRaw).ifBlank { page.finalUrl }
-        return linkedMapOf<String, Any?>(
+        linkedMapOf<String, Any?>(
             "title" to title,
             "author" to author.ifBlank { "未知作者" },
             "coverUrl" to resolveUrl(page.finalUrl, cover).ifBlank { null },
@@ -228,13 +288,18 @@ class MangaWebEngine {
         )
     }
 
-    fun chapters(sourceJson: String, bookUrl: String, bookJson: String): List<Map<String, Any?>> {
+    fun chapters(
+        sourceJson: String,
+        bookUrl: String,
+        bookJson: String,
+        taskControl: EngineTaskControl? = null,
+    ): List<Map<String, Any?>> = withTaskControl(taskControl) {
         val source = parseSource(sourceJson)
         val rules = source.rules
         val book = parseJsonObject(bookJson)
         var tocUrl = book.str("tocUrl")
         if (tocUrl.isBlank()) {
-            tocUrl = bookInfo(sourceJson, bookUrl)["tocUrl"]?.toString() ?: bookUrl
+            tocUrl = bookInfo(sourceJson, bookUrl, taskControl)["tocUrl"]?.toString() ?: bookUrl
         }
         val page = fetch(HttpSpec(url = tocUrl), source)
         val ruleToc = rules.obj("ruleToc") ?: JSONObject()
@@ -255,6 +320,7 @@ class MangaWebEngine {
         val seen = HashSet<String>()
 
         for (item in items) {
+            currentTask.get()?.checkActive()
             val title = evaluator.evaluateString(
                 ruleToc.str("chapterName"),
                 item,
@@ -268,7 +334,7 @@ class MangaWebEngine {
             if (!seen.add(url)) continue
             chapters.add(linkedMapOf("title" to title, "url" to url))
         }
-        return chapters
+        chapters
     }
 
     fun pages(
@@ -276,7 +342,8 @@ class MangaWebEngine {
         chapterUrl: String,
         bookJson: String,
         chapterJson: String,
-    ): Map<String, Any?> {
+        taskControl: EngineTaskControl? = null,
+    ): Map<String, Any?> = withTaskControl(taskControl) {
         val source = parseSource(sourceJson)
         val rules = source.rules
         val book = parseJsonObject(bookJson)
@@ -309,6 +376,7 @@ class MangaWebEngine {
         var pageIndex = 1
 
         while (pageIndex <= 30 && visitedPages.add(currentUrl)) {
+            currentTask.get()?.checkActive()
             val page = fetch(HttpSpec(url = currentUrl), source)
             val evaluator = RuleEvaluator(
                 this,
@@ -340,7 +408,7 @@ class MangaWebEngine {
             pageIndex += 1
         }
 
-        return linkedMapOf(
+        linkedMapOf(
             "chapterTitle" to chapter.str("title"),
             "images" to images,
         )
@@ -372,18 +440,23 @@ class MangaWebEngine {
         return fetch(HttpSpec(method = "POST", url = url, body = body, headers = merged), source).body
     }
 
-    fun getCookie(url: String): String {
+    fun getCookie(source: SourceSpec, url: String): String {
         val httpUrl = normalizeUrl(url).toHttpUrlOrNull() ?: return ""
-        return cookieJar.header(httpUrl)
+        return cookieManager.cookieHeaderFor(source, httpUrl)
     }
 
-    fun setCookie(url: String, cookie: String) {
+    fun setCookie(source: SourceSpec, url: String, cookie: String) {
         val httpUrl = normalizeUrl(url).toHttpUrlOrNull() ?: return
-        cookieJar.setRawCookie(httpUrl, cookie)
+        cookieManager.setScriptCookie(source.id, httpUrl, cookie)
+    }
+
+    /** Clears runtime server & script session cookies for [sourceId]. */
+    fun clearSession(sourceId: String) {
+        cookieManager.clearSession(sourceId)
     }
 
     fun executeJs(code: String, bindings: Map<String, Any?>, bridge: JsBridge): Any? {
-        return rhino.execute(code, bindings, bridge)
+        return rhino.execute(code, bindings, bridge, taskControl = currentTask.get())
     }
 
     fun getVariable(sourceId: String, key: String): Any? = variables[sourceId]?.get(key)
@@ -393,34 +466,88 @@ class MangaWebEngine {
         if (value == null) map.remove(key) else map[key] = value
     }
 
-    private fun fetch(spec: HttpSpec, source: SourceSpec): FetchedPage {
-        if (source.rateLimit) {
-            try {
-                Thread.sleep(250)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
-        val resolvedUrl = if (isAbsoluteHttp(spec.url)) spec.url else resolveUrl(source.baseUrl, spec.url)
-        val httpUrl = normalizeUrl(resolvedUrl).toHttpUrlOrNull()
-            ?: throw SourceEngineException("无效的 URL：$resolvedUrl")
-        source.headers.entries
-            .firstOrNull { it.key.equals("Cookie", true) }
-            ?.value
-            ?.let { cookieJar.seed(httpUrl, it) }
+    /**
+     * Resolves the effective User-Agent following the locked N1/N2 5-layer precedence:
+     * 1. Single-request explicit header (`specHeaders['User-Agent']`, case-insensitive)
+     * 2. Source independent UA (`source.userAgent`, or `source.headers['User-Agent']` for v1.4.1 legacy payloads)
+     * 3. Rule built-in UA (`rules['httpUserAgent']` or `rules['header'/'headers']['User-Agent']`)
+     * 4. User global default UA (`source.globalDefaultUserAgent`)
+     * 5. App built-in default UA (`source.appDefaultUserAgent`, then native [DEFAULT_UA])
+     *
+     * Blank or whitespace-only values at any layer are treated as unset.
+     */
+    internal fun resolveEffectiveUserAgent(
+        source: SourceSpec,
+        specHeaders: Map<String, String> = emptyMap(),
+    ): String {
+        findHeaderIgnoreCase(specHeaders, "User-Agent")?.let { return it }
 
-        val mergedHeaders = LinkedHashMap<String, String>()
-        mergedHeaders.putAll(source.headers)
-        mergedHeaders.putAll(spec.headers)
-        if (mergedHeaders.keys.none { it.equals("User-Agent", true) }) {
-            mergedHeaders["User-Agent"] = DEFAULT_UA
+        if (source.hasExplicitUserAgentField) {
+            if (source.userAgent.isNotBlank()) return source.userAgent
+        } else {
+            findHeaderIgnoreCase(source.headers, "User-Agent")?.let { return it }
         }
+
+        extractRuleUserAgent(source.rules)?.let { return it }
+
+        if (source.globalDefaultUserAgent.isNotBlank()) {
+            return source.globalDefaultUserAgent
+        }
+
+        findHeaderIgnoreCase(source.headers, "User-Agent")?.let { return it }
+        if (source.appDefaultUserAgent.isNotBlank()) {
+            return source.appDefaultUserAgent
+        }
+        return DEFAULT_UA
+    }
+
+    internal fun buildMergedRequestHeaders(
+        source: SourceSpec,
+        specHeaders: Map<String, String> = emptyMap(),
+    ): Map<String, String> {
+        val mergedHeaders = LinkedHashMap<String, String>()
+        for ((name, value) in source.headers) {
+            if (name.equals("User-Agent", true)) continue
+            putHeaderIgnoreCase(mergedHeaders, name, value)
+        }
+        for ((name, value) in specHeaders) {
+            if (name.equals("User-Agent", true)) continue
+            putHeaderIgnoreCase(mergedHeaders, name, value)
+        }
+        mergedHeaders["User-Agent"] = resolveEffectiveUserAgent(source, specHeaders)
         if (mergedHeaders.keys.none { it.equals("Accept-Language", true) }) {
             mergedHeaders["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.7"
         }
         if (mergedHeaders.keys.none { it.equals("Referer", true) } && source.baseUrl.isNotBlank()) {
             mergedHeaders["Referer"] = source.baseUrl
         }
+        return mergedHeaders
+    }
+
+    private fun fetch(spec: HttpSpec, source: SourceSpec): FetchedPage {
+        val control = currentTask.get()
+        control?.checkActive()
+        if (source.rateLimit) {
+            if (control != null) {
+                control.sleepCancellable(250L)
+            } else {
+                try {
+                    Thread.sleep(250)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
+        val resolvedUrl = if (isAbsoluteHttp(spec.url)) spec.url else resolveUrl(source.baseUrl, spec.url)
+        val httpUrl = normalizeUrl(resolvedUrl).toHttpUrlOrNull()
+            ?: throw SourceEngineException("无效的 URL：$resolvedUrl")
+        val baseHttpUrl = normalizeUrl(source.baseUrl).toHttpUrlOrNull()
+        val sameOriginHost = baseHttpUrl != null &&
+            baseHttpUrl.host.equals(httpUrl.host, ignoreCase = true)
+
+        val mergedHeaders = buildMergedRequestHeaders(source, spec.headers)
+        val explicitSpecCookie = findHeaderIgnoreCase(spec.headers, "Cookie")
+        val explicitSpecAuth = findHeaderIgnoreCase(spec.headers, "Authorization")
 
         val builder = Request.Builder().url(httpUrl)
         for ((name, value) in mergedHeaders) {
@@ -428,6 +555,15 @@ class MangaWebEngine {
             if (name.equals("Content-Length", true) ||
                 name.equals("Host", true) ||
                 name.equals("Connection", true)
+            ) {
+                continue
+            }
+            if (name.equals("Cookie", true) && explicitSpecCookie == null) {
+                continue
+            }
+            if (name.equals("Authorization", true) &&
+                explicitSpecAuth == null &&
+                !sameOriginHost
             ) {
                 continue
             }
@@ -462,54 +598,149 @@ class MangaWebEngine {
         }
 
         val request = builder.build()
-        client.newCall(request).execute().use { response ->
-            val bodyBytes = response.body?.bytes() ?: ByteArray(0)
-            val finalUrl = response.request.url.toString()
-            if (!response.isSuccessful) {
-                val snippet = try {
-                    String(bodyBytes, Charsets.UTF_8).replace(Regex("\\s+"), " ").take(120)
-                } catch (_: Throwable) {
-                    ""
+        val allowRetry = method == "GET"
+        val maxRetries = 2
+
+        for (attempt in 0..maxRetries) {
+            control?.checkActive()
+            val remainingMs = control?.remainingMs()?.coerceAtLeast(300L)
+            val clientBuilder = client.newBuilder()
+                .cookieJar(cookieManager.jarFor(source))
+            if (remainingMs != null) {
+                clientBuilder
+                    .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+                    .readTimeout(minOf(30_000L, remainingMs), TimeUnit.MILLISECONDS)
+                    .connectTimeout(minOf(20_000L, remainingMs), TimeUnit.MILLISECONDS)
+            }
+            val call = clientBuilder.build().newCall(request)
+            control?.attachCall(call)
+            try {
+                call.execute().use { response ->
+                    val bodyBytes = response.body?.bytes() ?: ByteArray(0)
+                    val finalUrl = response.request.url.toString()
+                    if (!response.isSuccessful) {
+                        val retryable = allowRetry &&
+                            attempt < maxRetries &&
+                            (response.code == 429 || response.code == 502 ||
+                                response.code == 503 || response.code == 504)
+                        if (retryable) {
+                            val retryAfterMs = parseRetryAfterMs(
+                                response.header("X-Lumina-Retry-After")
+                                    ?: response.header("Retry-After"),
+                            )
+                            val backoff = computeNativeBackoffMs(attempt, retryAfterMs, control)
+                            if (backoff != null) {
+                                sleepBeforeRetry(backoff, control)
+                                continue
+                            }
+                        }
+                        val snippet = try {
+                            String(bodyBytes, Charsets.UTF_8).replace(Regex("\\s+"), " ").take(120)
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        throw SourceEngineException("HTTP ${response.code} ${response.message}：$finalUrl $snippet")
+                    }
+                    val declaredCharset = parseCharsetFromContentType(response.header("Content-Type") ?: "")
+                    val bodyText = decodeBody(bodyBytes, declaredCharset)
+                    val document = try {
+                        Jsoup.parse(bodyText, finalUrl)
+                    } catch (e: Throwable) {
+                        throw SourceEngineException("HTML 解析失败：$finalUrl", e)
+                    }
+                    return FetchedPage(finalUrl, bodyText, document, bodyBytes)
                 }
-                throw SourceEngineException("HTTP ${response.code} ${response.message}：$finalUrl $snippet")
+            } catch (e: SourceCancelledException) {
+                throw e
+            } catch (e: SourceEngineException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                if (control?.isCancelled() == true) {
+                    throw SourceCancelledException("任务已取消")
+                }
+                if (allowRetry && attempt < maxRetries) {
+                    val backoff = computeNativeBackoffMs(attempt, null, control)
+                    if (backoff != null) {
+                        sleepBeforeRetry(backoff, control)
+                        continue
+                    }
+                }
+                throw SourceEngineException("网络请求失败：${e.message ?: e.javaClass.simpleName}", e)
+            } finally {
+                control?.attachCall(null)
             }
-            val declaredCharset = parseCharsetFromContentType(response.header("Content-Type") ?: "")
-            val bodyText = decodeBody(bodyBytes, declaredCharset)
-            val document = try {
-                Jsoup.parse(bodyText, finalUrl)
-            } catch (e: Throwable) {
-                throw SourceEngineException("HTML 解析失败：$finalUrl", e)
+        }
+        throw SourceEngineException("网络请求重试已达上限")
+    }
+
+    private fun parseRetryAfterMs(raw: String?): Long? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val secs = text.toLongOrNull() ?: return null
+        return (secs.coerceIn(0L, 60L)) * 1_000L
+    }
+
+    private fun computeNativeBackoffMs(
+        attempt: Int,
+        retryAfterMs: Long?,
+        control: EngineTaskControl?,
+    ): Long? {
+        if (control?.isCancelled() == true) return null
+        val base = retryAfterMs ?: (350L * (1 shl attempt.coerceIn(0, 3)))
+        var delay = base.coerceIn(50L, 2_000L)
+        if (control != null) {
+            val budget = control.remainingMs() - 400L
+            if (budget <= 0L) return null
+            delay = minOf(delay, budget)
+        }
+        return delay
+    }
+
+    private fun sleepBeforeRetry(delayMs: Long, control: EngineTaskControl?) {
+        if (control != null) {
+            control.sleepCancellable(delayMs)
+        } else {
+            try {
+                Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
-            return FetchedPage(finalUrl, bodyText, document, bodyBytes)
         }
     }
 
-    private fun imageHeaders(
+    internal fun imageHeaders(
         imageUrl: String,
         referer: String,
         source: SourceSpec,
     ): Map<String, String> {
+        val httpUrl = normalizeUrl(imageUrl).toHttpUrlOrNull()
+        val baseHttpUrl = normalizeUrl(source.baseUrl).toHttpUrlOrNull()
+        val sameOriginHost = httpUrl != null &&
+            baseHttpUrl != null &&
+            baseHttpUrl.host.equals(httpUrl.host, ignoreCase = true)
+
         val headers = LinkedHashMap<String, String>()
         for ((name, value) in source.headers) {
-            if (name.equals("Content-Type", true) || name.equals("Content-Length", true)) continue
-            headers[name] = value
+            if (name.equals("Content-Type", true) ||
+                name.equals("Content-Length", true) ||
+                name.equals("User-Agent", true) ||
+                name.equals("Cookie", true)
+            ) {
+                continue
+            }
+            if (name.equals("Authorization", true) && !sameOriginHost) {
+                continue
+            }
+            putHeaderIgnoreCase(headers, name, value)
         }
-        if (headers.keys.none { it.equals("User-Agent", true) }) {
-            headers["User-Agent"] = DEFAULT_UA
-        }
-        headers["Referer"] = referer
-        headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+        headers["User-Agent"] = resolveEffectiveUserAgent(source)
+        putHeaderIgnoreCase(headers, "Referer", referer)
+        putHeaderIgnoreCase(headers, "Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 
-        val httpUrl = imageUrl.toHttpUrlOrNull()
         if (httpUrl != null) {
-            source.headers.entries
-                .firstOrNull { it.key.equals("Cookie", true) }
-                ?.value
-                ?.let { cookieJar.seed(httpUrl, it) }
-            val jarCookies = cookieJar.header(httpUrl)
-            if (jarCookies.isNotBlank()) {
-                val existing = headers["Cookie"]
-                headers["Cookie"] = if (existing.isNullOrBlank()) jarCookies else "$existing; $jarCookies"
+            val matchedCookies = cookieManager.cookieHeaderFor(source, httpUrl)
+            if (matchedCookies.isNotBlank()) {
+                putHeaderIgnoreCase(headers, "Cookie", matchedCookies)
             }
         }
         return headers
@@ -555,7 +786,7 @@ class MangaWebEngine {
     // Source parsing / search url building
     // ---------------------------------------------------------------------
 
-    private fun parseSource(sourceJson: String): SourceSpec {
+    internal fun parseSource(sourceJson: String): SourceSpec {
         val root = try {
             JSONObject(sourceJson)
         } catch (e: Throwable) {
@@ -583,7 +814,26 @@ class MangaWebEngine {
         val name = root.str("name").ifBlank { rules.str("bookSourceName", "未命名书源") }
         val rateLimit = root.has("rateLimit") && !root.isNull("rateLimit") &&
             root.optBoolean("rateLimit", false)
-        return SourceSpec(id, name, baseUrl, headers, rules, rateLimit)
+        val hasExplicitUserAgentField = root.has("userAgent")
+        val userAgent = root.str("userAgent").trim()
+        val globalDefaultUserAgent = root.str("globalDefaultUserAgent").trim()
+        val appDefaultUserAgent = root.str("appDefaultUserAgent").trim()
+        val manualCookieHeader = root.str("cookieHeader").trim().ifBlank {
+            findHeaderIgnoreCase(headers, "Cookie").orEmpty()
+        }
+        return SourceSpec(
+            id = id,
+            name = name,
+            baseUrl = baseUrl,
+            headers = headers,
+            rules = rules,
+            rateLimit = rateLimit,
+            userAgent = userAgent,
+            hasExplicitUserAgentField = hasExplicitUserAgentField,
+            globalDefaultUserAgent = globalDefaultUserAgent,
+            appDefaultUserAgent = appDefaultUserAgent,
+            manualCookieHeader = manualCookieHeader,
+        )
     }
 
     private fun buildExploreRequest(source: SourceSpec): HttpSpec {
@@ -1846,18 +2096,14 @@ class JsBridge(
         }
     }
 
-    fun getCookie(url: String): String = engine.getCookie(url)
+    fun getCookie(url: String): String = engine.getCookie(source, url)
 
     fun setCookie(url: String, cookie: String) {
-        engine.setCookie(url, cookie)
+        engine.setCookie(source, url, cookie)
     }
 
     fun sleep(ms: Int) {
-        try {
-            Thread.sleep(ms.toLong().coerceIn(0L, 5_000L))
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+        engine.sleepForScript(ms.toLong())
     }
 
     companion object {
@@ -1908,6 +2154,43 @@ class JsCache(
 
 private const val DEFAULT_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+private fun findHeaderIgnoreCase(headers: Map<String, String>, name: String): String? {
+    for ((k, v) in headers) {
+        if (k.trim().equals(name, ignoreCase = true)) {
+            val trimmed = v.trim()
+            if (trimmed.isNotEmpty()) return trimmed
+        }
+    }
+    return null
+}
+
+private fun putHeaderIgnoreCase(target: LinkedHashMap<String, String>, name: String, value: String) {
+    val cleanName = name.trim()
+    val cleanValue = value.trim()
+    if (cleanName.isEmpty() || cleanValue.isEmpty()) return
+    val existingKey = target.keys.firstOrNull { it.equals(cleanName, ignoreCase = true) }
+    if (existingKey != null && existingKey != cleanName) {
+        target.remove(existingKey)
+    }
+    target[cleanName] = cleanValue
+}
+
+private fun extractRuleUserAgent(rules: JSONObject): String? {
+    val direct = rules.str("httpUserAgent").trim()
+    if (direct.isNotEmpty()) return direct
+    for (field in listOf("header", "headers")) {
+        if (!rules.has(field) || rules.isNull(field)) continue
+        val raw = rules.opt(field) ?: continue
+        val parsed = when (raw) {
+            is JSONObject -> jsonHeaders(raw)
+            is String -> parseHeadersString(raw)
+            else -> emptyMap()
+        }
+        findHeaderIgnoreCase(parsed, "User-Agent")?.let { return it }
+    }
+    return null
+}
 
 private val CHARSET_REGEX = Regex(
     "charset\\s*=\\s*[\"']?([A-Za-z0-9_\\-]+)",
@@ -2118,39 +2401,160 @@ private fun escapeJsonString(value: String): String {
     return out.toString()
 }
 
-private class SessionCookieJar : CookieJar {
-    private val store = LinkedHashMap<String, MutableList<Cookie>>()
+internal enum class CookieOrigin { MANUAL, SERVER, SCRIPT }
 
-    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        synchronized(store) {
+internal data class ScopedCookieEntry(
+    val cookie: Cookie,
+    val origin: CookieOrigin,
+    val deleted: Boolean = false,
+)
+
+/**
+ * Per-source RFC 6265 cookie manager (N3):
+ * - Partitions runtime (`SERVER` / `SCRIPT`) cookies strictly by `sourceId`.
+ * - Keeps manual `BookSource.cookieHeader` scoped host-only to `source.baseUrl`
+ *   so credentials never leak across domains or unrelated CDNs.
+ * - Tracks server/script logouts (`Max-Age=0` / expired) with tombstones so
+ *   logged-out manual cookies are not silently re-sent until session reset.
+ */
+internal class SourceCookieManager(
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
+    private val runtimeBySource = LinkedHashMap<String, MutableList<ScopedCookieEntry>>()
+
+    fun jarFor(source: SourceSpec): CookieJar = object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            saveRuntimeCookies(source.id, cookies, CookieOrigin.SERVER)
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            return matchingCookiesFor(source, url)
+        }
+    }
+
+    fun saveRuntimeCookies(sourceId: String, cookies: List<Cookie>, origin: CookieOrigin) {
+        if (sourceId.isBlank() || cookies.isEmpty()) return
+        val now = clock()
+        synchronized(runtimeBySource) {
+            val list = runtimeBySource.getOrPut(sourceId) { mutableListOf() }
             for (cookie in cookies) {
-                val list = store.getOrPut(cookie.domain) { mutableListOf() }
-                list.removeAll { it.name == cookie.name && it.path == cookie.path }
-                if (cookie.expiresAt > System.currentTimeMillis()) {
-                    list.add(cookie)
+                list.removeAll {
+                    it.cookie.name == cookie.name &&
+                        it.cookie.domain.equals(cookie.domain, ignoreCase = true) &&
+                        it.cookie.path == cookie.path
+                }
+                if (cookie.expiresAt <= now) {
+                    list.add(ScopedCookieEntry(cookie, origin, deleted = true))
+                } else {
+                    list.add(ScopedCookieEntry(cookie, origin, deleted = false))
                 }
             }
         }
     }
 
-    override fun loadForRequest(url: HttpUrl): List<Cookie> {
-        synchronized(store) {
-            val now = System.currentTimeMillis()
-            val out = ArrayList<Cookie>()
-            for ((_, list) in store) {
-                for (cookie in list) {
-                    if (cookie.expiresAt > now && cookie.matches(url)) {
-                        out.add(cookie)
+    fun setScriptCookie(sourceId: String, url: HttpUrl, rawCookie: String) {
+        val trimmed = rawCookie.trim()
+        if (sourceId.isBlank() || trimmed.isEmpty()) return
+        val hasAttrs = Regex(
+            ";\\s*(domain|path|expires|max-age|secure|httponly|samesite)\\b",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(trimmed)
+        if (hasAttrs) {
+            val parsed = try {
+                Cookie.parse(url, trimmed)
+            } catch (_: Throwable) {
+                null
+            }
+            if (parsed != null) {
+                saveRuntimeCookies(sourceId, listOf(parsed), CookieOrigin.SCRIPT)
+                return
+            }
+        }
+        val manualList = parsePlainCookiePairs(url.host, trimmed, secure = false)
+        if (manualList.isNotEmpty()) {
+            saveRuntimeCookies(sourceId, manualList, CookieOrigin.SCRIPT)
+        }
+    }
+
+    fun matchingCookiesFor(source: SourceSpec, url: HttpUrl): List<Cookie> {
+        val now = clock()
+        val matched = ArrayList<Cookie>()
+        val shadowedNames = HashSet<String>()
+
+        synchronized(runtimeBySource) {
+            val list = runtimeBySource[source.id]
+            if (list != null) {
+                list.removeAll { !it.deleted && it.cookie.expiresAt <= now }
+                for (entry in list) {
+                    if (entry.deleted) {
+                        if (domainMatches(entry.cookie, url.host) &&
+                            pathMatches(entry.cookie.path, url.encodedPath)
+                        ) {
+                            shadowedNames.add(entry.cookie.name)
+                        }
+                        continue
+                    }
+                    if (entry.cookie.expiresAt > now && entry.cookie.matches(url)) {
+                        matched.add(entry.cookie)
+                        shadowedNames.add(entry.cookie.name)
                     }
                 }
             }
-            return out
+        }
+
+        val manualHost = normalizeUrl(source.baseUrl).toHttpUrlOrNull()?.host
+        if (!manualHost.isNullOrBlank() && source.manualCookieHeader.isNotBlank()) {
+            for (manual in parsePlainCookiePairs(manualHost, source.manualCookieHeader, secure = false)) {
+                if (manual.name in shadowedNames) continue
+                if (manual.matches(url)) {
+                    matched.add(manual)
+                }
+            }
+        }
+
+        matched.sortByDescending { it.path.length }
+        return matched
+    }
+
+    fun cookieHeaderFor(source: SourceSpec, url: HttpUrl): String {
+        return matchingCookiesFor(source, url).joinToString("; ") { "${it.name}=${it.value}" }
+    }
+
+    fun clearSession(sourceId: String) {
+        if (sourceId.isBlank()) return
+        synchronized(runtimeBySource) {
+            runtimeBySource.remove(sourceId)
         }
     }
 
-    fun seed(url: HttpUrl, cookieHeader: String) {
-        val parts = cookieHeader.split(';')
-        for (part in parts) {
+    private fun domainMatches(cookie: Cookie, requestHost: String): Boolean {
+        val host = requestHost.lowercase()
+        val domain = cookie.domain.lowercase()
+        return if (cookie.hostOnly) {
+            host == domain
+        } else {
+            host == domain || host.endsWith(".$domain")
+        }
+    }
+
+    private fun pathMatches(cookiePath: String, requestPath: String): Boolean {
+        val req = requestPath.ifEmpty { "/" }
+        if (req == cookiePath) return true
+        if (req.startsWith(cookiePath)) {
+            if (cookiePath.endsWith("/")) return true
+            return req.length > cookiePath.length && req[cookiePath.length] == '/'
+        }
+        return false
+    }
+
+    private fun parsePlainCookiePairs(
+        host: String,
+        cookieHeader: String,
+        secure: Boolean,
+    ): List<Cookie> {
+        val out = ArrayList<Cookie>()
+        val seen = LinkedHashMap<String, Cookie>()
+        for (part in cookieHeader.split(';')) {
             val trimmed = part.trim()
             if (trimmed.isEmpty()) continue
             val index = trimmed.indexOf('=')
@@ -2161,7 +2565,10 @@ private class SessionCookieJar : CookieJar {
             if (name.equals("domain", true) ||
                 name.equals("path", true) ||
                 name.equals("expires", true) ||
-                name.equals("max-age", true)
+                name.equals("max-age", true) ||
+                name.equals("samesite", true) ||
+                name.equals("secure", true) ||
+                name.equals("httponly", true)
             ) {
                 continue
             }
@@ -2169,32 +2576,15 @@ private class SessionCookieJar : CookieJar {
                 val builder = Cookie.Builder()
                     .name(name)
                     .value(value)
-                    .hostOnlyDomain(url.host)
+                    .hostOnlyDomain(host)
                     .path("/")
-                if (url.isHttps) builder.secure()
-                saveFromResponse(url, listOf(builder.build()))
+                if (secure) builder.secure()
+                seen[name] = builder.build()
             } catch (_: Throwable) {
                 // Ignore malformed cookie fragments.
             }
         }
-    }
-
-    fun setRawCookie(url: HttpUrl, cookie: String) {
-        val trimmed = cookie.trim()
-        if (trimmed.isEmpty()) return
-        val parsed = try {
-            Cookie.parse(url, trimmed)
-        } catch (_: Throwable) {
-            null
-        }
-        if (parsed != null) {
-            saveFromResponse(url, listOf(parsed))
-        } else {
-            seed(url, trimmed)
-        }
-    }
-
-    fun header(url: HttpUrl): String {
-        return loadForRequest(url).joinToString("; ") { "${it.name}=${it.value}" }
+        out.addAll(seen.values)
+        return out
     }
 }

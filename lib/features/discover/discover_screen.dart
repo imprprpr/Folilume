@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
 import '../../core/motion/lumina_motion.dart';
+import '../../core/sources/image_request_headers.dart';
 import '../../core/theme/app_theme.dart';
 import '../library/library_providers.dart';
 import 'discover_providers.dart';
@@ -47,7 +48,13 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
     ref.read(discoverProvider.notifier).search(query: query);
   }
 
+  void _dismissSearchFocus() {
+    _searchFocus.unfocus();
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+
   void _openGlobalPresetPicker() {
+    _dismissSearchFocus();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -113,13 +120,18 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
     }
   }
 
-  void _openSourceHome(BookSource source) {
-    Navigator.of(context).push(
+  Future<void> _openSourceHome(BookSource source) async {
+    _dismissSearchFocus();
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(builder: (_) => SourceHomeScreen(source: source)),
     );
+    if (mounted) {
+      _dismissSearchFocus();
+    }
   }
 
   void _openSourceManager() {
+    _dismissSearchFocus();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -139,9 +151,9 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
       enabledSources,
       savedPresetIds,
     );
-    final (accentSeedId, customAccentColorValue) = ref.watch(
+    final (accentSeedId, customAccentColorValue, globalDefaultUa) = ref.watch(
       settingsProvider.select(
-        (s) => (s.accentSeedId, s.customAccentColorValue),
+        (s) => (s.accentSeedId, s.customAccentColorValue, s.defaultUserAgent),
       ),
     );
     final accent = AppAccentSeed.fromId(accentSeedId);
@@ -220,6 +232,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                   focusNode: _searchFocus,
                   enabled: enabledSources.isNotEmpty,
                   textInputAction: TextInputAction.search,
+                  onTapOutside: (_) => _searchFocus.unfocus(),
                   onChanged: (_) => setState(() {}),
                   onSubmitted: (_) => _triggerSearch(),
                   decoration: LuminaTheme.searchPillDecoration(
@@ -244,6 +257,13 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                             icon: const Icon(Icons.close_rounded, size: 18),
                             onPressed: () {
                               _searchController.clear();
+                              if (discover.isLoading) {
+                                ref
+                                    .read(discoverProvider.notifier)
+                                    .cancelActiveSearch(
+                                      reason: 'search_cleared',
+                                    );
+                              }
                               setState(() {});
                             },
                           ),
@@ -508,12 +528,14 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                     scheme: scheme,
                     hPad: hPad,
                     isDesktop: isDesktop,
+                    globalDefaultUa: globalDefaultUa,
                   )
                 : _buildSingleSourceBody(
                     discover: discover,
                     scheme: scheme,
                     hPad: hPad,
-                    imageHeaders: activeSource?.requestHeaders,
+                    activeSource: activeSource,
+                    globalDefaultUa: globalDefaultUa,
                   ),
           ),
         ),
@@ -527,6 +549,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
     required ColorScheme scheme,
     required double hPad,
     required bool isDesktop,
+    required String globalDefaultUa,
   }) {
     if (discover.globalSections.isEmpty) {
       return Center(
@@ -580,12 +603,13 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
         .where((s) => s.isLoading)
         .toList();
     final emptyOrFailed = discover.globalSections
-        .where((s) => !s.isLoading && s.results.isEmpty)
+        .where((s) => !s.isLoading && !s.cancelled && s.results.isEmpty)
         .toList();
 
     return ListView(
       key: ValueKey('global_results_${discover.query}'),
       scrollCacheExtent: const ScrollCacheExtent.viewport(1.4),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -613,9 +637,13 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                     const SizedBox(width: 8),
                   ] else ...[
                     Icon(
-                      Icons.check_circle_outline_rounded,
+                      discover.wasCancelled
+                          ? Icons.stop_circle_outlined
+                          : Icons.check_circle_outline_rounded,
                       size: 16,
-                      color: scheme.primary,
+                      color: discover.wasCancelled
+                          ? scheme.onSurfaceVariant
+                          : scheme.primary,
                     ),
                     const SizedBox(width: 6),
                   ],
@@ -623,6 +651,8 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                     child: Text(
                       discover.isLoading
                           ? '并发检索中（$completed / $total 个书源）· 已发现 ${discover.globalTotalHits} 本'
+                          : discover.wasCancelled
+                          ? '已停止检索（已完成 $completed / $total 个书源 · 已发现 ${discover.globalTotalHits} 本）'
                           : '已完成 $total 个书源并发检索 · 共 ${withHits.length} 个书源命中 ${discover.globalTotalHits} 本',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -630,6 +660,24 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                           ?.copyWith(fontWeight: FontWeight.w600),
                     ),
                   ),
+                  if (discover.isLoading) ...[
+                    const SizedBox(width: 8),
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        minimumSize: const Size(0, 28),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () => ref
+                          .read(discoverProvider.notifier)
+                          .cancelActiveSearch(reason: 'user_stopped'),
+                      child: const Text('停止'),
+                    ),
+                  ],
                 ],
               ),
               if (discover.isLoading && total > 0) ...[
@@ -652,6 +700,13 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
             section: section,
             downloadingIds: discover.downloadingIds,
             isDesktop: isDesktop,
+            globalDefaultUserAgent: globalDefaultUa,
+            cookieStore: ref.read(sourceCookieStoreProvider),
+            sessionRevision: ref.watch(
+              sourceSessionRevisionsProvider.select(
+                (m) => m[section.source.id] ?? 0,
+              ),
+            ),
             onOpenHome: () => _openSourceHome(section.source),
             onAddToShelf: _downloadBook,
             onAddToCollection: (entry) =>
@@ -690,7 +745,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
             ),
           ),
 
-        // All done but zero hits
+        // All done (or manually stopped) with zero hits
         if (!discover.isLoading && withHits.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 36),
@@ -699,21 +754,34 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    Icons.search_off_rounded,
+                    discover.wasCancelled
+                        ? Icons.stop_circle_outlined
+                        : Icons.search_off_rounded,
                     size: 40,
                     color: scheme.onSurfaceVariant,
                   ),
                   const SizedBox(height: 10),
                   Text(
-                    '所选 $total 个预设书源均未搜到「${discover.query}」',
+                    discover.wasCancelled
+                        ? '已停止搜索「${discover.query}」'
+                        : '所选 $total 个预设书源均未搜到「${discover.query}」',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                   const SizedBox(height: 12),
                   FilledButton.tonalIcon(
-                    onPressed: _openGlobalPresetPicker,
-                    icon: const Icon(Icons.tune_rounded, size: 17),
-                    label: const Text('更换或增加预设书源'),
+                    onPressed: discover.wasCancelled
+                        ? _triggerSearch
+                        : _openGlobalPresetPicker,
+                    icon: Icon(
+                      discover.wasCancelled
+                          ? Icons.refresh_rounded
+                          : Icons.tune_rounded,
+                      size: 17,
+                    ),
+                    label: Text(
+                      discover.wasCancelled ? '重新搜索' : '更换或增加预设书源',
+                    ),
                   ),
                 ],
               ),
@@ -773,12 +841,26 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
     required DiscoverState discover,
     required ColorScheme scheme,
     required double hPad,
-    Map<String, String>? imageHeaders,
+    required BookSource? activeSource,
+    required String globalDefaultUa,
   }) {
     if (discover.isLoading) {
-      return const Center(
-        key: ValueKey('single_loading'),
-        child: CircularProgressIndicator(),
+      return Center(
+        key: const ValueKey('single_loading'),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 14),
+            TextButton.icon(
+              onPressed: () => ref
+                  .read(discoverProvider.notifier)
+                  .cancelActiveSearch(reason: 'user_stopped'),
+              icon: const Icon(Icons.stop_circle_outlined, size: 18),
+              label: const Text('停止搜索'),
+            ),
+          ],
+        ),
       );
     }
     if (discover.error != null) {
@@ -823,6 +905,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
     return ListView.separated(
       key: const ValueKey('single_results'),
       scrollCacheExtent: const ScrollCacheExtent.viewport(1.2),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
       ),
@@ -832,10 +915,26 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
       itemBuilder: (context, index) {
         final item = discover.results[index];
         final isDownloading = discover.downloadingIds.contains(item.id);
+        final sessionRev = activeSource == null
+            ? 0
+            : ref.watch(
+                sourceSessionRevisionsProvider.select(
+                  (m) => m[activeSource.id] ?? 0,
+                ),
+              );
         return RemoteBookCard(
           entry: item,
           isDownloading: isDownloading,
-          imageHeaders: imageHeaders,
+          imageRequest: item.coverUrl == null
+              ? null
+              : ImageRequestHeaders.resolve(
+                  imageUrl: item.coverUrl!,
+                  source: activeSource,
+                  fallbackSourceId: item.sourceId,
+                  globalDefaultUserAgent: globalDefaultUa,
+                  cookieStore: ref.read(sourceCookieStoreProvider),
+                  sessionRevision: sessionRev,
+                ),
           onAddToShelf: () => _downloadBook(item),
           onAddToCollection: () => _downloadBook(item, askCollection: true),
         );

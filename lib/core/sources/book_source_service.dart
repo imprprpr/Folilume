@@ -1,48 +1,438 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
 import '../models/book_source.dart';
+import '../parsers/media_format_utils.dart';
+import 'image_request_headers.dart';
 import 'manga_source_engine.dart';
+import 'request_scheduler.dart';
+import 'source_cookie_store.dart';
+import 'user_agent_resolver.dart';
+
+/// Raw HTTP snapshot returned by [BookSourceService.fetchRawForDiagnostics]
+/// so N7 diagnostics can inspect status codes, headers, and bodies directly.
+@immutable
+class DiagnosticHttpSnapshot {
+  const DiagnosticHttpSnapshot({
+    required this.statusCode,
+    required this.bodyBytes,
+    required this.contentType,
+    required this.finalUri,
+  });
+
+  final int statusCode;
+  final Uint8List bodyBytes;
+  final String contentType;
+  final Uri finalUri;
+}
+
+/// Result of probing a cover image URL using unified N5 image headers.
+@immutable
+class DiagnosticImageProbe {
+  const DiagnosticImageProbe({
+    required this.statusCode,
+    required this.contentType,
+    required this.byteLength,
+    required this.looksLikeImage,
+  });
+
+  final int statusCode;
+  final String contentType;
+  final int byteLength;
+  final bool looksLikeImage;
+
+  bool get isOk =>
+      statusCode >= 200 &&
+      statusCode < 300 &&
+      (contentType.toLowerCase().startsWith('image/') || looksLikeImage);
+}
 
 /// Standards-based book source client supporting:
 /// - Gutendex (Project Gutenberg public-domain JSON API)
 /// - OPDS 1.2 Atom XML catalogs (Calibre, Kavita, Komga, Standard Ebooks, etc.)
 /// - User-defined custom JSON book source rules
 class BookSourceService {
-  BookSourceService({http.Client? client}) : _client = client ?? http.Client();
+  BookSourceService({
+    http.Client? client,
+    String Function()? globalUserAgentProvider,
+    MangaSourceEngine? mangaEngine,
+    SourceCookieStore? cookieStore,
+    SourceRequestScheduler? scheduler,
+  }) : _client = client ?? http.Client(),
+       _globalUserAgentProvider = globalUserAgentProvider,
+       _cookieStore = cookieStore ?? SourceCookieStore(),
+       _scheduler = scheduler ?? SourceRequestScheduler(),
+       _mangaEngine =
+           mangaEngine ??
+           MangaSourceEngine(
+             globalUserAgentProvider: globalUserAgentProvider,
+           );
 
   final http.Client _client;
+  final String Function()? _globalUserAgentProvider;
+  final SourceCookieStore _cookieStore;
+  final SourceRequestScheduler _scheduler;
+  final MangaSourceEngine _mangaEngine;
 
-  Map<String, String> _headersForSource(BookSource? source) {
+  SourceCookieStore get cookieStore => _cookieStore;
+  SourceRequestScheduler get scheduler => _scheduler;
+
+  /// Clears runtime session cookies for [sourceId] without touching manual config.
+  void clearSession(String sourceId) => _cookieStore.clearSession(sourceId);
+
+  @visibleForTesting
+  Map<String, String> buildHeadersForTest(
+    BookSource? source, {
+    Uri? targetUri,
+    Map<String, String>? extraHeaders,
+  }) => _headersForSource(
+    source,
+    targetUri: targetUri,
+    extraHeaders: extraHeaders,
+  );
+
+  Map<String, String> _headersForSource(
+    BookSource? source, {
+    Uri? targetUri,
+    Map<String, String>? extraHeaders,
+  }) {
+    final globalUa = _globalUserAgentProvider?.call() ?? '';
+    final resolvedUa = UserAgentResolver.resolve(
+      source: source,
+      globalDefault: globalUa,
+      requestHeaders: extraHeaders,
+    );
     final headers = <String, String>{
-      'User-Agent': source?.effectiveUserAgent ?? BookSource.defaultUserAgent,
+      'User-Agent': resolvedUa.value,
       'Accept': 'application/json, application/atom+xml, application/xml, */*',
     };
     if (source != null) {
-      if (source.cookieHeader.trim().isNotEmpty) {
-        headers['Cookie'] = source.cookieHeader.trim();
+      final effectiveUri =
+          targetUri ?? Uri.tryParse(source.baseUrl.trim()) ?? Uri();
+      if (effectiveUri.host.isNotEmpty) {
+        final cookie = _cookieStore.cookieHeaderFor(
+          source: source,
+          uri: effectiveUri,
+        );
+        if (cookie.isNotEmpty) {
+          headers['Cookie'] = cookie;
+        }
       }
-      if (source.authUsername.trim().isNotEmpty) {
+      if (source.authUsername.trim().isNotEmpty &&
+          _isSameOriginHost(source.baseUrl, effectiveUri)) {
         final raw = '${source.authUsername.trim()}:${source.authPassword}';
         headers['Authorization'] = 'Basic ${base64Encode(utf8.encode(raw))}';
+      }
+    }
+    if (extraHeaders != null && extraHeaders.isNotEmpty) {
+      for (final entry in extraHeaders.entries) {
+        final key = entry.key.trim();
+        final value = entry.value.trim();
+        if (key.isEmpty || value.isEmpty) continue;
+        if (key.toLowerCase() == 'user-agent') continue;
+        headers.removeWhere((k, _) => k.toLowerCase() == key.toLowerCase());
+        headers[key] = value;
       }
     }
     return headers;
   }
 
+  static bool _isSameOriginHost(String baseUrl, Uri targetUri) {
+    final baseUri = Uri.tryParse(baseUrl.trim());
+    if (baseUri == null || baseUri.host.isEmpty || targetUri.host.isEmpty) {
+      return false;
+    }
+    return baseUri.host.toLowerCase() == targetUri.host.toLowerCase();
+  }
+
+  static bool _isRetryableStatus(int code) =>
+      code == 429 || code == 502 || code == 503 || code == 504;
+
+  static Duration? _parseRetryAfter(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final trimmed = raw.trim();
+    final seconds = int.tryParse(trimmed);
+    if (seconds != null) {
+      return Duration(seconds: seconds.clamp(0, 60));
+    }
+    try {
+      final date = HttpDate.parse(trimmed);
+      final diff = date.difference(DateTime.now());
+      return diff.isNegative ? Duration.zero : diff;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Sends a cancellable GET request while managing redirects and bounded
+  /// transient retries (N3/N4/N6):
+  /// 1. Uses [http.AbortableRequest] tied to [token] so cancelling immediately
+  ///    aborts the underlying socket;
+  /// 2. Enforces remaining deadline budget on every hop;
+  /// 3. Captures `Set-Cookie` per source and strips cross-domain credentials;
+  /// 4. Applies bounded exponential backoff on retryable GET failures (429/5xx).
+  Future<http.Response> _getWithSession(
+    Uri uri, {
+    BookSource? source,
+    Map<String, String>? extraHeaders,
+    required Duration timeout,
+    RequestToken? token,
+    bool allowRetry = true,
+  }) async {
+    final result = await _getWithSessionDetailed(
+      uri,
+      source: source,
+      extraHeaders: extraHeaders,
+      timeout: timeout,
+      token: token,
+      allowRetry: allowRetry,
+    );
+    return result.response;
+  }
+
+  Future<({http.Response response, Uri finalUri})> _getWithSessionDetailed(
+    Uri uri, {
+    BookSource? source,
+    Map<String, String>? extraHeaders,
+    required Duration timeout,
+    RequestToken? token,
+    bool allowRetry = true,
+  }) async {
+    final effectiveToken = token ?? RequestToken(timeout: timeout);
+
+    for (var attempt = 0; ; attempt++) {
+      effectiveToken.throwIfCancelled();
+      effectiveToken.throwIfTimedOut();
+
+      try {
+        final detailed = await _getWithRedirectsOnce(
+          uri,
+          source: source,
+          extraHeaders: extraHeaders,
+          defaultTimeout: timeout,
+          token: effectiveToken,
+        );
+        final response = detailed.response;
+
+        if (allowRetry && _isRetryableStatus(response.statusCode)) {
+          final delay = _scheduler.computeRetryDelay(
+            attemptIndex: attempt,
+            token: effectiveToken,
+            retryAfter: _parseRetryAfter(response.headers['retry-after']),
+          );
+          if (delay != null) {
+            _scheduler.recordRetry();
+            await effectiveToken.sleep(delay);
+            continue;
+          }
+        }
+        return detailed;
+      } on RequestCancelledException {
+        rethrow;
+      } on http.RequestAbortedException {
+        throw RequestCancelledException(
+          taskId: effectiveToken.taskId,
+          reason: effectiveToken.cancelReason,
+        );
+      } catch (e) {
+        if (effectiveToken.isCancelled) {
+          throw RequestCancelledException(
+            taskId: effectiveToken.taskId,
+            reason: effectiveToken.cancelReason,
+          );
+        }
+        final isTransient =
+            e is SocketException ||
+            e is HttpException ||
+            e is http.ClientException;
+        if (allowRetry && isTransient) {
+          final delay = _scheduler.computeRetryDelay(
+            attemptIndex: attempt,
+            token: effectiveToken,
+          );
+          if (delay != null) {
+            _scheduler.recordRetry();
+            await effectiveToken.sleep(delay);
+            continue;
+          }
+        }
+        rethrow;
+      }
+    }
+  }
+
+  Future<({http.Response response, Uri finalUri})> _getWithRedirectsOnce(
+    Uri uri, {
+    BookSource? source,
+    Map<String, String>? extraHeaders,
+    required Duration defaultTimeout,
+    required RequestToken token,
+  }) async {
+    var currentUri = uri;
+    const maxRedirects = 5;
+
+    for (var hop = 0; hop <= maxRedirects; hop++) {
+      token.throwIfCancelled();
+      final rem = token.remainingTimeout;
+      if (rem != null && rem <= Duration.zero) {
+        throw TimeoutException('请求已超过剩余预算时间');
+      }
+      final hopTimeout = rem != null && rem < defaultTimeout
+          ? rem
+          : defaultTimeout;
+
+      final request = http.AbortableRequest(
+        'GET',
+        currentUri,
+        abortTrigger: token.onCancelled,
+      )
+        ..followRedirects = false
+        ..headers.addAll(
+          _headersForSource(
+            source,
+            targetUri: currentUri,
+            extraHeaders: extraHeaders,
+          ),
+        );
+
+      final streamed = await _client.send(request).timeout(hopTimeout);
+      final response = await http.Response.fromStream(
+        streamed,
+      ).timeout(hopTimeout);
+      token.throwIfCancelled();
+
+      if (source != null) {
+        final rawSetCookie = response.headers['set-cookie'];
+        if (rawSetCookie != null && rawSetCookie.isNotEmpty) {
+          _cookieStore.saveFromSetCookieHeaders(
+            source.id,
+            currentUri,
+            SourceCookieStore.splitSetCookieHeader(rawSetCookie),
+          );
+        }
+      }
+
+      final isRedirect =
+          response.statusCode == 301 ||
+          response.statusCode == 302 ||
+          response.statusCode == 303 ||
+          response.statusCode == 307 ||
+          response.statusCode == 308;
+      final location = response.headers['location']?.trim();
+      if (isRedirect &&
+          location != null &&
+          location.isNotEmpty &&
+          hop < maxRedirects) {
+        currentUri = currentUri.resolve(location);
+        continue;
+      }
+      return (response: response, finalUri: currentUri);
+    }
+
+    throw Exception('重定向次数过多');
+  }
+
+  /// Fetches raw status, content-type, and body bytes for N7 diagnostics
+  /// without throwing on non-2xx responses so callers can classify 401/403/404/5xx.
+  Future<DiagnosticHttpSnapshot> fetchRawForDiagnostics(
+    Uri uri, {
+    required BookSource source,
+    Map<String, String>? extraHeaders,
+    RequestToken? token,
+    Duration timeout = const Duration(seconds: 15),
+    bool allowRetry = false,
+  }) {
+    return _scheduler.run(
+      sourceId: source.id,
+      priority: RequestPriority.interactive,
+      rateLimited: source.rateLimitDownload,
+      token: token,
+      action: () async {
+        final detailed = await _getWithSessionDetailed(
+          uri,
+          source: source,
+          extraHeaders: extraHeaders,
+          timeout: timeout,
+          token: token,
+          allowRetry: allowRetry,
+        );
+        return DiagnosticHttpSnapshot(
+          statusCode: detailed.response.statusCode,
+          bodyBytes: detailed.response.bodyBytes,
+          contentType: detailed.response.headers['content-type'] ?? '',
+          finalUri: detailed.finalUri,
+        );
+      },
+    );
+  }
+
+  /// Probes an image URL with its already-resolved N5 [ResolvedImageRequest]
+  /// headers to verify cover/page loading (Referer, UA, scoped Cookie).
+  Future<DiagnosticImageProbe> probeImageForDiagnostics(
+    ResolvedImageRequest resolved, {
+    RequestToken? token,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final effectiveToken = token ?? RequestToken(timeout: timeout);
+    effectiveToken.throwIfCancelled();
+    effectiveToken.throwIfTimedOut();
+    final uri = Uri.parse(resolved.url);
+    final rem = effectiveToken.remainingTimeout;
+    final hopTimeout = rem != null && rem < timeout ? rem : timeout;
+
+    final request = http.AbortableRequest(
+      'GET',
+      uri,
+      abortTrigger: effectiveToken.onCancelled,
+    )
+      ..followRedirects = true
+      ..headers.addAll(resolved.headers);
+
+    try {
+      final streamed = await _client.send(request).timeout(hopTimeout);
+      final response = await http.Response.fromStream(
+        streamed,
+      ).timeout(hopTimeout);
+      effectiveToken.throwIfCancelled();
+      final bytes = response.bodyBytes;
+      return DiagnosticImageProbe(
+        statusCode: response.statusCode,
+        contentType: response.headers['content-type'] ?? '',
+        byteLength: bytes.length,
+        looksLikeImage: MediaFormatUtils.isLikelyImageBytes(bytes),
+      );
+    } on http.RequestAbortedException {
+      throw RequestCancelledException(
+        taskId: effectiveToken.taskId,
+        reason: effectiveToken.cancelReason,
+      );
+    }
+  }
+
   Future<List<RemoteBookEntry>> searchOrBrowse(
     BookSource source, {
     String query = '',
+    Map<String, String>? requestHeaders,
+    RequestToken? token,
+    RequestPriority priority = RequestPriority.interactive,
   }) async {
-    if (source.rateLimitDownload) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-    }
     final trimmed = query.trim();
     if (source.type == BookSourceType.legadoJs) {
       final mangaResults = trimmed.isEmpty
-          ? await const MangaSourceEngine().explore(source)
-          : await const MangaSourceEngine().search(source, trimmed);
+          ? await _mangaEngine.explore(
+              source,
+              token: token,
+              priority: priority,
+            )
+          : await _mangaEngine.search(
+              source,
+              trimmed,
+              token: token,
+              priority: priority,
+            );
       return mangaResults.map((r) {
         final summaryParts = <String>[
           if (r.latestChapter.isNotEmpty) '最新：${r.latestChapter}',
@@ -62,57 +452,91 @@ class BookSourceService {
         );
       }).toList();
     }
+
     final targetUrl = trimmed.isEmpty
         ? source.baseUrl
         : source.searchUrlTemplate.replaceAll(
             '{query}',
             Uri.encodeQueryComponent(trimmed),
           );
-
     final uri = Uri.parse(targetUrl);
-    final response = await _client
-        .get(uri, headers: _headersForSource(source))
-        .timeout(const Duration(seconds: 20));
 
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('书源响应错误 (HTTP ${response.statusCode})');
-    }
+    return _scheduler.run(
+      sourceId: source.id,
+      priority: priority,
+      rateLimited: source.rateLimitDownload,
+      token: token,
+      action: () async {
+        final response = await _getWithSession(
+          uri,
+          source: source,
+          extraHeaders: requestHeaders,
+          timeout: const Duration(seconds: 20),
+          token: token,
+        );
 
-    final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
-    switch (source.type) {
-      case BookSourceType.gutendex:
-        return parseGutendexJson(bodyText, source);
-      case BookSourceType.opds:
-        return parseOpdsXml(bodyText, source, baseUri: uri);
-      case BookSourceType.customJson:
-        return parseCustomJson(bodyText, source, baseUri: uri);
-      case BookSourceType.legadoJs:
-        throw StateError('JS/Jsoup 网页书源应由 MangaSourceEngine 处理');
-    }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw Exception('书源响应错误 (HTTP ${response.statusCode})');
+        }
+
+        final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
+        switch (source.type) {
+          case BookSourceType.gutendex:
+            return parseGutendexJson(bodyText, source);
+          case BookSourceType.opds:
+            return parseOpdsXml(bodyText, source, baseUri: uri);
+          case BookSourceType.customJson:
+            return parseCustomJson(bodyText, source, baseUri: uri);
+          case BookSourceType.legadoJs:
+            throw StateError('JS/Jsoup 网页书源应由 MangaSourceEngine 处理');
+        }
+      },
+    );
   }
 
-  Future<Uint8List> downloadBytes(String url, {BookSource? source}) async {
-    if (source?.rateLimitDownload ?? false) {
-      await Future<void>.delayed(const Duration(milliseconds: 800));
-    }
-    final response = await _client
-        .get(Uri.parse(url), headers: _headersForSource(source))
-        .timeout(const Duration(seconds: 45));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw Exception('下载失败 (HTTP ${response.statusCode})');
-    }
-    return response.bodyBytes;
+  Future<Uint8List> downloadBytes(
+    String url, {
+    BookSource? source,
+    Map<String, String>? requestHeaders,
+    RequestToken? token,
+  }) async {
+    return _scheduler.run(
+      sourceId: source?.id ?? '_download',
+      priority: RequestPriority.interactive,
+      rateLimited: source?.rateLimitDownload ?? false,
+      token: token,
+      action: () async {
+        final response = await _getWithSession(
+          Uri.parse(url),
+          source: source,
+          extraHeaders: requestHeaders,
+          timeout: const Duration(seconds: 45),
+          token: token,
+        );
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw Exception('下载失败 (HTTP ${response.statusCode})');
+        }
+        return response.bodyBytes;
+      },
+    );
   }
 
   Future<Uint8List?> downloadOptionalCover(
     String? url, {
     BookSource? source,
+    Map<String, String>? requestHeaders,
+    RequestToken? token,
   }) async {
     if (url == null || url.trim().isEmpty) return null;
     try {
-      final response = await _client
-          .get(Uri.parse(url), headers: _headersForSource(source))
-          .timeout(const Duration(seconds: 12));
+      final response = await _getWithSession(
+        Uri.parse(url),
+        source: source,
+        extraHeaders: requestHeaders,
+        timeout: const Duration(seconds: 12),
+        token: token,
+        allowRetry: false,
+      );
       if (response.statusCode >= 200 && response.statusCode < 300) {
         return response.bodyBytes;
       }
