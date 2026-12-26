@@ -378,16 +378,14 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                   ),
                 ),
                 IconButton(
-                  tooltip: '刷新存储统计',
+                  tooltip: _loadingUsage ? '正在统计…' : '刷新存储统计',
                   visualDensity: VisualDensity.compact,
                   onPressed: _loadingUsage ? null : _refreshUsage,
-                  icon: _loadingUsage
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.refresh_rounded, size: 18),
+                  icon: Icon(
+                    Icons.refresh_rounded,
+                    size: 18,
+                    color: _loadingUsage ? scheme.outline : null,
+                  ),
                 ),
               ],
             ),

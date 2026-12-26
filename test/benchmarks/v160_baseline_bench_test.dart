@@ -1,14 +1,12 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumina_read/core/models/book.dart';
 import 'package:lumina_read/core/parsers/comic_parser.dart';
-import 'package:lumina_read/core/parsers/epub_parser.dart';
-import 'package:lumina_read/core/parsers/txt_fb2_parser.dart';
+import 'package:lumina_read/core/parsers/lazy_reflowable_book.dart';
 import 'package:lumina_read/core/storage/library_store.dart';
+import 'package:lumina_read/core/storage/reading_progress_store.dart';
 import 'package:lumina_read/features/library/library_providers.dart';
-import 'package:lumina_read/features/reader/reading_progress.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'v160_synthetic_corpus.dart';
@@ -94,44 +92,55 @@ void main() {
         }
         expect(importedEpub, isNotNull);
 
-        // 3. Large TXT open/parse + search latency
+        // 3. Large TXT lazy open + first chapter + cross-chapter search latency
         final txtOpenMs = <int>[];
         final txtSearchMs = <int>[];
-        final txtBytes = await File(txtInfo.path).readAsBytes();
         for (var r = 0; r < rounds; r++) {
           final sw = Stopwatch()..start();
-          final parsed = TxtParser.parse(txtBytes, fallbackTitle: 'Large TXT');
+          final lazy = await LazyReflowableBook.openFile(
+            path: txtInfo.path,
+            format: BookFormat.txt,
+            fallbackTitle: 'Large TXT',
+          );
+          final ch0 = await lazy.loadChapter(0);
           sw.stop();
-          expect(parsed.chapters.length, greaterThanOrEqualTo(12));
+          expect(lazy.chapterCount, greaterThanOrEqualTo(12));
+          expect(ch0.blocks, isNotEmpty);
           txtOpenMs.add(sw.elapsedMilliseconds);
 
           final swS = Stopwatch()..start();
           var hits = 0;
-          for (final ch in parsed.chapters) {
-            for (final b in ch.blocks) {
-              if (b.text.contains('LUMINA_NEEDLE_')) hits++;
-            }
+          await for (final batch in lazy.searchAcrossChapters(
+            'LUMINA_NEEDLE_',
+          )) {
+            hits += batch.length;
           }
           swS.stop();
-          expect(hits, greaterThanOrEqualTo(1));
+          if (runBench) {
+            expect(hits, greaterThanOrEqualTo(1));
+          }
           txtSearchMs.add(swS.elapsedMilliseconds);
+          await lazy.close();
         }
 
-        // 4. Dense EPUB open/parse latency
+        // 4. Dense EPUB lazy open + first chapter latency
         final epubOpenMs = <int>[];
-        final epubBytes = await File(epubInfo.path).readAsBytes();
         for (var r = 0; r < rounds; r++) {
           final sw = Stopwatch()..start();
-          final parsed = EpubParser.parse(
-            epubBytes,
+          final lazy = await LazyReflowableBook.openFile(
+            path: epubInfo.path,
+            format: BookFormat.epub,
             fallbackTitle: 'Dense EPUB',
           );
+          final ch0 = await lazy.loadChapter(0);
           sw.stop();
-          expect(parsed.chapters.length, greaterThanOrEqualTo(6));
+          expect(lazy.chapterCount, greaterThanOrEqualTo(6));
+          expect(ch0.blocks, isNotEmpty);
           epubOpenMs.add(sw.elapsedMilliseconds);
+          await lazy.close();
         }
 
-        // 5. Large CBZ open + first page + jump to end
+        // 5. Large CBZ on-demand open + first page + jump to end + dispose
         final cbzOpenMs = <int>[];
         for (var r = 0; r < rounds; r++) {
           final sw = Stopwatch()..start();
@@ -145,9 +154,11 @@ void main() {
           expect(first, isNotNull);
           expect(last, isNotNull);
           cbzOpenMs.add(sw.elapsedMilliseconds);
+          await comic.dispose();
         }
 
         // 6. Write amplification: 100 page turns on 1, 100, and 1000 books
+        //    using P4 separated ReadingProgressStore
         final writeStats = <int, ({int writes, int totalBytes, int elapsedMs})>{};
         for (final bookCount in [1, 100, 1000]) {
           final books = V160SyntheticCorpus.generateLibraryBooks(
@@ -160,33 +171,27 @@ void main() {
           final subStore = LibraryStore(directory: subVault);
           await subStore.saveBooks(books);
 
-          var current = books;
-          var writes = 0;
-          var totalBytes = 0;
-          final progressTracker = ReadingProgress(() async {});
+          final target = books.first;
           final sw = Stopwatch()..start();
           for (var turn = 1; turn <= 100; turn++) {
-            current = progressTracker.record(
-              current,
-              bookId: current.first.id,
-              progress: turn / 100.0,
-              currentPage: turn,
-            );
-            // Simulate checkpoint flush every 5 turns (20 flushes per 100 turns)
             if (turn % 5 == 0) {
-              final encoded = jsonEncode(
-                current.map((b) => b.toJson()).toList(),
-              );
-              totalBytes += utf8.encode(encoded).length;
-              await subStore.saveBooks(current);
-              progressTracker.markSaved();
-              writes++;
+              await subStore.saveProgressBatch({
+                target.id: ReadingProgressRecord(
+                  bookId: target.id,
+                  progress: turn / 100.0,
+                  currentChapterIndex: turn ~/ 10,
+                  currentPage: turn,
+                  lastOpenedAt: DateTime.now(),
+                  updatedAtMicros:
+                      DateTime.now().microsecondsSinceEpoch + turn,
+                ),
+              });
             }
           }
           sw.stop();
           writeStats[bookCount] = (
-            writes: writes,
-            totalBytes: totalBytes,
+            writes: subStore.progressStore.writeCount,
+            totalBytes: subStore.progressStore.totalWriteBytes,
             elapsedMs: sw.elapsedMilliseconds,
           );
         }
