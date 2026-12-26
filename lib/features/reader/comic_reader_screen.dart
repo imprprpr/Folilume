@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'widgets/comic_viewport.dart';
 
 import 'package:flutter/services.dart';
@@ -8,6 +10,8 @@ import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/parsers/comic_parser.dart';
 import '../../core/platform/brightness_service.dart';
+import '../../core/platform/media_save_service.dart';
+import '../../core/storage/media_cache_budget.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
 import 'reader_session.dart';
@@ -25,11 +29,13 @@ class ComicReaderScreen extends ConsumerStatefulWidget {
   ConsumerState<ComicReaderScreen> createState() => _ComicReaderScreenState();
 }
 
-class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
+class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen>
+    with WidgetsBindingObserver {
   ComicArchiveBook? _comic;
   String? _error;
   int _pageIndex = 0;
   bool _showChrome = false;
+  bool _savingMedia = false;
   late PageController _pageController;
   ComicLayoutMode? _layout;
   double _imageOffset = 0;
@@ -53,6 +59,8 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    MediaCacheBudget.instance.applyImageCacheBudget();
     _pageIndex = _session.page;
     _imageOffset = _session.location?.fraction ?? 0;
     _pageController = PageController(initialPage: _pageIndex);
@@ -65,10 +73,108 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
   }
 
   @override
+  void didHaveMemoryPressure() {
+    _comic?.evictDistantPages(_pageIndex, radius: 1);
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_comic?.dispose());
     _pageController.dispose();
     BrightnessService.instance.resetReaderBrightness();
     super.dispose();
+  }
+
+  Future<void> _saveSinglePage(int index) async {
+    final comic = _comic;
+    if (comic == null || _savingMedia) return;
+    final bytes = comic.pageBytes(index);
+    if (bytes == null || bytes.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('当前页图片不可用，无法保存'),
+        ),
+      );
+      return;
+    }
+    setState(() => _savingMedia = true);
+    try {
+      final res = await MediaSaveService.instance.saveImageBytes(
+        bytes: bytes,
+        suggestedName:
+            '${widget.book.title}_p${(index + 1).toString().padLeft(4, '0')}',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(res.message),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingMedia = false);
+    }
+  }
+
+  Future<void> _saveAllComicPages() async {
+    final comic = _comic;
+    if (comic == null || comic.pageCount == 0 || _savingMedia) return;
+    setState(() => _savingMedia = true);
+    try {
+      final res = await MediaSaveService.instance.saveComicPages(
+        pageCount: comic.pageCount,
+        loadPageBytes: (i) async => comic.pageBytes(i),
+        bookTitle: widget.book.title,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(res.message),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingMedia = false);
+    }
+  }
+
+  void _openSaveMediaSheet() {
+    final comic = _comic;
+    if (comic == null || comic.pageCount == 0) return;
+    setState(() => _showChrome = false);
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.image_outlined),
+              title: Text('保存当前页（第 ${_pageIndex + 1} 页）'),
+              subtitle: const Text('保存到系统相册或本地文件'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _saveSinglePage(_pageIndex);
+              },
+            ),
+            if (comic.pageCount > 1)
+              ListTile(
+                leading: const Icon(Icons.collections_outlined),
+                title: Text('保存整本漫画图片（共 ${comic.pageCount} 页）'),
+                subtitle: const Text('按页序导出到相册目录 / 指定文件夹'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _saveAllComicPages();
+                },
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _loadComic() async {
@@ -396,6 +502,21 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
                                   ],
                                 ),
                               ),
+                              IconButton(
+                                tooltip: '保存图片',
+                                onPressed: (comic == null || _savingMedia)
+                                    ? null
+                                    : _openSaveMediaSheet,
+                                icon: _savingMedia
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(Icons.download_rounded),
+                              ),
                               if (width >= 520)
                                 FilledButton.tonalIcon(
                                   onPressed: _openComicSettingsSheet,
@@ -567,14 +688,67 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
       },
       imageBuilder: (index, fit) {
         final bytes = comic.pageBytes(index);
-        if (bytes == null) return null;
-        return _buildPageMemoryImage(
-          bytes,
-          isAnimated: comic.isPageAnimated(index),
-          fit: fit,
-          decodeWidth: layout == ComicLayoutMode.doublePage
-              ? (decodeWidth * 0.65).round()
-              : decodeWidth,
+        if (bytes == null) {
+          final err = comic.pageError(index) ?? '该页图片读取失败';
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.broken_image_outlined,
+                    size: 40,
+                    color: Colors.white54,
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '第 ${index + 1} 页：$err',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 10,
+                    children: [
+                      FilledButton.tonal(
+                        onPressed: () {
+                          comic.retryPage(index);
+                          setState(() {});
+                        },
+                        child: const Text('重试本页'),
+                      ),
+                      if (index + 1 < comic.pageCount)
+                        OutlinedButton(
+                          onPressed: () => _jumpToPage(
+                            index + 1,
+                            isDouble: layout == ComicLayoutMode.doublePage,
+                          ),
+                          child: const Text('跳过此页'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+        final isAnim = comic.isPageAnimated(index);
+        final computedDecodeW = MediaCacheBudget.instance
+            .computeTargetDecodeWidth(
+              viewportWidth: MediaQuery.sizeOf(context).width,
+              devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+              isDoublePage: layout == ComicLayoutMode.doublePage,
+              isAnimated: isAnim,
+            );
+        return GestureDetector(
+          onLongPress: () => _saveSinglePage(index),
+          child: _buildPageMemoryImage(
+            bytes,
+            isAnimated: isAnim,
+            fit: fit,
+            decodeWidth: computedDecodeW ?? decodeWidth,
+          ),
         );
       },
     );

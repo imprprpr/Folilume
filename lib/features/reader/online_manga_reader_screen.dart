@@ -11,6 +11,7 @@ import '../../core/models/book_source.dart';
 import '../../core/models/manga.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/platform/brightness_service.dart';
+import '../../core/platform/media_save_service.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/request_scheduler.dart';
 import '../../core/sources/scoped_network_image.dart';
@@ -45,6 +46,7 @@ class _OnlineMangaReaderScreenState
   bool _loadingPages = false;
   String? _error;
   bool _showChrome = false;
+  bool _savingImage = false;
   String? _chapterToast;
   Timer? _toastTimer;
   bool _boundaryJumpPending = false;
@@ -96,6 +98,34 @@ class _OnlineMangaReaderScreenState
     _pageController.dispose();
     BrightnessService.instance.resetReaderBrightness();
     super.dispose();
+  }
+
+  Future<void> _saveCurrentOnlineImage() async {
+    if (_savingImage || _images.isEmpty) return;
+    final idx = _pageIndex.clamp(0, _images.length - 1);
+    final img = _images[idx];
+    final chapterName =
+        (_chapters.isNotEmpty && _chapterIndex < _chapters.length)
+        ? _chapters[_chapterIndex].title
+        : 'ch${_chapterIndex + 1}';
+    setState(() => _savingImage = true);
+    try {
+      final req = _resolvePageImage(img);
+      final res = await MediaSaveService.instance.downloadAndSaveOnlineImage(
+        request: req,
+        suggestedName:
+            '${widget.book.title}_${chapterName}_p${(idx + 1).toString().padLeft(3, '0')}',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(res.message),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _savingImage = false);
+    }
   }
 
   void _showChapterToast(String message) {
@@ -901,6 +931,21 @@ class _OnlineMangaReaderScreenState
                                     ),
                                   ],
                                 ),
+                              ),
+                              IconButton(
+                                tooltip: '保存当前页图片',
+                                onPressed: (images.isEmpty || _savingImage)
+                                    ? null
+                                    : _saveCurrentOnlineImage,
+                                icon: _savingImage
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(Icons.download_rounded),
                               ),
                               IconButton(
                                 tooltip: '章节目录',

@@ -11,6 +11,7 @@ import '../../core/parsers/book_content.dart';
 import '../../core/parsers/lazy_reflowable_book.dart';
 import '../../core/parsers/media_format_utils.dart';
 import '../../core/platform/brightness_service.dart';
+import '../../core/platform/media_save_service.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
 import 'widgets/chapter_paginator.dart';
@@ -2149,14 +2150,44 @@ class _IllustrationLightboxViewState extends State<_IllustrationLightboxView> {
           Positioned(
             top: MediaQuery.paddingOf(context).top + 12,
             right: 14,
-            child: IconButton.filledTonal(
-              style: IconButton.styleFrom(
-                backgroundColor: Colors.black.withValues(alpha: 0.6),
-                foregroundColor: Colors.white,
-              ),
-              tooltip: '关闭',
-              onPressed: () => Navigator.of(context).pop(),
-              icon: const Icon(Icons.close_rounded),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton.filledTonal(
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black.withValues(alpha: 0.6),
+                    foregroundColor: Colors.white,
+                  ),
+                  tooltip: '保存插图',
+                  onPressed: () async {
+                    final res = await MediaSaveService.instance.saveImageBytes(
+                      bytes: widget.bytes,
+                      suggestedName:
+                          widget.caption?.trim().isNotEmpty == true
+                          ? widget.caption!.trim()
+                          : 'illustration_${DateTime.now().millisecondsSinceEpoch}',
+                    );
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        behavior: SnackBarBehavior.floating,
+                        content: Text(res.message),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.download_rounded),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filledTonal(
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black.withValues(alpha: 0.6),
+                    foregroundColor: Colors.white,
+                  ),
+                  tooltip: '关闭',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
             ),
           ),
           if (widget.caption != null && widget.caption!.isNotEmpty)
