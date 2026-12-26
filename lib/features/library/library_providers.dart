@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -6,139 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/book.dart';
-import '../../core/storage/library_store.dart';
+import '../../core/storage/store_provider.dart';
 import '../../core/storage/safe_index.dart';
-import '../../core/theme/wallpaper_theme_extractor.dart';
 
-final libraryStoreProvider = Provider<LibraryStore>((ref) => LibraryStore());
-
-class SettingsNotifier extends Notifier<ReaderSettings> {
-  Timer? _saveTimer;
-
-  @override
-  ReaderSettings build() {
-    ref.onDispose(() {
-      _saveTimer?.cancel();
-    });
-    _hydrate();
-    return const ReaderSettings();
-  }
-
-  Future<void> _hydrate() async {
-    final loaded = await ref.read(libraryStoreProvider).loadSettings();
-    state = loaded;
-  }
-
-  void _update(ReaderSettings next, {bool immediate = false}) {
-    if (next == state) return;
-    state = next;
-    _saveTimer?.cancel();
-    if (immediate) {
-      ref.read(libraryStoreProvider).saveSettings(next);
-    } else {
-      // Debounce rapid slider gestures (brightness/font size) so disk I/O
-      // never interferes with 120fps animations.
-      _saveTimer = Timer(const Duration(milliseconds: 320), () {
-        ref.read(libraryStoreProvider).saveSettings(state);
-      });
-    }
-  }
-
-  void setDarkMode(bool value) =>
-      _update(state.copyWith(darkMode: value), immediate: true);
-  void setAccentSeed(String id) => _update(
-    state.copyWith(accentSeedId: id, clearCustomAccentColor: true),
-    immediate: true,
-  );
-  void setCustomAccentColor(int? colorValue) => _update(
-    colorValue == null
-        ? state.copyWith(clearCustomAccentColor: true)
-        : state.copyWith(customAccentColorValue: colorValue),
-    immediate: true,
-  );
-  void setBackgroundOpacity(double v) =>
-      _update(state.copyWith(backgroundOpacity: v.clamp(0.15, 0.85)));
-  void setBackgroundBlur(double v) =>
-      _update(state.copyWith(backgroundBlur: v.clamp(0.0, 18.0)));
-  void setAutoThemeFromWallpaper(bool enabled) {
-    if (enabled && state.wallpaperPalette.isNotEmpty) {
-      _update(
-        state.copyWith(
-          autoThemeFromWallpaper: true,
-          customAccentColorValue: state.wallpaperPalette.first,
-        ),
-        immediate: true,
-      );
-    } else {
-      _update(state.copyWith(autoThemeFromWallpaper: enabled), immediate: true);
-    }
-  }
-
-  /// Imports a custom wallpaper (static or animated GIF/WebP), runs Monet-style
-  /// color extraction, and automatically switches the app theme to match it.
-  Future<WallpaperColorExtraction> applyCustomWallpaper({
-    required Uint8List bytes,
-    required String filename,
-  }) async {
-    final store = ref.read(libraryStoreProvider);
-    final savedPath = await store.saveWallpaperBytes(bytes, filename);
-    final extraction = await WallpaperThemeExtractor.extractFromBytes(bytes);
-    final paletteInts = extraction.palette
-        .map((c) => c.toARGB32())
-        .toList(growable: false);
-
-    _update(
-      state.copyWith(
-        customBackgroundPath: savedPath,
-        wallpaperPalette: paletteInts,
-        customAccentColorValue: state.autoThemeFromWallpaper
-            ? extraction.seedColor.toARGB32()
-            : state.customAccentColorValue,
-      ),
-      immediate: true,
-    );
-    return extraction;
-  }
-
-  Future<void> clearCustomWallpaper() async {
-    await ref.read(libraryStoreProvider).clearWallpaperFiles();
-    _update(
-      state.copyWith(
-        clearCustomBackground: true,
-        clearCustomAccentColor: true,
-        wallpaperPalette: const [],
-      ),
-      immediate: true,
-    );
-  }
-
-  void setPaperPreset(String id) =>
-      _update(state.copyWith(paperPresetId: id), immediate: true);
-  void setBrightness(double v) =>
-      _update(state.copyWith(brightness: v.clamp(0.10, 1.0)));
-  void setWarmLight(bool v) =>
-      _update(state.copyWith(warmLight: v), immediate: true);
-  void setFontSize(double v) =>
-      _update(state.copyWith(fontSize: v.clamp(13.0, 28.0)));
-  void setLineHeight(double v) =>
-      _update(state.copyWith(lineHeight: v.clamp(1.3, 2.3)), immediate: true);
-  void setUseSerifFont(bool v) =>
-      _update(state.copyWith(useSerifFont: v), immediate: true);
-  void setTwoColumnDesktop(bool v) =>
-      _update(state.copyWith(twoColumnDesktop: v), immediate: true);
-  void setPageTurnMode(PageTurnMode m) =>
-      _update(state.copyWith(pageTurnMode: m), immediate: true);
-  void setComicLayout(ComicLayoutMode m) =>
-      _update(state.copyWith(comicLayout: m), immediate: true);
-  void setComicRtl(bool v) =>
-      _update(state.copyWith(comicRtl: v), immediate: true);
-  void setComicApplyPaperTint(bool v) =>
-      _update(state.copyWith(comicApplyPaperTint: v), immediate: true);
-}
-
-final settingsProvider = NotifierProvider<SettingsNotifier, ReaderSettings>(
-  SettingsNotifier.new,
-);
+import '../reader/reading_progress.dart';
+export '../../core/storage/store_provider.dart';
+export '../settings/settings_provider.dart';
 
 @immutable
 class LibraryState {
@@ -241,19 +113,14 @@ final storageNoticeProvider = NotifierProvider<StorageNotice, String?>(
 );
 
 class LibraryNotifier extends Notifier<LibraryState> {
-  Timer? _progressSaveTimer;
-  Timer? _checkpoint;
-  bool _dirty = false;
+  late final ReadingProgress _reading = ReadingProgress(flushProgress);
   final _queue = SerialQueue();
   late final Future<bool> ready;
   int _imports = 0;
 
   @override
   LibraryState build() {
-    ref.onDispose(() {
-      _progressSaveTimer?.cancel();
-      _checkpoint?.cancel();
-    });
+    ref.onDispose(_reading.markSaved);
     ready = _loadInitial();
     return const LibraryState();
   }
@@ -300,15 +167,12 @@ class LibraryNotifier extends Notifier<LibraryState> {
 
   Future<void> _publish(List<BookItem> books) async {
     await ref.read(libraryStoreProvider).saveBooks(books);
-    _dirty = false;
-    _checkpoint?.cancel();
-    _checkpoint = null;
-    _progressSaveTimer?.cancel();
+    _reading.markSaved();
     if (ref.mounted) state = state.copyWith(books: books);
   }
 
   Future<void> flushProgress() => _commit<void>(null, () async {
-    if (_dirty) await _publish(state.books);
+    if (_reading.pending) await _publish(state.books);
   });
 
   void setSearchQuery(String query) {
@@ -375,6 +239,34 @@ class LibraryNotifier extends Notifier<LibraryState> {
         await _publish(updated);
       });
 
+  /// Merge only after asynchronous parsing, against the latest committed list.
+  Future<List<BookItem>> _mergeImports(
+    List<BookItem> items, {
+    bool favorite = false,
+    List<String> collections = const [],
+  }) async {
+    final current = [...state.books];
+    final added = <BookItem>[];
+    var changed = false;
+    for (final item in items) {
+      final index = current.indexWhere((b) => b.id == item.id);
+      if (index < 0) {
+        current.insert(0, item);
+        added.add(item);
+        changed = true;
+      } else if (favorite || collections.isNotEmpty) {
+        final existing = current[index];
+        current[index] = existing.copyWith(
+          isFavorite: true,
+          collections: {...existing.collections, ...collections}.toList(),
+        );
+        changed = true;
+      }
+    }
+    if (changed) await _publish(current);
+    return added;
+  }
+
   Future<int> importPaths(List<String> paths) async {
     if (paths.isEmpty) return 0;
     if (!await ready) {
@@ -399,14 +291,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
         }
       }
       return await _commit<int>(-1, () async {
-        final current = [...state.books];
-        var added = 0;
-        for (final book in prepared) {
-          if (current.any((b) => b.id == book.id)) continue;
-          current.insert(0, book);
-          added++;
-        }
-        if (added > 0) await _publish(current);
+        final added = (await _mergeImports(prepared)).length;
         if (failed > 0) _notice('有 $failed 个文件导入失败，请检查文件后重试');
         return added;
       });
@@ -440,22 +325,12 @@ class LibraryNotifier extends Notifier<LibraryState> {
     if (imported == null) return null;
 
     return _commit<BookItem?>(null, () async {
-      final current = [...state.books];
-      if (!current.any((b) => b.id == imported.id)) {
-        current.insert(0, imported);
-      } else if (collections.isNotEmpty || favorite) {
-        // Merge newly selected collections into existing book
-        final idx = current.indexWhere((b) => b.id == imported.id);
-        final existing = current[idx];
-        final mergedCols = {...existing.collections, ...collections}.toList();
-        current[idx] = existing.copyWith(
-          isFavorite: existing.isFavorite || favorite || mergedCols.isNotEmpty,
-          collections: mergedCols,
-        );
-      }
-
-      await _publish(current);
-      return current.firstWhere((b) => b.id == imported.id);
+      await _mergeImports(
+        [imported],
+        favorite: favorite,
+        collections: collections,
+      );
+      return state.books.firstWhere((b) => b.id == imported.id);
     });
   }
 
@@ -548,32 +423,17 @@ class LibraryNotifier extends Notifier<LibraryState> {
     double? scrollFraction,
     String? chapterTitle,
   }) => _commit<void>(null, () async {
-    final updated = state.books.map((b) {
-      if (b.id != bookId) return b;
-      return b.copyWith(
-        progress: progress.clamp(0.0, 1.0),
-        currentChapterIndex: currentChapterIndex ?? b.currentChapterIndex,
-        currentPage: currentPage ?? b.currentPage,
+    state = state.copyWith(
+      books: _reading.record(
+        state.books,
+        bookId: bookId,
+        progress: progress,
+        currentChapterIndex: currentChapterIndex,
+        currentPage: currentPage,
         scrollFraction: scrollFraction,
-        clearScrollFraction: scrollFraction == null,
-        chapterTitle: chapterTitle ?? b.chapterTitle,
-        lastOpenedAt: DateTime.now(),
-      );
-    }).toList();
-
-    state = state.copyWith(books: updated);
-    // Debounce disk writes during rapid page flipping to avoid main-thread
-    // JSON + flush stalls on every page turn.
-    _progressSaveTimer?.cancel();
-    _dirty = true;
-    _progressSaveTimer = Timer(
-      const Duration(milliseconds: 700),
-      flushProgress,
+        chapterTitle: chapterTitle,
+      ),
     );
-    _checkpoint ??= Timer(const Duration(seconds: 5), () {
-      _checkpoint = null;
-      flushProgress();
-    });
   });
 
   Future<bool> addBookmark({

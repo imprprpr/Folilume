@@ -1,3 +1,5 @@
+import 'widgets/comic_viewport.dart';
+
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -1035,156 +1037,54 @@ class _OnlineMangaReaderScreenState
     required bool rtl,
     required bool isDouble,
   }) {
-    if (layout == ComicLayoutMode.webtoonStrip) {
-      return ListView.builder(
-        scrollCacheExtent: const ScrollCacheExtent.viewport(2.0),
-        physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
-        padding: const EdgeInsets.symmetric(vertical: 48),
-        itemCount: images.length + 1,
-        itemBuilder: (context, index) {
-          if (index == images.length) {
-            // Direct bottom chapter footer for webtoon mode
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(20, 24, 20, 40),
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 520),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      if (_chapterIndex > 0)
-                        OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: Colors.white,
-                            side: BorderSide(
-                              color: Colors.white.withValues(alpha: 0.28),
-                            ),
-                          ),
-                          onPressed: () => _goToChapter(-1),
-                          icon: const Icon(
-                            Icons.skip_previous_rounded,
-                            size: 18,
-                          ),
-                          label: const Text('上一章'),
+    return ComicViewport(
+      layout: layout,
+      rtl: rtl,
+      controller: _pageController,
+      pageCount: images.length,
+      onScroll: _handleBoundaryOverscroll,
+      onPageChanged: (index) {
+        setState(() => _pageIndex = index);
+        _saveProgress(index);
+        _prefetchAround(isDouble ? index + 1 : index);
+      },
+      imageBuilder: (index, fit) =>
+          _RemotePageImage(image: images[index], fit: fit),
+      footer: (context) {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 24, 20, 40),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (_chapterIndex > 0)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: BorderSide(
+                          color: Colors.white.withValues(alpha: 0.28),
                         ),
-                      if (_chapterIndex > 0 &&
-                          _chapterIndex < _chapters.length - 1)
-                        const SizedBox(width: 12),
-                      if (_chapterIndex < _chapters.length - 1)
-                        FilledButton.icon(
-                          onPressed: () => _goToChapter(1),
-                          icon: const Icon(Icons.skip_next_rounded, size: 18),
-                          label: const Text('下一章'),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          }
-          return RepaintBoundary(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 840),
-                child: _RemotePageImage(
-                  image: images[index],
-                  fit: BoxFit.fitWidth,
-                ),
-              ),
-            ),
-          );
-        },
-      );
-    }
-
-    if (layout == ComicLayoutMode.doublePage) {
-      final spreadCount = (images.length / 2).ceil();
-      return NotificationListener<ScrollNotification>(
-        onNotification: _handleBoundaryOverscroll,
-        child: PageView.builder(
-          controller: _pageController,
-          reverse: rtl,
-          physics: const BouncingScrollPhysics(),
-          itemCount: spreadCount,
-          onPageChanged: (slot) {
-            final index = (slot * 2).clamp(0, images.length - 1).toInt();
-            setState(() => _pageIndex = index);
-            _saveProgress(index);
-            _prefetchAround(index + 1);
-          },
-          itemBuilder: (context, slot) {
-            final firstIndex = slot * 2;
-            final secondIndex = firstIndex + 1;
-            final first = images[firstIndex];
-            final second = secondIndex < images.length
-                ? images[secondIndex]
-                : null;
-            final pages = rtl
-                ? <MangaImage?>[second, first]
-                : <MangaImage?>[first, second];
-            return RepaintBoundary(
-              child: InteractiveViewer(
-                minScale: 1.0,
-                maxScale: 3.5,
-                child: Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        for (final image in pages)
-                          if (image != null)
-                            Flexible(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 3,
-                                ),
-                                child: _RemotePageImage(
-                                  image: image,
-                                  fit: BoxFit.contain,
-                                ),
-                              ),
-                            ),
-                      ],
+                      ),
+                      onPressed: () => _goToChapter(-1),
+                      icon: const Icon(Icons.skip_previous_rounded, size: 18),
+                      label: const Text('上一章'),
                     ),
-                  ),
-                ),
-              ),
-            );
-          },
-        ),
-      );
-    }
-
-    return NotificationListener<ScrollNotification>(
-      onNotification: _handleBoundaryOverscroll,
-      child: PageView.builder(
-        controller: _pageController,
-        reverse: rtl,
-        physics: const BouncingScrollPhysics(),
-        itemCount: images.length,
-        onPageChanged: (index) {
-          setState(() => _pageIndex = index);
-          _saveProgress(index);
-          _prefetchAround(index);
-        },
-        itemBuilder: (context, index) {
-          return RepaintBoundary(
-            child: InteractiveViewer(
-              minScale: 1.0,
-              maxScale: 4.0,
-              child: Center(
-                child: _RemotePageImage(
-                  image: images[index],
-                  fit: BoxFit.contain,
-                ),
+                  if (_chapterIndex > 0 && _chapterIndex < _chapters.length - 1)
+                    const SizedBox(width: 12),
+                  if (_chapterIndex < _chapters.length - 1)
+                    FilledButton.icon(
+                      onPressed: () => _goToChapter(1),
+                      icon: const Icon(Icons.skip_next_rounded, size: 18),
+                      label: const Text('下一章'),
+                    ),
+                ],
               ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }

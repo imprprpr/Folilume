@@ -2,7 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'core/motion/lumina_motion.dart';
 import 'core/theme/app_theme.dart';
-import 'features/library/library_providers.dart';
+import 'features/settings/settings_provider.dart';
 import 'features/library/library_screen.dart';
 
 void main() {

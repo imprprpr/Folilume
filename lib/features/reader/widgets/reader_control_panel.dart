@@ -5,7 +5,7 @@ import '../../../core/models/book.dart';
 import '../../../core/motion/lumina_motion.dart';
 import '../../../core/platform/brightness_service.dart';
 import '../../../core/theme/paper_theme.dart';
-import '../../library/library_providers.dart';
+import '../../settings/settings_provider.dart';
 
 /// Isolated lighting overlay that listens ONLY to `(brightness, warmLight)`.
 /// Dragging the brightness slider repaints only this lightweight overlay at

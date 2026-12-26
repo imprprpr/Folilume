@@ -1,6 +1,9 @@
+import 'widgets/comic_viewport.dart';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+
 import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/parsers/comic_parser.dart';
@@ -34,8 +37,9 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     _pageController = PageController(initialPage: _pageIndex);
     _loadComic();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      BrightnessService.instance
-          .applyReaderBrightness(ref.read(settingsProvider).brightness);
+      BrightnessService.instance.applyReaderBrightness(
+        ref.read(settingsProvider).brightness,
+      );
     });
   }
 
@@ -70,7 +74,9 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     final comic = _comic;
     if (comic == null || comic.pageCount == 0) return;
     final pageNum = pageIndex + 1;
-    ref.read(libraryProvider.notifier).updateBookProgress(
+    ref
+        .read(libraryProvider.notifier)
+        .updateBookProgress(
           bookId: widget.book.id,
           progress: (pageNum / comic.pageCount).clamp(0.0, 1.0),
           currentPage: pageNum,
@@ -97,8 +103,9 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     if (_showChrome) setState(() => _showChrome = false);
 
     final currentSlot = isDouble ? (_pageIndex ~/ 2) : _pageIndex;
-    final maxSlot =
-        isDouble ? ((comic.pageCount - 1) ~/ 2) : (comic.pageCount - 1);
+    final maxSlot = isDouble
+        ? ((comic.pageCount - 1) ~/ 2)
+        : (comic.pageCount - 1);
     final nextSlot = (currentSlot + direction).clamp(0, maxSlot);
     if (nextSlot == currentSlot) return;
 
@@ -154,8 +161,8 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
               Text(
                 '漫画排版与翻页',
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
               ),
               const SizedBox(height: 8),
               LuminaSegmentedControl<ComicLayoutMode>(
@@ -188,9 +195,7 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
                 children: [
                   FilterChip(
                     avatar: const Icon(Icons.swap_horiz_rounded, size: 16),
-                    label: Text(
-                      settings.comicRtl ? '日漫 (右→左)' : '常规 (左→右)',
-                    ),
+                    label: Text(settings.comicRtl ? '日漫 (右→左)' : '常规 (左→右)'),
                     selected: settings.comicRtl,
                     onSelected: notifier.setComicRtl,
                   ),
@@ -211,15 +216,15 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final (paperPresetId, comicLayout, comicRtl, comicApplyPaperTint) =
-        ref.watch(
+    final (
+      paperPresetId,
+      comicLayout,
+      comicRtl,
+      comicApplyPaperTint,
+    ) = ref.watch(
       settingsProvider.select(
-        (s) => (
-          s.paperPresetId,
-          s.comicLayout,
-          s.comicRtl,
-          s.comicApplyPaperTint,
-        ),
+        (s) =>
+            (s.paperPresetId, s.comicLayout, s.comicRtl, s.comicApplyPaperTint),
       ),
     );
     final paper = PaperPreset.fromId(paperPresetId);
@@ -235,8 +240,8 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     final darkScheme = darkChromeTheme.colorScheme;
     final effectiveLayout =
         comicLayout == ComicLayoutMode.doublePage && width < 720
-            ? ComicLayoutMode.single
-            : comicLayout;
+        ? ComicLayoutMode.single
+        : comicLayout;
     final isDouble = effectiveLayout == ComicLayoutMode.doublePage;
     final comic = _comic;
 
@@ -286,22 +291,22 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
                             ),
                           )
                         : comic == null
-                            ? const Center(child: CircularProgressIndicator())
-                            : comic.pageCount == 0
-                                ? const Center(
-                                    child: Text(
-                                      '压缩包内未找到图片页面',
-                                      style: TextStyle(color: Colors.white70),
-                                    ),
-                                  )
-                                : wrapPaperFilter(
-                                    _buildComicViewport(
-                                      comic: comic,
-                                      layout: effectiveLayout,
-                                      rtl: comicRtl,
-                                      decodeWidth: decodeWidth,
-                                    ),
-                                  ),
+                        ? const Center(child: CircularProgressIndicator())
+                        : comic.pageCount == 0
+                        ? const Center(
+                            child: Text(
+                              '压缩包内未找到图片页面',
+                              style: TextStyle(color: Colors.white70),
+                            ),
+                          )
+                        : wrapPaperFilter(
+                            _buildComicViewport(
+                              comic: comic,
+                              layout: effectiveLayout,
+                              rtl: comicRtl,
+                              decodeWidth: decodeWidth,
+                            ),
+                          ),
                   ),
                 ),
 
@@ -315,8 +320,8 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
                     child: FluidOverlayBar(
                       visible: _showChrome,
                       fromTop: true,
-                      backgroundColor:
-                          const Color(0xFF181B22).withValues(alpha: 0.90),
+                      backgroundColor: const Color(0xFF181B22)
+                          .withValues(alpha: 0.90),
                       borderColor: Colors.white.withValues(alpha: 0.08),
                       child: SafeArea(
                         bottom: false,
@@ -344,21 +349,21 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: darkChromeTheme
-                                          .textTheme.titleSmall
+                                          .textTheme
+                                          .titleSmall
                                           ?.copyWith(
-                                        fontWeight: FontWeight.w700,
-                                        color: Colors.white,
-                                      ),
+                                            fontWeight: FontWeight.w700,
+                                            color: Colors.white,
+                                          ),
                                     ),
                                     Text(
                                       comic == null
                                           ? '加载内容中…'
                                           : '第 ${_pageIndex + 1} / ${comic.pageCount} 页 · ${effectiveLayout.label}${comic.isPageAnimated(_pageIndex) ? ' · 动图' : ''}',
-                                      style: darkChromeTheme
-                                          .textTheme.bodySmall
+                                      style: darkChromeTheme.textTheme.bodySmall
                                           ?.copyWith(
-                                        color: darkScheme.onSurfaceVariant,
-                                      ),
+                                            color: darkScheme.onSurfaceVariant,
+                                          ),
                                     ),
                                   ],
                                 ),
@@ -399,8 +404,8 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
                       borderRadius: const BorderRadius.vertical(
                         top: Radius.circular(24),
                       ),
-                      backgroundColor:
-                          const Color(0xFF181B22).withValues(alpha: 0.92),
+                      backgroundColor: const Color(0xFF181B22)
+                          .withValues(alpha: 0.92),
                       borderColor: Colors.white.withValues(alpha: 0.08),
                       child: SafeArea(
                         top: false,
@@ -480,9 +485,7 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
               decoration: BoxDecoration(
                 color: Colors.black.withValues(alpha: 0.56),
                 borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.18),
-                ),
+                border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
               ),
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
@@ -516,122 +519,25 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     required bool rtl,
     required int decodeWidth,
   }) {
-    if (layout == ComicLayoutMode.webtoonStrip) {
-      return ListView.builder(
-        scrollCacheExtent: const ScrollCacheExtent.viewport(2.0),
-        physics: const BouncingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
-        padding: const EdgeInsets.symmetric(vertical: 48),
-        itemCount: comic.pageCount,
-        itemBuilder: (context, index) {
-          final bytes = comic.pageBytes(index);
-          if (bytes == null) return const SizedBox.shrink();
-          return RepaintBoundary(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 840),
-                child: _buildPageMemoryImage(
-                  bytes,
-                  isAnimated: comic.isPageAnimated(index),
-                  fit: BoxFit.fitWidth,
-                  decodeWidth: decodeWidth,
-                ),
-              ),
-            ),
-          );
-        },
-      );
-    }
-
-    if (layout == ComicLayoutMode.doublePage) {
-      final spreadCount = (comic.pageCount / 2).ceil();
-      return PageView.builder(
-        controller: _pageController,
-        reverse: rtl,
-        physics: const BouncingScrollPhysics(),
-        itemCount: spreadCount,
-        onPageChanged: (slot) {
-          final idx = (slot * 2).clamp(0, comic.pageCount - 1);
-          setState(() => _pageIndex = idx);
-          _saveProgress(idx);
-        },
-        itemBuilder: (context, slot) {
-          final firstIdx = slot * 2;
-          final secondIdx = firstIdx + 1;
-          final firstBytes = comic.pageBytes(firstIdx);
-          final secondBytes =
-              secondIdx < comic.pageCount ? comic.pageBytes(secondIdx) : null;
-
-          final pages = rtl
-              ? <(int, Uint8List?)>[
-                  (secondIdx, secondBytes),
-                  (firstIdx, firstBytes),
-                ]
-              : <(int, Uint8List?)>[
-                  (firstIdx, firstBytes),
-                  (secondIdx, secondBytes),
-                ];
-
-          return RepaintBoundary(
-            child: InteractiveViewer(
-              minScale: 1.0,
-              maxScale: 3.5,
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      for (final (idx, b) in pages)
-                        if (b != null)
-                          Flexible(
-                            child: Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 3),
-                              child: _buildPageMemoryImage(
-                                b,
-                                isAnimated: comic.isPageAnimated(idx),
-                                fit: BoxFit.contain,
-                                decodeWidth: (decodeWidth * 0.65).round(),
-                              ),
-                            ),
-                          ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
-      );
-    }
-
-    return PageView.builder(
+    return ComicViewport(
+      layout: layout,
+      rtl: rtl,
       controller: _pageController,
-      reverse: rtl,
-      physics: const BouncingScrollPhysics(),
-      itemCount: comic.pageCount,
-      onPageChanged: (idx) {
-        setState(() => _pageIndex = idx);
-        _saveProgress(idx);
+      pageCount: comic.pageCount,
+      onPageChanged: (index) {
+        setState(() => _pageIndex = index);
+        _saveProgress(index);
       },
-      itemBuilder: (context, index) {
+      imageBuilder: (index, fit) {
         final bytes = comic.pageBytes(index);
-        if (bytes == null) return const SizedBox.shrink();
-        return RepaintBoundary(
-          child: InteractiveViewer(
-            minScale: 1.0,
-            maxScale: 4.0,
-            child: Center(
-              child: _buildPageMemoryImage(
-                bytes,
-                isAnimated: comic.isPageAnimated(index),
-                fit: BoxFit.contain,
-                decodeWidth: decodeWidth,
-              ),
-            ),
-          ),
+        if (bytes == null) return null;
+        return _buildPageMemoryImage(
+          bytes,
+          isAnimated: comic.isPageAnimated(index),
+          fit: fit,
+          decodeWidth: layout == ComicLayoutMode.doublePage
+              ? (decodeWidth * 0.65).round()
+              : decodeWidth,
         );
       },
     );

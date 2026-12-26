@@ -400,60 +400,12 @@ class LibraryStore {
     final source = File(sourcePath);
     if (!await source.exists()) return null;
 
-    final ext = p.extension(sourcePath).toLowerCase().replaceAll('.', '');
-    final format = BookFormat.fromFilename(sourcePath);
-    if (format == null) return null;
-
-    final bytes = await source.readAsBytes();
-    final fallbackTitle = _cleanTitleFromFilename(
-      p.basenameWithoutExtension(sourcePath),
-    );
-    final extracted = await compute(_extractImportMetadataTask, (
-      bytes: bytes,
-      format: format,
-      fallbackTitle: fallbackTitle,
-    ));
-    final hash = extracted.hash;
-    final meta = extracted.meta;
-
-    // Deduplicate if already imported
-    final dup = existingBooks.cast<BookItem?>().firstWhere(
-      (b) => b?.fileHash == hash,
-      orElse: () => null,
-    );
-    if (dup != null) return _restoreDuplicate(dup, bytes);
-
-    final vault = await _vaultDir();
-    final booksDir = Directory(p.join(vault.path, 'books'));
-    final coversDir = Directory(p.join(vault.path, 'covers'));
-    await booksDir.create(recursive: true);
-    await coversDir.create(recursive: true);
-
-    final id = hash.substring(0, 16);
-    final storedBookPath = p.join(booksDir.path, '$id.$ext');
-    await _writeMedia(storedBookPath, bytes);
-
-    String? coverPath;
-    if (meta.coverBytes != null && meta.coverBytes!.isNotEmpty) {
-      final candidate = p.join(coversDir.path, '$id.${meta.coverExtension}');
-      await _writeMedia(candidate, meta.coverBytes!);
-      coverPath = candidate;
-    }
-
-    final colorIndex =
-        hash.codeUnits.fold<int>(0, (a, b) => a + b) % _coverPalette.length;
-
-    return BookItem(
-      id: id,
-      fileHash: hash,
-      title: meta.title,
-      author: meta.author,
-      format: format,
-      filePath: storedBookPath,
-      coverPath: coverPath,
-      fileSize: bytes.length,
-      accentColorValue: _coverPalette[colorIndex],
-      addedAt: DateTime.now(),
+    final filename = p.basename(sourcePath);
+    if (BookFormat.fromFilename(filename) == null) return null;
+    return importBytes(
+      bytes: await source.readAsBytes(),
+      filename: filename,
+      existingBooks: existingBooks,
     );
   }
 
