@@ -50,6 +50,18 @@ class ChapterPaginator {
     );
   }
 
+  // Reserve the same space in the measuring and rendering passes.
+  static double inlineHeight(ContentBlock block, double width, double height) {
+    final ratio = block.aspectRatio;
+    final natural = ratio != null && ratio > 0 ? width / ratio : height * .45;
+    final cap = (height * (block.isWideSpread ? .54 : .60)).clamp(160.0, 520.0);
+    final caption = block.caption?.trim().isNotEmpty == true ? 44.0 : 0.0;
+    final desired = block.isSmallOrnament
+        ? (block.imageHeight?.toDouble() ?? 96).clamp(48.0, 128.0)
+        : natural.clamp(140.0, cap);
+    return (desired + caption).clamp(1.0, (height - 74).clamp(1.0, height));
+  }
+
   static List<ChapterPage> paginate({
     required BookChapter chapter,
     required double maxWidth,
@@ -135,21 +147,7 @@ class ChapterPaginator {
           continue;
         }
 
-        final captionExtra =
-            (block.caption != null && block.caption!.isNotEmpty) ? 28.0 : 0.0;
-        final double imgH;
-        if (block.isSmallOrnament) {
-          imgH = (block.imageHeight?.toDouble() ?? 96.0).clamp(48.0, 140.0);
-        } else {
-          final ratio = block.aspectRatio;
-          final naturalH = ratio != null && ratio > 0
-              ? (maxWidth / ratio)
-              : maxHeight * 0.45;
-          final maxInlineH =
-              maxHeight * (block.isWideSpread ? 0.56 : 0.62);
-          imgH = naturalH.clamp(140.0, maxInlineH.clamp(160.0, maxHeight - 60));
-        }
-        final totalH = imgH + captionExtra + 28.0;
+        final totalH = inlineHeight(block, maxWidth, maxHeight) + 28.0;
         if (usedHeight + totalH > maxHeight && currentBlocks.isNotEmpty) {
           finishPage();
         }

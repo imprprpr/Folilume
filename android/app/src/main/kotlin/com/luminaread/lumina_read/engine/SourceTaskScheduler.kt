@@ -5,6 +5,9 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -33,7 +36,7 @@ class EngineTaskControl(
     timeoutMs: Long = 20_000L,
 ) {
     val deadlineNanos: Long =
-        System.nanoTime() + timeoutMs.coerceIn(250L, 65_000L) * 1_000_000L
+        System.nanoTime() + timeoutMs.coerceIn(1L, 65_000L) * 1_000_000L
 
     private val cancelled = AtomicBoolean(false)
     private val activeCall = AtomicReference<Call?>(null)
@@ -129,9 +132,13 @@ class SourceTaskScheduler(
         val onSuccess: (Any?) -> Unit,
         val onError: (String, String, String?) -> Unit,
         val replied: AtomicBoolean,
+        var expiry: ScheduledFuture<*>? = null,
     )
 
     private val lock = Any()
+    private val deadlines = ScheduledThreadPoolExecutor(1).apply {
+        removeOnCancelPolicy = true
+    }
     private var activeGlobal = 0
     private var activeBackground = 0
     private var peakGlobal = 0
@@ -167,17 +174,17 @@ class SourceTaskScheduler(
                 deliverErrorOnce(task, "CANCELLED", "任务已取消", null)
                 return
             }
-            if (canStartLocked(control.sourceId, control.priority, rateLimited) &&
-                (control.priority == EnginePriority.INTERACTIVE || interactiveQueue.isEmpty())
-            ) {
+            if (canStartLocked(control.sourceId, control.priority, rateLimited)) {
                 markActiveLocked(control)
                 toDispatch = task
             } else {
-                if (control.priority == EnginePriority.INTERACTIVE) {
-                    interactiveQueue.addLast(task)
-                } else {
-                    backgroundQueue.addLast(task)
-                }
+                val queue = if (control.priority == EnginePriority.INTERACTIVE) interactiveQueue else backgroundQueue
+                queue.addLast(task)
+                task.expiry = deadlines.schedule({
+                    if (synchronized(lock) { queue.remove(task) }) {
+                        deliverErrorOnce(task, "TIMEOUT", "请求排队超时", null)
+                    }
+                }, control.deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS)
             }
         }
         toDispatch?.let { dispatch(it) }
@@ -245,6 +252,7 @@ class SourceTaskScheduler(
     }
 
     fun shutdown() {
+        deadlines.shutdownNow()
         workerPool.shutdownNow()
     }
 
@@ -335,9 +343,7 @@ class SourceTaskScheduler(
         val cancelledDuringDrain = ArrayList<QueuedTask>()
         synchronized(lock) {
             drainSingleQueueLocked(interactiveQueue, toDispatch, cancelledDuringDrain)
-            if (interactiveQueue.isEmpty()) {
-                drainSingleQueueLocked(backgroundQueue, toDispatch, cancelledDuringDrain)
-            }
+            drainSingleQueueLocked(backgroundQueue, toDispatch, cancelledDuringDrain)
             totalCancelled += cancelledDuringDrain.size
         }
         for (c in cancelledDuringDrain) {
@@ -358,10 +364,12 @@ class SourceTaskScheduler(
         while (queue.isNotEmpty()) {
             val item = queue.removeFirst()
             if (item.control.isCancelled()) {
+                item.expiry?.cancel(false)
                 cancelledOut.add(item)
                 continue
             }
             if (canStartLocked(item.control.sourceId, item.control.priority, item.rateLimited)) {
+                item.expiry?.cancel(false)
                 markActiveLocked(item.control)
                 toDispatch.add(item)
             } else {
@@ -384,6 +392,7 @@ class SourceTaskScheduler(
             val item = iter.next()
             if (predicate(item)) {
                 iter.remove()
+                item.expiry?.cancel(false)
                 removedOut.add(item)
                 found = true
             }

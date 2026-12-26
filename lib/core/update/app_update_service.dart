@@ -124,7 +124,8 @@ class InstalledAppInfo {
   final String platformName;
   final List<String> supportedAbis;
 
-  bool get isQaBuild => packageName.endsWith('.qa132') || versionName.contains('-stage');
+  bool get isQaBuild =>
+      packageName.endsWith('.qa132') || versionName.contains('-stage');
 
   AppVersion get parsedVersion =>
       AppVersion.tryParse('$versionName+$buildNumber') ??
@@ -305,8 +306,8 @@ class AppUpdateService {
 
   static const String defaultRepoOwner = 'imprprpr';
   static const String defaultRepoName = 'Lumina-Read';
-  static const String fallbackVersionName = '1.4.3';
-  static const int fallbackBuildNumber = 10;
+  static const String fallbackVersionName = '1.4.4';
+  static const int fallbackBuildNumber = 11;
   static const String releasesPageUrl =
       'https://github.com/$defaultRepoOwner/$defaultRepoName/releases';
   static const MethodChannel _channel = MethodChannel('lumina_read/app_update');
@@ -318,7 +319,8 @@ class AppUpdateService {
   final Future<InstalledAppInfo> Function()? appInfoLoader;
   final Future<Directory> Function()? tempDirLoader;
 
-  String get repoReleasesUrl => 'https://github.com/$repoOwner/$repoName/releases';
+  String get repoReleasesUrl =>
+      'https://github.com/$repoOwner/$repoName/releases';
 
   Future<InstalledAppInfo> getInstalledAppInfo() async {
     if (appInfoLoader != null) {
@@ -377,31 +379,30 @@ class AppUpdateService {
         : '$_apiBaseUrl/repos/$repoOwner/$repoName/releases/latest';
 
     try {
-      final request = http.AbortableRequest(
-        'GET',
-        Uri.parse(endpoint),
-        abortTrigger: effectiveToken.onCancelled,
-      )
-        ..headers.addAll({
-          'Accept': 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'LuminaRead/${current.versionName}',
-        });
+      final request =
+          http.AbortableRequest(
+              'GET',
+              Uri.parse(endpoint),
+              abortTrigger: effectiveToken.onCancelled,
+            )
+            ..headers.addAll({
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'LuminaRead/${current.versionName}',
+            });
 
       final timeout =
           effectiveToken.remainingTimeout ?? const Duration(seconds: 15);
       final streamed = await _client.send(request).timeout(timeout);
-      final response = await http.Response.fromStream(
-        streamed,
-      ).timeout(timeout);
+      final response = await http.Response.fromStream(streamed)
+          .timeout(timeout);
       effectiveToken.throwIfCancelled();
 
       if (response.statusCode == 404) {
         return UpdateCheckResult(
           status: UpdateCheckStatus.noReleaseYet,
           currentInfo: current,
-          message:
-              'GitHub 仓库暂未发布正式 Release（当前已安装 ${current.displayVersion}）',
+          message: 'GitHub 仓库暂未发布正式 Release（当前已安装 ${current.displayVersion}）',
           checkedAt: DateTime.now(),
         );
       }
@@ -410,7 +411,8 @@ class AppUpdateService {
         return UpdateCheckResult(
           status: UpdateCheckStatus.rateLimited,
           currentInfo: current,
-          message: 'GitHub 接口请求频率受限（HTTP ${response.statusCode}），请稍后再试或直接前往浏览器查看',
+          message:
+              'GitHub 接口请求频率受限（HTTP ${response.statusCode}），请稍后再试或直接前往浏览器查看',
           checkedAt: DateTime.now(),
         );
       }
@@ -443,8 +445,7 @@ class AppUpdateService {
         return UpdateCheckResult(
           status: UpdateCheckStatus.noReleaseYet,
           currentInfo: current,
-          message:
-              'GitHub 仓库暂未发布可用版本（当前已安装 ${current.displayVersion}）',
+          message: 'GitHub 仓库暂未发布可用版本（当前已安装 ${current.displayVersion}）',
           checkedAt: DateTime.now(),
         );
       }
@@ -556,7 +557,13 @@ class AppUpdateService {
 
     String? sha256Hint = matchedAsset?.sha256FromDigest;
     if (sha256Hint == null && matchedAsset != null && body.isNotEmpty) {
-      sha256Hint = extractSha256FromText(body, matchedAsset.name);
+      sha256Hint = extractSha256FromText(
+        body,
+        matchedAsset.name,
+        allowUnnamed:
+            assets.where((a) => a.name.toLowerCase().endsWith('.apk')).length ==
+            1,
+      );
     }
 
     return AppReleaseInfo(
@@ -595,12 +602,10 @@ class AppUpdateService {
       // Formal builds skip QA/debug APKs unless only QA APKs were uploaded.
       final filtered = current.isQaBuild
           ? apks
-          : apks
-                .where((a) {
-                  final n = a.name.toLowerCase();
-                  return !n.contains('-qa') && !n.contains('debug');
-                })
-                .toList();
+          : apks.where((a) {
+              final n = a.name.toLowerCase();
+              return !n.contains('-qa') && !n.contains('debug');
+            }).toList();
       final pool = filtered.isNotEmpty ? filtered : apks;
 
       ReleaseAsset? best;
@@ -696,34 +701,42 @@ class AppUpdateService {
 
   /// Parses a SHA-256 hex digest for [assetName] from a `SHA256SUMS.txt` file,
   /// `<asset>.sha256` file, or Markdown release notes.
-  static String? extractSha256FromText(String text, String assetName) {
-    final lowerName = assetName.toLowerCase();
-    final lines = text.split(RegExp(r'\r?\n'));
-    final hex64 = RegExp(r'\b([0-9a-fA-F]{64})\b');
-
-    // 1. Exact line mentioning the asset name alongside a 64-hex SHA-256.
-    for (final line in lines) {
-      if (line.toLowerCase().contains(lowerName)) {
-        final m = hex64.firstMatch(line);
-        if (m != null) return m.group(1)!.toLowerCase();
-      }
-    }
-
-    // 2. Single-hash `.sha256` file (just a lone 64-hex string).
-    final trimmed = text.trim();
-    if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(trimmed)) {
-      return trimmed.toLowerCase();
-    }
-
-    // 3. Explicit `SHA-256: <hash>` / `SHA256=<hash>` line in release notes.
-    final tagged = RegExp(
-      r'sha-?256\s*[:=：]\s*`?([0-9a-fA-F]{64})`?',
+  static String? extractSha256FromText(
+    String text,
+    String assetName, {
+    bool allowUnnamed = true,
+  }) {
+    if (assetName.isEmpty) return null;
+    final hex = RegExp(r'\b[0-9a-fA-F]{64}\b');
+    final name = RegExp(
+      r'(?:^|[\s*(\x60|\[])' +
+          RegExp.escape(assetName) +
+          r'(?=$|[\s):\x60|\]])',
       caseSensitive: false,
-    ).firstMatch(text);
-    if (tagged != null) {
-      return tagged.group(1)!.toLowerCase();
+    );
+    final matches = <String>{};
+    for (final line in text.split('\n')) {
+      if (!name.hasMatch(line)) continue;
+      final digests = hex.allMatches(line);
+      if (digests.length != 1 ||
+          RegExp(r'\.apk\b', caseSensitive: false).allMatches(line).length >
+              1) {
+        continue;
+      }
+      matches.add(digests.single.group(0)!.toLowerCase());
     }
-    return null;
+    if (matches.isNotEmpty) return matches.length == 1 ? matches.single : null;
+    if (!allowUnnamed ||
+        hex.allMatches(text).length != 1 ||
+        RegExp(r'\.apk\b', caseSensitive: false).hasMatch(text)) {
+      return null;
+    }
+    final lone = RegExp(
+      r'^(?:sha-?256\s*[:=：]\s*\x60?)?([a-f0-9]{64})\x60?$',
+      caseSensitive: false,
+      multiLine: true,
+    ).firstMatch(text.trim());
+    return lone?.group(1)?.toLowerCase();
   }
 
   Future<String?> _tryFetchCompanionSha256(
@@ -756,12 +769,20 @@ class AppUpdateService {
       final streamed = await _client
           .send(req)
           .timeout(const Duration(seconds: 8));
-      final resp = await http.Response.fromStream(
-        streamed,
-      ).timeout(const Duration(seconds: 8));
+      final resp = await http.Response.fromStream(streamed)
+          .timeout(const Duration(seconds: 8));
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
-        return extractSha256FromText(body, targetAsset.name);
+        return extractSha256FromText(
+          body,
+          targetAsset.name,
+          allowUnnamed:
+              checksumAsset.name.toLowerCase().startsWith('$targetLower.') ||
+              release.assets
+                      .where((a) => a.name.toLowerCase().endsWith('.apk'))
+                      .length ==
+                  1,
+        );
       }
     } catch (_) {
       // Optional checksum file fetch failure should not block checking updates.
@@ -796,104 +817,129 @@ class AppUpdateService {
       await partFile.delete();
     }
 
-    final request = http.AbortableRequest(
-      'GET',
-      Uri.parse(asset.downloadUrl),
-      abortTrigger: effectiveToken.onCancelled,
-    )..headers['User-Agent'] = 'LuminaRead/$fallbackVersionName';
-
-    final streamed = await _client
-        .send(request)
-        .timeout(const Duration(seconds: 30));
-    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-      throw Exception('下载更新包失败（HTTP ${streamed.statusCode}）');
+    effectiveToken.throwIfCancelled();
+    effectiveToken.throwIfTimedOut();
+    final stopped = Completer<void>();
+    void stop() {
+      if (!stopped.isCompleted) stopped.complete();
     }
 
-    final totalBytes = streamed.contentLength ?? asset.sizeBytes;
-    var receivedBytes = 0;
-    final digestCompleter = Completer<Digest>();
-    final hashSink = sha256.startChunkedConversion(
-      _SingleDigestSink(digestCompleter),
-    );
-    final fileSink = partFile.openWrite();
-    final streamDone = Completer<void>();
-    late final StreamSubscription<List<int>> sub;
-
-    void onAbort() {
-      sub.cancel();
-      if (!streamDone.isCompleted) {
-        streamDone.completeError(
-          RequestCancelledException(
-            taskId: effectiveToken.taskId,
-            reason: effectiveToken.cancelReason,
-          ),
-        );
-      }
+    effectiveToken.addOnCancel(stop);
+    final remaining =
+        effectiveToken.remainingTimeout ?? const Duration(minutes: 10);
+    final timer = Timer(remaining, stop);
+    void checkActive() {
+      effectiveToken.throwIfCancelled();
+      effectiveToken.throwIfTimedOut();
+      if (stopped.isCompleted) throw TimeoutException('更新包下载超时');
     }
 
-    sub = streamed.stream.listen(
-      (chunk) {
-        if (effectiveToken.isCancelled) {
-          onAbort();
-          return;
-        }
-        fileSink.add(chunk);
-        hashSink.add(chunk);
-        receivedBytes += chunk.length;
-        onProgress?.call(
-          UpdateDownloadProgress(
-            receivedBytes: receivedBytes,
-            totalBytes: totalBytes,
-          ),
-        );
-      },
-      onDone: () {
-        if (!streamDone.isCompleted) streamDone.complete();
-      },
-      onError: (Object err, StackTrace st) {
-        if (!streamDone.isCompleted) streamDone.completeError(err, st);
-      },
-      cancelOnError: true,
-    );
-    effectiveToken.addOnCancel(onAbort);
-
+    // Race headers and body against the same absolute deadline, including
+    // transports that ignore AbortableRequest while waiting for a chunk.
+    Future<T> guarded<T>(Future<T> operation) => Future.any<T>([
+      operation,
+      stopped.future.then<T>((_) {
+        checkActive();
+        throw TimeoutException('更新包下载超时');
+      }),
+    ]);
+    StreamSubscription<List<int>>? subscription;
+    IOSink? sink;
     try {
-      await streamDone.future;
-      effectiveToken.removeOnCancel(onAbort);
-      await fileSink.flush();
-      await fileSink.close();
-      hashSink.close();
-    } catch (e) {
-      effectiveToken.removeOnCancel(onAbort);
-      unawaited(sub.cancel());
-      try {
-        await fileSink.close();
-      } catch (_) {}
-      try {
-        if (await partFile.exists()) await partFile.delete();
-      } catch (_) {}
-      if (effectiveToken.isCancelled || e is http.RequestAbortedException) {
-        throw RequestCancelledException(
-          taskId: effectiveToken.taskId,
-          reason: effectiveToken.cancelReason,
+      final request = http.AbortableRequest(
+        'GET',
+        Uri.parse(asset.downloadUrl),
+        abortTrigger: stopped.future,
+      )..headers['User-Agent'] = 'LuminaRead/$fallbackVersionName';
+      final streamed = await guarded(
+        _client.send(request).timeout(const Duration(seconds: 30)),
+      );
+      if (streamed.statusCode != 200) {
+        unawaited(
+          streamed.stream.listen(null).cancel().catchError((Object _) {}),
         );
+        throw Exception('下载更新包失败（HTTP ${streamed.statusCode}）');
       }
-      rethrow;
-    }
+      final total = streamed.contentLength ?? asset.sizeBytes;
+      var received = 0;
+      final digest = Completer<Digest>();
+      final hash = sha256.startChunkedConversion(_SingleDigestSink(digest));
+      final file = sink = partFile.openWrite();
+      final done = Completer<void>();
+      void fail(Object error, StackTrace stack) {
+        if (!done.isCompleted) done.completeError(error, stack);
+      }
 
-    final computedDigest = (await digestCompleter.future).toString().toLowerCase();
-    final expected = expectedSha256?.trim().toLowerCase();
-    if (expected != null && expected.isNotEmpty && computedDigest != expected) {
+      file.done.then<void>((_) {}, onError: fail);
+      subscription = streamed.stream.listen(
+        (chunk) {
+          if (done.isCompleted || stopped.isCompleted) return;
+          try {
+            checkActive();
+            received += chunk.length;
+            if (asset.sizeBytes > 0 && received > asset.sizeBytes) {
+              throw Exception('更新包大小与发布信息不符');
+            }
+            file.add(chunk);
+            hash.add(chunk);
+            onProgress?.call(
+              UpdateDownloadProgress(
+                receivedBytes: received,
+                totalBytes: total,
+              ),
+            );
+          } catch (e, st) {
+            fail(e, st);
+          }
+        },
+        onError: fail,
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+        cancelOnError: true,
+      );
+      await guarded(done.future);
+      checkActive();
+      await file.flush();
+      await file.close();
+      sink = null;
+      hash.close();
+      final actual = (await digest.future).toString().toLowerCase();
+      if (received == 0 ||
+          (asset.sizeBytes > 0 && received != asset.sizeBytes) ||
+          (streamed.contentLength != null &&
+              received != streamed.contentLength)) {
+        throw Exception('更新包大小与发布信息不符');
+      }
+      final expected = (expectedSha256 ?? asset.sha256FromDigest)
+          ?.trim()
+          .toLowerCase();
+      if (expected != null && expected.isNotEmpty && expected != actual) {
+        throw Exception('安装包 SHA-256 校验失败，已自动删除损坏文件');
+      }
+      checkActive();
+      final result = await partFile.rename(finalFile.path);
+      if (stopped.isCompleted ||
+          effectiveToken.remainingTimeout == Duration.zero) {
+        await result.delete();
+        checkActive();
+      }
+      return result;
+    } catch (_) {
+      final expired = stopped.isCompleted;
+      stop();
+      unawaited(subscription?.cancel().catchError((Object _) {}));
       try {
-        if (await partFile.exists()) await partFile.delete();
+        await sink?.close();
       } catch (_) {}
-      throw Exception('安装包 SHA-256 校验失败，已自动删除损坏文件');
+      if (await partFile.exists()) await partFile.delete();
+      effectiveToken.throwIfCancelled();
+      if (expired) throw TimeoutException('更新包下载超时');
+      rethrow;
+    } finally {
+      timer.cancel();
+      effectiveToken.removeOnCancel(stop);
     }
-
-    if (await finalFile.exists()) {
-      await finalFile.delete();
-    }
-    return partFile.rename(finalFile.path);
   }
 
   /// Launches the OS installer for a downloaded update package.
@@ -920,13 +966,16 @@ class AppUpdateService {
       if (lower.endsWith('.exe') ||
           lower.endsWith('.msi') ||
           lower.endsWith('.msix')) {
-        await Process.start(filePath, const [], mode: ProcessStartMode.detached);
-      } else {
         await Process.start(
-          'explorer.exe',
-          ['/select,', filePath],
+          filePath,
+          const [],
           mode: ProcessStartMode.detached,
         );
+      } else {
+        await Process.start('explorer.exe', [
+          '/select,',
+          filePath,
+        ], mode: ProcessStartMode.detached);
       }
       return UpdateInstallOutcome.openedFile;
     }

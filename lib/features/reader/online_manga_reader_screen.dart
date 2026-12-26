@@ -681,6 +681,9 @@ class _OnlineMangaReaderScreenState
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(sourceSessionRevisionsProvider.select(
+      (revisions) => revisions[_source?.id ?? widget.book.sourceId],
+    ));
     final (
       paperPresetId,
       comicLayout,

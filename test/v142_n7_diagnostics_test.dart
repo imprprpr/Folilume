@@ -392,7 +392,7 @@ void main() {
           expect(cleanText, isNot(contains(secret)));
           expect(exportedLog, isNot(contains(secret)));
         }
-        expect(cleanUrl, 'https://private.example.test/opds?[已脱敏]');
+        expect(cleanUrl, 'https://private.example.test');
         expect(exportedLog, contains('[已脱敏]'));
       },
     );

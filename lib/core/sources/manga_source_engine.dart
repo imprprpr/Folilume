@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -291,6 +292,7 @@ class MangaSourceEngine {
       'priority': priority.name,
       'timeoutMs': effectiveToken.remainingTimeoutMs(
         fallbackMs: defaultTimeoutMs,
+        minMs: 1,
       ),
     };
 
@@ -310,6 +312,7 @@ class MangaSourceEngine {
           reason: e.message ?? effectiveToken.cancelReason,
         );
       }
+      if (e.code == 'TIMEOUT') throw TimeoutException(e.message);
       throw Exception(e.message ?? e.code);
     } finally {
       effectiveToken.removeOnCancel(onCancel);

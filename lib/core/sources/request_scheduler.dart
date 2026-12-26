@@ -8,10 +8,7 @@ import 'package:flutter/foundation.dart';
 /// (e.g. switching sources, starting a newer search, or leaving a page).
 /// UI layers treat this silently rather than displaying a network error.
 class RequestCancelledException implements Exception {
-  const RequestCancelledException({
-    required this.taskId,
-    this.reason = '已取消',
-  });
+  const RequestCancelledException({required this.taskId, this.reason = '已取消'});
 
   final String taskId;
   final String reason;
@@ -301,7 +298,8 @@ class SourceRequestScheduler {
     if (attemptIndex >= maxRetries) return null;
     if (token != null && token.isCancelled) return null;
 
-    var delay = retryAfter ??
+    var delay =
+        retryAfter ??
         Duration(
           milliseconds:
               baseBackoff.inMilliseconds * (1 << attemptIndex.clamp(0, 4)),
@@ -351,6 +349,11 @@ class SourceRequestScheduler {
         if (earliest != null && earliest.isAfter(now)) {
           final wait = earliest.difference(now);
           if (token != null) {
+            final budget = token.remainingTimeout;
+            if (budget != null && budget <= wait) {
+              await token.sleep(budget);
+              throw TimeoutException('请求限速等待超时');
+            }
             await token.sleep(wait);
           } else {
             await Future<void>.delayed(wait);
@@ -372,8 +375,9 @@ class SourceRequestScheduler {
     }
   }
 
-  int _perSourceLimit(bool rateLimited) =>
-      rateLimited ? rateLimitedPerSourceMaxConcurrency : perSourceMaxConcurrency;
+  int _perSourceLimit(bool rateLimited) => rateLimited
+      ? rateLimitedPerSourceMaxConcurrency
+      : perSourceMaxConcurrency;
 
   bool _canStart(String sourceId, RequestPriority priority, bool rateLimited) {
     if (_activeGlobal >= globalMaxConcurrency) return false;
@@ -402,8 +406,7 @@ class SourceRequestScheduler {
     required RequestToken? token,
   }) async {
     token?.throwIfCancelled();
-    if (_canStart(sourceId, priority, rateLimited) &&
-        (priority == RequestPriority.interactive || _interactiveQueue.isEmpty)) {
+    if (_canStart(sourceId, priority, rateLimited)) {
       _markActive(sourceId, priority);
       _lastQueueWaitMs = 0;
       return;
@@ -443,12 +446,22 @@ class SourceRequestScheduler {
       token.addOnCancel(onCancel);
     }
 
+    final remaining = token?.remainingTimeout;
+    final timer = remaining == null
+        ? null
+        : Timer(remaining, () {
+            if (targetQueue.remove(entry) && !completer.isCompleted) {
+              completer.completeError(TimeoutException('请求排队超时'));
+              _drainQueues();
+            }
+          });
     try {
       await completer.future;
       _lastQueueWaitMs = DateTime.now()
           .difference(entry.enqueuedAt)
           .inMilliseconds;
     } finally {
+      timer?.cancel();
       if (token != null && entry.cancelHook != null) {
         token.removeOnCancel(entry.cancelHook!);
       }
@@ -474,9 +487,7 @@ class SourceRequestScheduler {
     _drainSingleQueue(_interactiveQueue);
     // 2. Then wake eligible background tasks in fair order (skipping entries
     //    whose source is currently saturated so a slow source never blocks others).
-    if (_interactiveQueue.isEmpty) {
-      _drainSingleQueue(_backgroundQueue);
-    }
+    _drainSingleQueue(_backgroundQueue);
   }
 
   void _drainSingleQueue(Queue<_QueuedEntry<dynamic>> queue) {
@@ -495,6 +506,10 @@ class SourceRequestScheduler {
             ),
           );
         }
+        continue;
+      }
+      if (token?.remainingTimeout == Duration.zero) {
+        entry.grantCompleter.completeError(TimeoutException('请求排队超时'));
         continue;
       }
       if (_canStart(entry.sourceId, entry.priority, entry.rateLimited)) {

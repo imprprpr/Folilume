@@ -837,6 +837,7 @@ class _ReflowableReaderScreenState
               topPad: topPad,
               bottomPad: bottomPad,
               horizontalPad: hPad,
+              usableWidth: usableW,
               usableHeight: usableH,
             );
           },
@@ -911,6 +912,7 @@ class _SingleBookPageView extends StatelessWidget {
     required this.topPad,
     required this.bottomPad,
     required this.horizontalPad,
+    required this.usableWidth,
     required this.usableHeight,
   });
 
@@ -924,6 +926,7 @@ class _SingleBookPageView extends StatelessWidget {
   final double topPad;
   final double bottomPad;
   final double horizontalPad;
+  final double usableWidth;
   final double usableHeight;
 
   @override
@@ -975,7 +978,7 @@ class _SingleBookPageView extends StatelessWidget {
                       child: _IllustrationPlateWidget(
                         block: page.blocks.first,
                         paper: paper,
-                        maxHeight: (usableHeight * 0.90).clamp(220.0, 960.0),
+                        maxHeight: (usableHeight * 0.90).clamp(1.0, 960.0),
                         isDedicatedPlate: true,
                         isPaginated: true,
                       ),
@@ -1121,12 +1124,8 @@ class _SingleBookPageView extends StatelessWidget {
         return _SceneDividerWidget(paper: paper, verticalPadding: 10);
       case ContentBlockType.image:
         if (b.imageBytes == null) return const SizedBox.shrink();
-        final double maxH = b.isSmallOrnament
-            ? 128.0
-            : (usableHeight * (b.isWideSpread ? 0.54 : 0.60)).clamp(
-                160.0,
-                520.0,
-              );
+        final maxH = ChapterPaginator.inlineHeight(b,
+          usableWidth, usableHeight);
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 10),
           child: _IllustrationPlateWidget(
@@ -1604,8 +1603,8 @@ class _IllustrationPlateWidget extends StatelessWidget {
     final caption = block.caption;
     final hasCaption = caption != null && caption.isNotEmpty;
     final showZoomBadge = !block.isSmallOrnament;
-    final captionReserve = hasCaption ? 34.0 : 0.0;
-    final effectiveImageMaxH = (maxHeight - captionReserve).clamp(80.0, 960.0);
+    final captionReserve = hasCaption ? 44.0 : 0.0;
+    final effectiveImageMaxH = (maxHeight - captionReserve).clamp(1.0, 960.0);
 
     final ratio = block.aspectRatio;
     final baseImage = Image.memory(

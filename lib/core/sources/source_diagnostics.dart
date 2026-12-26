@@ -157,8 +157,7 @@ class DiagnosticSanitizer {
     caseSensitive: false,
   );
 
-  /// Returns `scheme://host[:port]/path` (and `?[已脱敏]` if any query existed),
-  /// stripping userinfo (`user:pass@`), query strings, and fragments.
+  /// Discard paths too, since some services put session tokens in them.
   static String sanitizeUrl(String rawUrl) {
     final trimmed = rawUrl.trim();
     if (trimmed.isEmpty) return '(空地址)';
@@ -172,9 +171,8 @@ class DiagnosticSanitizer {
                 (uri.scheme == 'https' && uri.port == 443))
         ? ':${uri.port}'
         : '';
-    final path = uri.path.isEmpty ? '/' : uri.path;
-    final hasQuery = uri.hasQuery && uri.query.isNotEmpty;
-    return '${uri.scheme}://${uri.host}$portSuffix$path${hasQuery ? '?[已脱敏]' : ''}';
+    final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+    return '${uri.scheme}://$host$portSuffix';
   }
 
   /// Redacts all secrets, credentials, cookies, search queries, and URL query
@@ -313,7 +311,9 @@ class SourceDiagnosticsService {
       totalSw.stop();
       return SourceDiagnosticReport(
         sourceId: source.id,
-        sourceName: source.name,
+        sourceName: DiagnosticSanitizer.sanitizeText(
+          source.name, source: source, probeQuery: probeQuery,
+        ),
         sourceTypeLabel: source.type.label,
         sanitizedBaseUrl: sanitizedBase,
         platformSummary: platformSummary,
@@ -323,7 +323,17 @@ class SourceDiagnosticsService {
         totalDurationMs: totalSw.elapsedMilliseconds,
         itemCount: itemCount,
         httpStatusCode: httpStatusCode,
-        steps: List<DiagnosticStepResult>.unmodifiable(steps),
+        steps: List<DiagnosticStepResult>.unmodifiable(steps.map((step) =>
+          DiagnosticStepResult(
+            stage: step.stage,
+            passed: step.passed,
+            skipped: step.skipped,
+            durationMs: step.durationMs,
+            summary: DiagnosticSanitizer.sanitizeText(
+              step.summary, source: source, probeQuery: probeQuery,
+            ),
+          ),
+        )),
         summary: DiagnosticSanitizer.sanitizeText(
           summary,
           source: source,

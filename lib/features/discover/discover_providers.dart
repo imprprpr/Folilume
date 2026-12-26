@@ -14,7 +14,9 @@ import '../../core/sources/source_diagnostics.dart';
 import '../library/library_providers.dart';
 
 final sourceCookieStoreProvider = Provider<SourceCookieStore>(
-  (ref) => SourceCookieStore(),
+  (ref) => SourceCookieStore(onSessionChanged: (id) {
+    if (ref.mounted) ref.read(sourceSessionRevisionsProvider.notifier).bump(id);
+  }),
 );
 
 final sourceRequestSchedulerProvider = Provider<SourceRequestScheduler>(

@@ -13,7 +13,7 @@ import 'image_request_headers.dart';
 ///   sharing the same URL;
 /// - Refreshing or clearing a source's session immediately bypasses stale
 ///   cached images and expired credentials;
-/// - Prefetch, swipe, and bookshelf views with the same `(url, cacheScope)`
+/// - Prefetch, swipe, and bookshelf views with the same URL, scope and headers
 ///   still enjoy 100% cache hits.
 @immutable
 class ScopedNetworkImage extends ImageProvider<ScopedNetworkImage> {
@@ -30,7 +30,7 @@ class ScopedNetworkImage extends ImageProvider<ScopedNetworkImage> {
   }) => ScopedNetworkImage(
     resolved.url,
     scale: scale,
-    headers: resolved.headers.isEmpty ? null : resolved.headers,
+    headers: resolved.headers.isEmpty ? null : Map.unmodifiable(resolved.headers),
     cacheScope: resolved.cacheScope,
   );
 
@@ -63,11 +63,19 @@ class ScopedNetworkImage extends ImageProvider<ScopedNetworkImage> {
     return other is ScopedNetworkImage &&
         other.url == url &&
         other.scale == scale &&
-        other.cacheScope == cacheScope;
+        other.cacheScope == cacheScope &&
+        mapEquals(other.headers, headers);
   }
 
   @override
-  int get hashCode => Object.hash(url, scale, cacheScope);
+  int get hashCode => Object.hash(
+    url,
+    scale,
+    cacheScope,
+    Object.hashAllUnordered(
+      headers?.entries.map((e) => Object.hash(e.key, e.value)) ?? const <int>[],
+    ),
+  );
 
   @override
   String toString() =>

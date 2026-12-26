@@ -31,6 +31,36 @@ class MangaWebEngineCancelSchedulerTest {
     private val notFoundHits = AtomicInteger(0)
     private val post503Hits = AtomicInteger(0)
 
+    @Test
+    fun blockedSourceAllowsOtherBackgroundWorkAndExpiresOnce() {
+        val scheduler = SourceTaskScheduler(perSourceMaxConcurrency = 1)
+        val gate = CountDownLatch(1)
+        val otherDone = CountDownLatch(1)
+        val expired = CountDownLatch(1)
+        val replies = AtomicInteger()
+        try {
+            scheduler.submit(EngineTaskControl("first", sourceId = "a"), false,
+                { gate.await(5, TimeUnit.SECONDS) }, {}, { _, _, _ -> })
+            scheduler.submit(EngineTaskControl("waiting", sourceId = "a",
+                priority = EnginePriority.INTERACTIVE, timeoutMs = 750), false,
+                { error("must not run") }, { replies.incrementAndGet() },
+                { code, _, _ ->
+                    replies.incrementAndGet()
+                    if (code == "TIMEOUT") expired.countDown()
+                })
+            scheduler.submit(EngineTaskControl("other", sourceId = "b"), false,
+                { true }, { otherDone.countDown() }, { _, _, _ -> })
+            assertTrue(otherDone.await(500, TimeUnit.MILLISECONDS))
+            assertTrue(expired.await(2, TimeUnit.SECONDS))
+            assertEquals(0, scheduler.stats().queuedCount)
+            scheduler.cancelTask("waiting")
+            assertEquals(1, replies.get())
+        } finally {
+            gate.countDown()
+            scheduler.shutdown()
+        }
+    }
+
     @Before
     fun setUp() {
         engine = MangaWebEngine()

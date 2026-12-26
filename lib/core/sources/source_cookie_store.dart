@@ -38,8 +38,7 @@ class StoredCookie {
   /// so a stale manual cookie with the same name is not silently re-sent.
   final bool deleted;
 
-  bool isExpired(DateTime now) =>
-      expiresAt != null && !expiresAt!.isAfter(now);
+  bool isExpired(DateTime now) => expiresAt != null && !expiresAt!.isAfter(now);
 
   bool matches(Uri uri, {DateTime? now}) {
     if (deleted) return false;
@@ -77,9 +76,10 @@ class StoredCookie {
 /// - Enforces domain, hostOnly, path, scheme (`Secure`), and expiration/logout
 ///   so cross-domain requests and redirects never leak unrelated credentials.
 class SourceCookieStore {
-  SourceCookieStore({DateTime Function()? clock})
+  SourceCookieStore({DateTime Function()? clock, this.onSessionChanged})
     : _clock = clock ?? DateTime.now;
 
+  final void Function(String sourceId)? onSessionChanged;
   final DateTime Function() _clock;
   final Map<String, List<StoredCookie>> _runtimeBySource =
       <String, List<StoredCookie>>{};
@@ -278,6 +278,18 @@ class SourceCookieStore {
       cookie.sourceId,
       () => <StoredCookie>[],
     );
+    final unchanged = list.any(
+      (c) =>
+          c.name == cookie.name &&
+          c.domain == cookie.domain &&
+          c.path == cookie.path &&
+          c.hostOnly == cookie.hostOnly &&
+          c.secure == cookie.secure &&
+          c.value == cookie.value &&
+          c.deleted == cookie.deleted &&
+          !c.isExpired(now) &&
+          !cookie.isExpired(now),
+    );
     list.removeWhere(
       (c) =>
           c.name == cookie.name &&
@@ -301,6 +313,7 @@ class SourceCookieStore {
     } else {
       list.add(cookie);
     }
+    if (!unchanged) onSessionChanged?.call(cookie.sourceId);
   }
 
   static StoredCookie? _parseSetCookie({
