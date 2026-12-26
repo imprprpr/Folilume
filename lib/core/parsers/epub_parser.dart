@@ -1,15 +1,242 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 import 'book_content.dart';
 
+/// Lazy EPUB file handle backed by [InputFileStream] + ZIP central directory.
+/// Only reads OPF/TOC upfront; chapter XHTML and embedded images are read on demand.
+class EpubLazyHandle {
+  EpubLazyHandle._(
+    this._inputStream,
+    this._fileMap,
+    this._spine, {
+    required this.title,
+    required this.author,
+  });
+
+  final String title;
+  final String author;
+  final InputFileStream _inputStream;
+  final Map<String, ArchiveFile> _fileMap;
+  final List<({String path, String title})> _spine;
+  bool _closed = false;
+
+  int get chapterCount => _spine.length;
+  List<String> get chapterTitles =>
+      _spine.map((e) => e.title).toList(growable: false);
+  String chapterResourcePath(int index) => _spine[index].path;
+
+  BookChapter loadChapter(int index) {
+    if (_closed) {
+      throw StateError('EPUB 文件句柄已关闭');
+    }
+    if (index < 0 || index >= _spine.length) {
+      throw RangeError.index(index, _spine, 'index');
+    }
+    final spec = _spine[index];
+    final entry = _fileMap[spec.path.toLowerCase()];
+    if (entry == null) {
+      return BookChapter(
+        index: index,
+        title: spec.title,
+        blocks: const [
+          ContentBlock(type: ContentBlockType.paragraph, text: '该章节内容缺失。'),
+        ],
+      );
+    }
+    final htmlText = EpubParser._decodeText(entry.content);
+    final doc = html_parser.parse(htmlText);
+    final chapterDir = p.posix.dirname(spec.path);
+    final blocks = EpubParser._extractBlocks(doc.body, chapterDir, _fileMap);
+    if (blocks.isEmpty) {
+      return BookChapter(
+        index: index,
+        title: spec.title,
+        blocks: const [
+          ContentBlock(type: ContentBlockType.paragraph, text: ''),
+        ],
+      );
+    }
+    final isImageOnly = blocks.every((b) => b.type == ContentBlockType.image);
+    final normalizedBlocks = isImageOnly
+        ? blocks
+              .map(
+                (b) => b.imageBytes != null
+                    ? ContentBlock(
+                        type: ContentBlockType.image,
+                        imageBytes: b.imageBytes,
+                        imageWidth: b.imageWidth,
+                        imageHeight: b.imageHeight,
+                        caption: b.caption,
+                        isFullPageIllustration: true,
+                      )
+                    : b,
+              )
+              .toList()
+        : blocks;
+    var title = spec.title;
+    if (title.isEmpty || title.startsWith('第 ')) {
+      for (final b in normalizedBlocks) {
+        if (b.type == ContentBlockType.heading1 ||
+            b.type == ContentBlockType.heading2) {
+          final candidate = b.text.trim();
+          if (candidate.isNotEmpty) {
+            title = candidate;
+            break;
+          }
+        }
+      }
+    }
+    return BookChapter(index: index, title: title, blocks: normalizedBlocks);
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _inputStream.close();
+  }
+}
+
 /// Pure-Dart EPUB 2 & EPUB 3 parser with metadata, cover, TOC, and XHTML chapter rendering.
 class EpubParser {
   const EpubParser._();
+
+  /// Extracts EPUB metadata and cover by reading only the ZIP central directory,
+  /// OPF manifest, and cover asset without loading chapter XHTML or illustrations.
+  static Future<ParsedMetadata> extractMetadataFromFile(
+    String filePath, {
+    required String fallbackTitle,
+  }) async {
+    if (!await File(filePath).exists()) {
+      return ParsedMetadata(title: fallbackTitle, author: '未知作者');
+    }
+    final input = InputFileStream(filePath);
+    try {
+      final archive = ZipDecoder().decodeStream(input);
+      final fileMap = _buildFileMap(archive);
+      final opfPath = _locateOpfPath(fileMap);
+      if (opfPath == null) {
+        return ParsedMetadata(title: fallbackTitle, author: '未知作者');
+      }
+      final opfEntry = fileMap[opfPath.toLowerCase()];
+      if (opfEntry == null) {
+        return ParsedMetadata(title: fallbackTitle, author: '未知作者');
+      }
+      final opfXml = XmlDocument.parse(_decodeText(opfEntry.content));
+      final opfDir = p.posix.dirname(opfPath);
+      final title = _firstTextByLocalName(opfXml, 'title') ?? fallbackTitle;
+      final author = _firstTextByLocalName(opfXml, 'creator') ?? '未知作者';
+      final cover = _extractCover(opfXml, opfDir, fileMap);
+      return ParsedMetadata(
+        title: title.trim().isEmpty ? fallbackTitle : title.trim(),
+        author: author.trim().isEmpty ? '未知作者' : author.trim(),
+        coverBytes: cover?.$1,
+        coverExtension: cover?.$2 ?? 'jpg',
+      );
+    } catch (_) {
+      return ParsedMetadata(title: fallbackTitle, author: '未知作者');
+    } finally {
+      await input.close();
+    }
+  }
+
+  /// Opens an EPUB file lazily via [InputFileStream]. Only parses container,
+  /// OPF manifest, and TOC labels upfront; individual chapters are loaded on demand.
+  static Future<EpubLazyHandle> openLazyFile(
+    String filePath, {
+    required String fallbackTitle,
+  }) async {
+    final input = InputFileStream(filePath);
+    try {
+      final archive = ZipDecoder().decodeStream(input);
+      final fileMap = _buildFileMap(archive);
+      final opfPath = _locateOpfPath(fileMap);
+      if (opfPath == null) {
+        throw const FormatException('无法在 EPUB 中定位 OPF 清单文件');
+      }
+      final opfEntry = fileMap[opfPath.toLowerCase()];
+      if (opfEntry == null) {
+        throw const FormatException('OPF 清单文件缺失');
+      }
+      final opfXml = XmlDocument.parse(_decodeText(opfEntry.content));
+      final opfDir = p.posix.dirname(opfPath);
+      final title = (_firstTextByLocalName(opfXml, 'title') ?? fallbackTitle)
+          .trim();
+      final author = (_firstTextByLocalName(opfXml, 'creator') ?? '未知作者')
+          .trim();
+
+      final manifest = <String, _ManifestItem>{};
+      for (final item in opfXml.descendants.whereType<XmlElement>()) {
+        if (item.name.local != 'item') continue;
+        final id = item.getAttribute('id');
+        final href = item.getAttribute('href');
+        if (id == null || href == null) continue;
+        manifest[id] = _ManifestItem(
+          id: id,
+          href: Uri.decodeFull(href),
+          mediaType: item.getAttribute('media-type') ?? '',
+          properties: item.getAttribute('properties') ?? '',
+        );
+      }
+
+      final tocLabels = _parseTocLabels(manifest, opfDir, fileMap);
+      final spineHrefs = <String>[];
+      for (final ref in opfXml.descendants.whereType<XmlElement>()) {
+        if (ref.name.local != 'itemref') continue;
+        final idref = ref.getAttribute('idref');
+        if (idref == null) continue;
+        final item = manifest[idref];
+        if (item == null) continue;
+        final resolved = _resolveZipPath(opfDir, item.href);
+        if (fileMap.containsKey(resolved.toLowerCase())) {
+          spineHrefs.add(resolved);
+        }
+      }
+      if (spineHrefs.isEmpty) {
+        for (final file in archive.files) {
+          if (!file.isFile) continue;
+          final lower = file.name.toLowerCase();
+          if (lower.endsWith('.xhtml') ||
+              lower.endsWith('.html') ||
+              lower.endsWith('.htm')) {
+            spineHrefs.add(file.name);
+          }
+        }
+        spineHrefs.sort();
+      }
+      if (spineHrefs.isEmpty) {
+        throw const FormatException('该 EPUB 文件未解析到可显示的章节');
+      }
+
+      final spine = <({String path, String title})>[];
+      for (var i = 0; i < spineHrefs.length; i++) {
+        final path = spineHrefs[i];
+        final tocTitle = tocLabels[path.toLowerCase()]?.trim();
+        spine.add((
+          path: path,
+          title: (tocTitle != null && tocTitle.isNotEmpty)
+              ? tocTitle
+              : '第 ${i + 1} 节',
+        ));
+      }
+
+      return EpubLazyHandle._(
+        input,
+        fileMap,
+        spine,
+        title: title.isEmpty ? fallbackTitle : title,
+        author: author.isEmpty ? '未知作者' : author,
+      );
+    } catch (_) {
+      await input.close();
+      rethrow;
+    }
+  }
 
   static ParsedMetadata extractMetadata(
     Uint8List bytes, {

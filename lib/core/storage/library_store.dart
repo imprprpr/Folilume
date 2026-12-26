@@ -1,5 +1,6 @@
 import 'safe_index.dart';
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -18,63 +19,72 @@ import '../parsers/epub_parser.dart';
 import '../parsers/mobi_azw_parser.dart';
 import '../parsers/txt_fb2_parser.dart';
 
-/// Runs heavy SHA-256 hashing + archive metadata extraction in a background
-/// isolate so importing large EPUB/CBZ/MOBI/DOCX files never janks the UI thread.
-({String hash, ParsedMetadata meta}) _extractImportMetadataTask(
+/// Cooperative cancellation token for streaming file imports.
+class ImportCancelToken {
+  bool _cancelled = false;
+  bool get isCancelled => _cancelled;
+  void cancel() => _cancelled = true;
+}
+
+class ImportCancelledException implements Exception {
+  const ImportCancelledException();
+  @override
+  String toString() => '导入已取消';
+}
+
+/// Runs archive/document metadata extraction in a background isolate.
+ParsedMetadata _extractMetadataOnlyTask(
   ({Uint8List bytes, BookFormat format, String fallbackTitle}) args,
 ) {
-  final hash = sha256.convert(args.bytes).toString();
-  final ParsedMetadata meta;
   switch (args.format) {
     case BookFormat.epub:
-      meta = EpubParser.extractMetadata(
+      return EpubParser.extractMetadata(
         args.bytes,
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.mobi:
-      meta = MobiAzwParser.extractMetadata(
+      return MobiAzwParser.extractMetadata(
         args.bytes,
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.docx:
-      meta = DocxParser.extractMetadata(
+      return DocxParser.extractMetadata(
         args.bytes,
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.html:
-      meta = HtmlNovelParser.extractMetadata(
+      return HtmlNovelParser.extractMetadata(
         args.bytes,
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.markdown:
-      meta = MarkdownParser.extractMetadata(
+      return MarkdownParser.extractMetadata(
         args.bytes,
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.rtf:
-      meta = ParsedMetadata(title: args.fallbackTitle, author: 'RTF 文档');
+      return ParsedMetadata(title: args.fallbackTitle, author: 'RTF 文档');
     case BookFormat.fb2:
-      meta = Fb2Parser.extractMetadata(
+      return Fb2Parser.extractMetadata(
         unwrapFb2Bytes(args.bytes),
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.pdf:
-      meta = ParsedMetadata(title: args.fallbackTitle, author: 'PDF 文档');
+      return ParsedMetadata(title: args.fallbackTitle, author: 'PDF 文档');
     case BookFormat.txt:
-      meta = ParsedMetadata(title: args.fallbackTitle, author: '本地文本');
+      return ParsedMetadata(title: args.fallbackTitle, author: '本地文本');
     case BookFormat.cbz:
     case BookFormat.cbt:
     case BookFormat.cbr:
     case BookFormat.cb7:
     case BookFormat.animatedMedia:
-      meta = ComicArchiveBook.extractMetadata(
+      return ComicArchiveBook.extractMetadata(
         args.bytes,
         fallbackTitle: args.fallbackTitle,
       );
     case BookFormat.onlineManga:
-      meta = ParsedMetadata(title: args.fallbackTitle, author: '在线漫画');
+      return ParsedMetadata(title: args.fallbackTitle, author: '在线漫画');
   }
-  return (hash: hash, meta: meta);
 }
 
 /// Local-first FileVault + JSON metadata index + SharedPreferences reader settings & book sources.
@@ -85,6 +95,39 @@ class LibraryStore {
   late final _sources = SafeIndex<BookSource>(_sourcesFile, _parseSources);
   bool get recoveredBooks => _books.recovered;
   bool get recoveredSources => _sources.recovered;
+
+  /// Number of times full metadata extraction was actually invoked (used in P2
+  /// regression tests to verify duplicate files skip parsing).
+  int metadataParseCount = 0;
+
+  /// Per-key lock to coalesce concurrent imports of the same path or hash.
+  final Map<String, Future<BookItem?>> _inFlightImports =
+      <String, Future<BookItem?>>{};
+
+  /// Computes SHA-256 of [file] via chunked streaming without loading the file
+  /// into memory.
+  static Future<String> computeFileSha256(
+    File file, {
+    ImportCancelToken? cancelToken,
+  }) async {
+    Digest? digest;
+    final output = ChunkedConversionSink<Digest>.withCallback((chunks) {
+      digest = chunks.single;
+    });
+    final input = sha256.startChunkedConversion(output);
+    await for (final chunk in file.openRead()) {
+      if (cancelToken != null && cancelToken.isCancelled) {
+        input.close();
+        throw const ImportCancelledException();
+      }
+      input.add(chunk);
+    }
+    input.close();
+    return digest!.toString();
+  }
+
+  /// Exposes the vault directory path for P5/P6 backup and storage management.
+  Future<Directory> vaultDirectory() => _vaultDir();
 
   static const _settingsKey = 'lumina_reader_settings_v1';
   static const _sourcesKey = 'lumina_book_sources_v2';
@@ -317,6 +360,75 @@ class LibraryStore {
     }
   }
 
+  Future<BookItem> _restoreDuplicateFromFile(
+    BookItem book,
+    File source, {
+    required String expectedHash,
+    ImportCancelToken? cancelToken,
+  }) async {
+    final path = book.filePath;
+    if (book.isOnlineManga || await File(path).exists()) return book;
+    final vault = await _vaultDir();
+    final books = Directory(p.join(vault.path, 'books'));
+    if (!p.equals(p.dirname(path), books.path) ||
+        p.basenameWithoutExtension(path) != book.id) {
+      throw const FormatException('书籍路径不属于当前书库');
+    }
+    await books.create(recursive: true);
+    await _copyVerifiedStream(
+      source,
+      path,
+      expectedHash: expectedHash,
+      cancelToken: cancelToken,
+    );
+    return book;
+  }
+
+  Future<int> _copyVerifiedStream(
+    File source,
+    String targetPath, {
+    required String expectedHash,
+    ImportCancelToken? cancelToken,
+  }) async {
+    final temp = await File(targetPath).parent.createTemp('.import-');
+    try {
+      final staged = File(p.join(temp.path, 'content'));
+      Digest? digest;
+      final outDigest = ChunkedConversionSink<Digest>.withCallback((chunks) {
+        digest = chunks.single;
+      });
+      final hashSink = sha256.startChunkedConversion(outDigest);
+      final sink = staged.openWrite();
+      var totalBytes = 0;
+      try {
+        await for (final chunk in source.openRead()) {
+          if (cancelToken != null && cancelToken.isCancelled) {
+            throw const ImportCancelledException();
+          }
+          hashSink.add(chunk);
+          sink.add(chunk);
+          totalBytes += chunk.length;
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+        hashSink.close();
+      }
+      if (cancelToken != null && cancelToken.isCancelled) {
+        throw const ImportCancelledException();
+      }
+      if (digest?.toString() != expectedHash) {
+        throw StateError('导入期间源文件发生变化或校验失败，已中止');
+      }
+      await staged.rename(targetPath);
+      return totalBytes;
+    } finally {
+      if (await temp.exists()) {
+        await temp.delete(recursive: true);
+      }
+    }
+  }
+
   Future<BookItem?> importBytes({
     required Uint8List bytes,
     required String filename,
@@ -327,27 +439,28 @@ class LibraryStore {
     bool favorite = false,
     List<String> collections = const [],
   }) async {
-    final ext = p.extension(filename).toLowerCase().replaceAll('.', '');
+    final ext = _extractCompositeExtension(filename);
     final format = BookFormat.fromFilename(filename);
     if (format == null) return null;
 
-    final fallbackTitle = overrideTitle?.trim().isNotEmpty == true
-        ? overrideTitle!.trim()
-        : _cleanTitleFromFilename(p.basenameWithoutExtension(filename));
-
-    final extracted = await compute(_extractImportMetadataTask, (
-      bytes: bytes,
-      format: format,
-      fallbackTitle: fallbackTitle,
-    ));
-    final hash = extracted.hash;
-    final meta = extracted.meta;
-
+    // Hash first so duplicate memory imports skip metadata parsing too.
+    final hash = sha256.convert(bytes).toString();
     final dup = existingBooks.cast<BookItem?>().firstWhere(
       (b) => b?.fileHash == hash,
       orElse: () => null,
     );
     if (dup != null) return _restoreDuplicate(dup, bytes);
+
+    final fallbackTitle = overrideTitle?.trim().isNotEmpty == true
+        ? overrideTitle!.trim()
+        : _cleanTitleFromFilename(_stripCompositeExtension(filename));
+
+    metadataParseCount++;
+    final meta = await compute(_extractMetadataOnlyTask, (
+      bytes: bytes,
+      format: format,
+      fallbackTitle: fallbackTitle,
+    ));
 
     final vault = await _vaultDir();
     final booksDir = Directory(p.join(vault.path, 'books'));
@@ -359,6 +472,167 @@ class LibraryStore {
     final storedBookPath = p.join(booksDir.path, '$id.$ext');
     await _writeMedia(storedBookPath, bytes);
 
+    return _finalizeBookItem(
+      id: id,
+      hash: hash,
+      format: format,
+      storedBookPath: storedBookPath,
+      fileSize: bytes.length,
+      meta: meta,
+      coversDir: coversDir,
+      overrideAuthor: overrideAuthor,
+      overrideCoverBytes: overrideCoverBytes,
+      favorite: favorite,
+      collections: collections,
+    );
+  }
+
+  Future<BookItem?> importFile(
+    String sourcePath,
+    List<BookItem> existingBooks,
+  ) => importFileStreamed(sourcePath, existingBooks);
+
+  Future<BookItem?> importFileStreamed(
+    String sourcePath,
+    List<BookItem> existingBooks, {
+    ImportCancelToken? cancelToken,
+  }) async {
+    final canonical = p.canonicalize(sourcePath);
+    final inFlight = _inFlightImports[canonical];
+    if (inFlight != null) {
+      return inFlight;
+    }
+
+    final future = _importFileInternal(
+      sourcePath,
+      existingBooks,
+      cancelToken: cancelToken,
+    );
+    _inFlightImports[canonical] = future;
+    try {
+      return await future;
+    } finally {
+      _inFlightImports.remove(canonical);
+    }
+  }
+
+  Future<BookItem?> _importFileInternal(
+    String sourcePath,
+    List<BookItem> existingBooks, {
+    ImportCancelToken? cancelToken,
+  }) async {
+    final source = File(sourcePath);
+    if (!await source.exists()) return null;
+
+    final filename = p.basename(sourcePath);
+    final format = BookFormat.fromFilename(filename);
+    if (format == null) return null;
+
+    // 1. Stream SHA-256 first — duplicate files never parse or copy.
+    final hash = await computeFileSha256(source, cancelToken: cancelToken);
+    final dup = existingBooks.cast<BookItem?>().firstWhere(
+      (b) => b?.fileHash == hash,
+      orElse: () => null,
+    );
+    if (dup != null) {
+      return _restoreDuplicateFromFile(
+        dup,
+        source,
+        expectedHash: hash,
+        cancelToken: cancelToken,
+      );
+    }
+
+    // 2. Stage copy via verified stream into vault/books/.import-* temp dir.
+    final vault = await _vaultDir();
+    final booksDir = Directory(p.join(vault.path, 'books'));
+    final coversDir = Directory(p.join(vault.path, 'covers'));
+    await booksDir.create(recursive: true);
+    await coversDir.create(recursive: true);
+
+    final ext = _extractCompositeExtension(filename);
+    final id = hash.substring(0, 16);
+    final storedBookPath = p.join(booksDir.path, '$id.$ext');
+
+    final tempDir = await booksDir.createTemp('.import-');
+    try {
+      final stagedPath = p.join(tempDir.path, 'content.$ext');
+      final fileSize = await _copyVerifiedStream(
+        source,
+        stagedPath,
+        expectedHash: hash,
+        cancelToken: cancelToken,
+      );
+      if (cancelToken != null && cancelToken.isCancelled) {
+        throw const ImportCancelledException();
+      }
+
+      // 3. Extract metadata from staged verified file (streaming for EPUB/CBZ).
+      final fallbackTitle = _cleanTitleFromFilename(
+        _stripCompositeExtension(filename),
+      );
+      metadataParseCount++;
+      final ParsedMetadata meta;
+      if (format == BookFormat.epub) {
+        meta = await EpubParser.extractMetadataFromFile(
+          stagedPath,
+          fallbackTitle: fallbackTitle,
+        );
+      } else if (format == BookFormat.txt) {
+        meta = ParsedMetadata(title: fallbackTitle, author: '本地文本');
+      } else if (format == BookFormat.pdf) {
+        meta = ParsedMetadata(title: fallbackTitle, author: 'PDF 文档');
+      } else if (format == BookFormat.rtf) {
+        meta = ParsedMetadata(title: fallbackTitle, author: 'RTF 文档');
+      } else if (format == BookFormat.cbz) {
+        meta = await ComicArchiveBook.extractMetadataFromFile(
+          stagedPath,
+          fallbackTitle: fallbackTitle,
+        );
+      } else {
+        final bytes = await File(stagedPath).readAsBytes();
+        meta = await compute(_extractMetadataOnlyTask, (
+          bytes: bytes,
+          format: format,
+          fallbackTitle: fallbackTitle,
+        ));
+      }
+
+      if (cancelToken != null && cancelToken.isCancelled) {
+        throw const ImportCancelledException();
+      }
+
+      // 4. Commit staged file atomically only after metadata & checks succeed.
+      await File(stagedPath).rename(storedBookPath);
+      return await _finalizeBookItem(
+        id: id,
+        hash: hash,
+        format: format,
+        storedBookPath: storedBookPath,
+        fileSize: fileSize,
+        meta: meta,
+        coversDir: coversDir,
+      );
+    } finally {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    }
+  }
+
+  Future<BookItem> _finalizeBookItem({
+    required String id,
+    required String hash,
+    required BookFormat format,
+    required String storedBookPath,
+    required int fileSize,
+    required ParsedMetadata meta,
+    required Directory coversDir,
+    String? overrideAuthor,
+    Uint8List? overrideCoverBytes,
+    bool favorite = false,
+    List<String> collections = const [],
+  }) async {
     String? coverPath;
     final effectiveCover = meta.coverBytes ?? overrideCoverBytes;
     if (effectiveCover != null && effectiveCover.isNotEmpty) {
@@ -385,7 +659,7 @@ class LibraryStore {
       format: format,
       filePath: storedBookPath,
       coverPath: coverPath,
-      fileSize: bytes.length,
+      fileSize: fileSize,
       accentColorValue: _coverPalette[colorIndex],
       addedAt: DateTime.now(),
       isFavorite: favorite || collections.isNotEmpty,
@@ -393,20 +667,29 @@ class LibraryStore {
     );
   }
 
-  Future<BookItem?> importFile(
-    String sourcePath,
-    List<BookItem> existingBooks,
-  ) async {
-    final source = File(sourcePath);
-    if (!await source.exists()) return null;
+  static String _extractCompositeExtension(String filename) {
+    final lower = filename.toLowerCase();
+    const composite = [
+      'fb2.zip',
+      'tar.gz',
+      'tar.bz2',
+      'tar.xz',
+      'tar.zst',
+    ];
+    for (final ext in composite) {
+      if (lower.endsWith('.$ext')) return ext;
+    }
+    return p.extension(lower).replaceAll('.', '');
+  }
 
-    final filename = p.basename(sourcePath);
-    if (BookFormat.fromFilename(filename) == null) return null;
-    return importBytes(
-      bytes: await source.readAsBytes(),
-      filename: filename,
-      existingBooks: existingBooks,
-    );
+  static String _stripCompositeExtension(String filename) {
+    final ext = _extractCompositeExtension(filename);
+    if (ext.isEmpty) return filename;
+    final suffix = '.$ext';
+    if (filename.toLowerCase().endsWith(suffix)) {
+      return filename.substring(0, filename.length - suffix.length);
+    }
+    return p.basenameWithoutExtension(filename);
   }
 
   Future<void> deleteBookFiles(BookItem book) async {

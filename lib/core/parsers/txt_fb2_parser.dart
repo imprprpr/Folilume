@@ -94,6 +94,69 @@ class TxtParser {
     }
   }
 
+  /// Returns true if a normalized TXT line matches a chapter heading marker.
+  static bool isChapterHeading(String cleanedLine) =>
+      cleanedLine.length <= 48 && _chapterPattern.hasMatch(cleanedLine);
+
+  /// Parses a single chapter's raw lines into [ContentBlock]s using the exact
+  /// same rules as [parse].
+  static List<ContentBlock> parseChapterLines(
+    Iterable<String> rawLines, {
+    String? baseDirectory,
+    bool allowHeadingAtStart = true,
+  }) {
+    final blocks = <ContentBlock>[];
+    var isFirst = true;
+    for (final rawLine in rawLines) {
+      final line = NovelTextNormalizer.cleanParagraph(rawLine);
+      if (line.isEmpty) continue;
+
+      final mdImg = _mdImageLine.firstMatch(line);
+      if (mdImg != null) {
+        final imgBytes = resolveLocalOrDataImage(
+          mdImg.group(2)!,
+          baseDirectory: baseDirectory,
+        );
+        if (imgBytes != null) {
+          blocks.add(
+            ContentBlock.illustration(
+              bytes: imgBytes,
+              caption: mdImg.group(1),
+            ),
+          );
+          isFirst = false;
+          continue;
+        }
+      }
+      final bracketImg = _bracketImageLine.firstMatch(line);
+      if (bracketImg != null) {
+        final imgBytes = resolveLocalOrDataImage(
+          bracketImg.group(1)!,
+          baseDirectory: baseDirectory,
+        );
+        if (imgBytes != null) {
+          blocks.add(ContentBlock.illustration(bytes: imgBytes));
+          isFirst = false;
+          continue;
+        }
+      }
+
+      if (NovelTextNormalizer.isSceneBreak(line)) {
+        blocks.add(const ContentBlock(type: ContentBlockType.divider));
+        isFirst = false;
+        continue;
+      }
+
+      if (isFirst && allowHeadingAtStart && isChapterHeading(line)) {
+        blocks.add(ContentBlock(type: ContentBlockType.heading2, text: line));
+      } else {
+        blocks.add(ContentBlock(type: ContentBlockType.paragraph, text: line));
+      }
+      isFirst = false;
+    }
+    return blocks;
+  }
+
   static ParsedReflowableBook parse(
     Uint8List bytes, {
     required String fallbackTitle,

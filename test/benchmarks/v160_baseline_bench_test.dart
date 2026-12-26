@@ -32,7 +32,6 @@ void main() {
       try {
         final corpusDir = await Directory('${root.path}/corpus').create();
         final vaultDir = await Directory('${root.path}/vault').create();
-        final store = LibraryStore(directory: vaultDir);
 
         // 1. Build deterministic corpus
         final txtInfo = await V160SyntheticCorpus.generateLargeTxt(

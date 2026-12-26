@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -86,6 +86,47 @@ class ComicArchiveBook {
 
   static bool _isValidComicArchiveFile(ArchiveFile file) {
     return file.isFile && _isValidImagePath(file.name);
+  }
+
+  /// Streaming metadata extraction for CBZ/ZIP files using [InputFileStream]
+  /// so importing a 300 MB CBZ only reads the ZIP central directory and cover.
+  static Future<ParsedMetadata> extractMetadataFromFile(
+    String filePath, {
+    required String fallbackTitle,
+  }) async {
+    try {
+      final file = File(filePath);
+      if (!await file.exists()) {
+        return ParsedMetadata(title: fallbackTitle, author: '漫画合集');
+      }
+      final input = InputFileStream(filePath);
+      try {
+        final archive = ZipDecoder().decodeStream(input);
+        final images = archive.files.where(_isValidComicArchiveFile).toList()
+          ..sort((a, b) => naturalCompare(a.name, b.name));
+        final cover = images.isNotEmpty
+            ? Uint8List.fromList(images.first.content as List<int>)
+            : null;
+        final isAnim =
+            cover != null && MediaFormatUtils.isAnimatedImageBytes(cover);
+        final ext = cover != null
+            ? MediaFormatUtils.detectImageExtension(cover)
+            : 'jpg';
+        final author = images.length == 1 && isAnim
+            ? '动态画集 · ${ext.toUpperCase()}'
+            : '漫画合集 · ${images.length} 页';
+        return ParsedMetadata(
+          title: fallbackTitle,
+          author: author,
+          coverBytes: cover,
+          coverExtension: ext,
+        );
+      } finally {
+        await input.close();
+      }
+    } catch (_) {
+      return ParsedMetadata(title: fallbackTitle, author: '漫画合集');
+    }
   }
 
   static ParsedMetadata extractMetadata(

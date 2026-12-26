@@ -1,7 +1,6 @@
-import 'dart:io';
+import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,11 +8,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/parsers/book_content.dart';
-import '../../core/parsers/document_parsers.dart';
-import '../../core/parsers/epub_parser.dart';
+import '../../core/parsers/lazy_reflowable_book.dart';
 import '../../core/parsers/media_format_utils.dart';
-import '../../core/parsers/mobi_azw_parser.dart';
-import '../../core/parsers/txt_fb2_parser.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
@@ -22,55 +18,6 @@ import 'reader_session.dart';
 import 'text_position.dart';
 import 'widgets/reader_control_panel.dart';
 import 'widgets/realistic_page_turn_view.dart';
-
-Future<ParsedReflowableBook> _parseReflowableFileTask(
-  ({String path, BookFormat format, String fallbackTitle}) args,
-) async {
-  final file = File(args.path);
-  final bytes = await file.readAsBytes();
-  final baseDir = file.parent.path;
-  switch (args.format) {
-    case BookFormat.epub:
-      return EpubParser.parse(bytes, fallbackTitle: args.fallbackTitle);
-    case BookFormat.mobi:
-      return MobiAzwParser.parse(bytes, fallbackTitle: args.fallbackTitle);
-    case BookFormat.docx:
-      return DocxParser.parse(bytes, fallbackTitle: args.fallbackTitle);
-    case BookFormat.html:
-      return HtmlNovelParser.parse(
-        bytes,
-        fallbackTitle: args.fallbackTitle,
-        baseDirectory: baseDir,
-      );
-    case BookFormat.markdown:
-      return MarkdownParser.parse(
-        bytes,
-        fallbackTitle: args.fallbackTitle,
-        baseDirectory: baseDir,
-      );
-    case BookFormat.rtf:
-      return RtfParser.parse(bytes, fallbackTitle: args.fallbackTitle);
-    case BookFormat.txt:
-      return TxtParser.parse(
-        bytes,
-        fallbackTitle: args.fallbackTitle,
-        baseDirectory: baseDir,
-      );
-    case BookFormat.fb2:
-      return Fb2Parser.parse(
-        unwrapFb2Bytes(bytes),
-        fallbackTitle: args.fallbackTitle,
-      );
-    case BookFormat.pdf:
-    case BookFormat.cbz:
-    case BookFormat.cbt:
-    case BookFormat.cbr:
-    case BookFormat.cb7:
-    case BookFormat.animatedMedia:
-    case BookFormat.onlineManga:
-      throw UnsupportedError('非流式格式');
-  }
-}
 
 /// Unified immersive reader for EPUB 2/3, TXT (auto UTF-8/GBK), and FB2 books.
 /// Supports 3 reading modes: Realistic Paper Curl, Smooth Slide, and Vertical Scroll.
@@ -115,7 +62,7 @@ class _ReflowableReaderScreenState
   double? _legacyFraction;
 
   ReadingLocation _at(int block, int offset) => _index.anchor(
-    _parsed!.chapters[_chapterIndex],
+    _activeChapter!,
     widget.book.fileHash,
     _keys[_chapterIndex],
     block,
@@ -123,7 +70,7 @@ class _ReflowableReaderScreenState
   );
 
   void _rememberPage() {
-    if (_cachedPages.isEmpty) return;
+    if (_cachedPages.isEmpty || _activeChapter == null) return;
     final ranges = _cachedPages[_pageIndexInChapter].ranges;
     _anchor = ranges.isEmpty
         ? null
@@ -131,8 +78,10 @@ class _ReflowableReaderScreenState
   }
 
   void _readScroll() {
+    final chapter = _activeChapter;
+    if (chapter == null) return;
     final pos = _scrollIndex.first(
-      _parsed!.chapters[_chapterIndex],
+      chapter,
       _top,
       prefer: _anchor?.block,
     );
@@ -191,15 +140,15 @@ class _ReflowableReaderScreenState
   }
 
   void _rememberSelection(String? text) {
-    if (text == null || text.trim().isEmpty) {
+    final chapter = _activeChapter;
+    if (chapter == null || text == null || text.trim().isEmpty) {
       return;
     }
     for (final i in _scrollIndex.selected.keys.toList()..sort()) {
       _selection = text;
       _selectedAnchor = _at(
         i,
-        _scrollIndex.selected[i]! -
-            _scrollIndex.indent(_parsed!.chapters[_chapterIndex].blocks[i]),
+        _scrollIndex.selected[i]! - _scrollIndex.indent(chapter.blocks[i]),
       );
       break;
     }
@@ -208,7 +157,9 @@ class _ReflowableReaderScreenState
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _pageTurnKey = GlobalKey<RealisticPageTurnViewState>();
 
-  ParsedReflowableBook? _parsed;
+  LazyReflowableBook? _book;
+  BookChapter? _activeChapter;
+  int _chapterLoadGen = 0;
   String? _error;
   int _chapterIndex = 0;
   int _pageIndexInChapter = 0;
@@ -253,6 +204,8 @@ class _ReflowableReaderScreenState
 
   @override
   void dispose() {
+    _chapterLoadGen++;
+    unawaited(_book?.close());
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     BrightnessService.instance.resetReaderBrightness();
@@ -267,7 +220,7 @@ class _ReflowableReaderScreenState
   }
 
   void _onScroll() {
-    if (_restoring || _scrollLayout == null || _parsed == null) return;
+    if (_restoring || _scrollLayout == null || _activeChapter == null) return;
     final fraction = _scrollFraction;
     if (fraction != null &&
         (_lastReportedScroll == null ||
@@ -302,16 +255,22 @@ class _ReflowableReaderScreenState
 
   Future<void> _loadBook() async {
     try {
-      final parsed = await compute(_parseReflowableFileTask, (
+      final book = await LazyReflowableBook.openFile(
         path: widget.book.filePath,
         format: widget.book.format,
         fallbackTitle: widget.book.title,
-      ));
+      );
 
-      if (!mounted) return;
-      if (parsed.chapters.isEmpty) throw const FormatException('未找到可阅读的章节');
+      if (!mounted) {
+        unawaited(book.close());
+        return;
+      }
+      if (book.chapterCount == 0) {
+        unawaited(book.close());
+        throw const FormatException('未找到可阅读的章节');
+      }
       _keys = [
-        for (final chapter in parsed.chapters) ReaderSession.key(chapter.title),
+        for (final desc in book.toc) ReaderSession.key(desc.title),
       ];
       final saved = _session.location;
       final safeIndex = ReaderSession.resolveChapter(
@@ -319,15 +278,28 @@ class _ReflowableReaderScreenState
         saved?.chapterKey,
         _chapterIndex,
       );
+      final gen = ++_chapterLoadGen;
+      final firstChapter = await book.loadChapter(safeIndex);
+      if (!mounted || gen != _chapterLoadGen) {
+        unawaited(book.close());
+        return;
+      }
       setState(() {
-        _parsed = parsed;
+        _book = book;
+        _activeChapter = firstChapter;
         _chapterIndex = safeIndex;
         _paginationCacheKey = null;
-        if (saved != null &&
-            saved.block < parsed.chapters[safeIndex].blocks.length) {
+        if (saved != null && saved.block < firstChapter.blocks.length) {
           _anchor = _at(saved.block, saved.offset);
         }
       });
+      unawaited(
+        book.prefetchNeighbors(
+          safeIndex,
+          radius: 1,
+          isStale: () => !mounted || gen != _chapterLoadGen,
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = '解析书籍失败：$e');
@@ -335,11 +307,38 @@ class _ReflowableReaderScreenState
   }
 
   void _goToChapter(int index, {bool startAtLastPage = false, TextHit? hit}) {
-    final parsed = _parsed;
-    if (parsed == null) return;
-    final clamped = index.clamp(0, parsed.chapters.length - 1);
+    final book = _book;
+    if (book == null || book.chapterCount == 0) return;
+    final clamped = index.clamp(0, book.chapterCount - 1);
+    final gen = ++_chapterLoadGen;
+    final cached = book.getCachedChapter(clamped);
+    if (cached != null) {
+      setState(() {
+        _chapterIndex = clamped;
+        _activeChapter = cached;
+        _pageIndexInChapter = 0;
+        _jumpToLastPageOnChapterLoad = startAtLastPage;
+        _paginationCacheKey = null;
+        _scrollLayout = null;
+        _legacyFraction = null;
+        _selection = null;
+        _selectedAnchor = null;
+        _hit = hit;
+        _anchor = hit == null ? null : _at(hit.block, hit.start);
+      });
+      unawaited(
+        book.prefetchNeighbors(
+          clamped,
+          radius: 1,
+          isStale: () => !mounted || gen != _chapterLoadGen,
+        ),
+      );
+      return;
+    }
+
     setState(() {
       _chapterIndex = clamped;
+      _activeChapter = null;
       _pageIndexInChapter = 0;
       _jumpToLastPageOnChapterLoad = startAtLastPage;
       _paginationCacheKey = null;
@@ -348,18 +347,39 @@ class _ReflowableReaderScreenState
       _selection = null;
       _selectedAnchor = null;
       _hit = hit;
-      _anchor = hit == null ? null : _at(hit.block, hit.start);
+      _anchor = null;
     });
+    unawaited(
+      book.loadChapter(clamped).then((loaded) {
+        if (!mounted || gen != _chapterLoadGen) return;
+        setState(() {
+          _activeChapter = loaded;
+          if (hit != null && hit.block < loaded.blocks.length) {
+            _anchor = _at(hit.block, hit.start);
+          }
+        });
+        unawaited(
+          book.prefetchNeighbors(
+            clamped,
+            radius: 1,
+            isStale: () => !mounted || gen != _chapterLoadGen,
+          ),
+        );
+      }).catchError((Object e) {
+        if (!mounted || gen != _chapterLoadGen) return;
+        setState(() => _error = '章节加载失败：$e');
+      }),
+    );
   }
 
   void _persistProgress({int? totalChapterPages}) {
-    final parsed = _parsed;
-    if (parsed == null || parsed.chapters.isEmpty) return;
-    final chapter = parsed.chapters[_chapterIndex];
+    final book = _book;
+    final chapter = _activeChapter;
+    if (book == null || chapter == null || book.chapterCount == 0) return;
     final chapterFraction = (totalChapterPages != null && totalChapterPages > 0)
         ? (_pageIndexInChapter + 1) / totalChapterPages
         : _scrollFraction ?? 0.0;
-    final pct = ((_chapterIndex + chapterFraction) / parsed.chapters.length)
+    final pct = ((_chapterIndex + chapterFraction) / book.chapterCount)
         .clamp(0.0, 1.0);
     _session.checkpoint(
       location: _anchor,
@@ -372,9 +392,8 @@ class _ReflowableReaderScreenState
   }
 
   Future<void> _bookmarkCurrentChapter() async {
-    final parsed = _parsed;
-    if (parsed == null) return;
-    final chapter = parsed.chapters[_chapterIndex];
+    final chapter = _activeChapter;
+    if (chapter == null) return;
     final saved = await ref
         .read(libraryProvider.notifier)
         .addBookmark(
@@ -423,13 +442,13 @@ class _ReflowableReaderScreenState
   }
 
   void _openSearchDialog() {
-    final parsed = _parsed;
-    if (parsed == null) return;
+    final book = _book;
+    if (book == null) return;
     setState(() => _showChrome = false);
     showDialog<void>(
       context: context,
       builder: (ctx) => _BookSearchDialog(
-        chapters: parsed.chapters,
+        book: book,
         onSelectChapter: (hit) {
           Navigator.pop(ctx);
           _goToChapter(hit.chapter, hit: hit);
@@ -546,10 +565,9 @@ class _ReflowableReaderScreenState
     final paper = PaperPreset.fromId(paperPresetId);
     final scheme = Theme.of(context).colorScheme;
     final width = MediaQuery.sizeOf(context).width;
-    final parsed = _parsed;
-    final chapter = (parsed != null && parsed.chapters.isNotEmpty)
-        ? parsed.chapters[_chapterIndex]
-        : null;
+    final book = _book;
+    final chapter = _activeChapter;
+    final totalChapters = book?.chapterCount ?? 0;
     final isPaginated = pageTurnMode != PageTurnMode.scroll;
 
     return CallbackShortcuts(
@@ -597,9 +615,9 @@ class _ReflowableReaderScreenState
                                     ?.copyWith(fontWeight: FontWeight.w700),
                               ),
                               Text(
-                                parsed == null
+                                book == null
                                     ? '加载目录中…'
-                                    : '共 ${parsed.chapters.length} 章',
+                                    : '共 $totalChapters 章',
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(color: scheme.onSurfaceVariant),
                               ),
@@ -615,13 +633,13 @@ class _ReflowableReaderScreenState
                   ),
                   const Divider(height: 1),
                   Expanded(
-                    child: parsed == null
+                    child: book == null
                         ? const Center(child: CircularProgressIndicator())
                         : ListView.builder(
                             padding: const EdgeInsets.all(8),
-                            itemCount: parsed.chapters.length,
+                            itemCount: totalChapters,
                             itemBuilder: (context, i) {
-                              final c = parsed.chapters[i];
+                              final c = book.toc[i];
                               final selected = i == _chapterIndex;
                               return ListTile(
                                 dense: true,
@@ -678,13 +696,13 @@ class _ReflowableReaderScreenState
                         : isPaginated
                         ? _buildPaginatedBody(
                             chapter: chapter,
-                            totalChapters: parsed!.chapters.length,
+                            totalChapters: totalChapters,
                             paper: paper,
                             settings: settings,
                           )
                         : _buildScrollBody(
                             chapter: chapter,
-                            totalChapters: parsed!.chapters.length,
+                            totalChapters: totalChapters,
                             paper: paper,
                             settings: settings,
                             width: width,
@@ -721,7 +739,7 @@ class _ReflowableReaderScreenState
                                 ),
                                 const SizedBox(width: 12),
                                 Text(
-                                  '${_chapterIndex + 1} / ${parsed!.chapters.length} · 轻点呼出菜单',
+                                  '${_chapterIndex + 1} / $totalChapters · 轻点呼出菜单',
                                   style: TextStyle(
                                     fontSize: 11.5,
                                     color: paper.mutedForeground.withValues(
@@ -840,8 +858,7 @@ class _ReflowableReaderScreenState
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  if (parsed != null &&
-                                      parsed.chapters.length > 1)
+                                  if (book != null && totalChapters > 1)
                                     Row(
                                       children: [
                                         IconButton(
@@ -860,13 +877,9 @@ class _ReflowableReaderScreenState
                                           child: Slider(
                                             value: _chapterIndex.toDouble(),
                                             min: 0,
-                                            max: (parsed.chapters.length - 1)
-                                                .toDouble(),
-                                            divisions:
-                                                parsed.chapters.length - 1,
-                                            label: parsed
-                                                .chapters[_chapterIndex]
-                                                .title,
+                                            max: (totalChapters - 1).toDouble(),
+                                            divisions: totalChapters - 1,
+                                            label: book.toc[_chapterIndex].title,
                                             onChanged: (v) =>
                                                 _goToChapter(v.round()),
                                           ),
@@ -875,8 +888,7 @@ class _ReflowableReaderScreenState
                                           visualDensity: VisualDensity.compact,
                                           tooltip: '下一章',
                                           onPressed:
-                                              _chapterIndex <
-                                                  parsed.chapters.length - 1
+                                              _chapterIndex < totalChapters - 1
                                               ? () => _goToChapter(
                                                   _chapterIndex + 1,
                                                 )
@@ -1747,11 +1759,11 @@ class _ChapterReadingView extends StatelessWidget {
 
 class _BookSearchDialog extends StatefulWidget {
   const _BookSearchDialog({
-    required this.chapters,
+    required this.book,
     required this.onSelectChapter,
   });
 
-  final List<BookChapter> chapters;
+  final LazyReflowableBook book;
   final ValueChanged<TextHit> onSelectChapter;
 
   @override
@@ -1760,15 +1772,69 @@ class _BookSearchDialog extends StatefulWidget {
 
 class _BookSearchDialogState extends State<_BookSearchDialog> {
   String _query = '';
+  final List<LazySearchHit> _hits = <LazySearchHit>[];
+  bool _searching = false;
+  SearchCancelToken? _token;
+  StreamSubscription<List<LazySearchHit>>? _sub;
+
+  @override
+  void dispose() {
+    _cancelSearch();
+    super.dispose();
+  }
+
+  void _cancelSearch() {
+    _token?.cancel();
+    _token = null;
+    unawaited(_sub?.cancel());
+    _sub = null;
+  }
+
+  void _startSearch(String value) {
+    _cancelSearch();
+    final q = value.trim();
+    setState(() {
+      _query = value;
+      _hits.clear();
+      _searching = q.isNotEmpty;
+    });
+    if (q.isEmpty) return;
+    final token = SearchCancelToken();
+    _token = token;
+    _sub = widget.book
+        .searchAcrossChapters(q, token: token, batchSize: 8, maxResults: 60)
+        .listen(
+          (batch) {
+            if (!mounted || token.isCancelled) return;
+            setState(() => _hits.addAll(batch));
+          },
+          onDone: () {
+            if (!mounted || token.isCancelled) return;
+            setState(() => _searching = false);
+          },
+          onError: (_) {
+            if (!mounted || token.isCancelled) return;
+            setState(() => _searching = false);
+          },
+        );
+  }
 
   @override
   Widget build(BuildContext context) {
     final q = _query.trim();
-    final hits = TextPositionIndex.search(widget.chapters, q).take(30).toList();
-    final index = TextPositionIndex();
 
     return AlertDialog(
-      title: const Text('书内全文搜索'),
+      title: Row(
+        children: [
+          const Expanded(child: Text('书内全文搜索')),
+          if (_searching)
+            const SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+        ],
+      ),
       content: SizedBox(
         width: 440,
         height: 360,
@@ -1777,38 +1843,36 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
             TextField(
               autofocus: true,
               decoration: const InputDecoration(
-                hintText: '输入关键词搜索章节内容…',
+                hintText: '输入关键词搜索全书章节…',
                 prefixIcon: Icon(Icons.search_rounded),
               ),
-              onChanged: (v) => setState(() => _query = v),
+              onChanged: _startSearch,
             ),
             const SizedBox(height: 12),
             Expanded(
               child: q.isEmpty
                   ? const Center(child: Text('输入任意关键词快速定位章节'))
-                  : hits.isEmpty
+                  : _hits.isEmpty && !_searching
                   ? const Center(child: Text('未找到匹配内容'))
                   : ListView.builder(
-                      itemCount: hits.length,
+                      itemCount: _hits.length,
                       itemBuilder: (_, i) {
-                        final hit = hits[i];
-                        final chapter = widget.chapters[hit.chapter];
-                        final title = chapter.title;
-                        final text = chapter.blocks[hit.block].text;
-                        final snippet =
-                            '…${text.substring(index.boundary(text, hit.start - 16), index.boundary(text, hit.end + 34, roundUp: true))}…';
+                        final entry = _hits[i];
                         return ListTile(
                           title: Text(
-                            title,
+                            entry.chapterTitle,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
                           subtitle: Text(
-                            snippet,
+                            entry.snippet,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          onTap: () => widget.onSelectChapter(hit),
+                          onTap: () {
+                            _cancelSearch();
+                            widget.onSelectChapter(entry.hit);
+                          },
                         );
                       },
                     ),
@@ -1817,6 +1881,14 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
         ),
       ),
       actions: [
+        if (_searching)
+          TextButton(
+            onPressed: () {
+              _cancelSearch();
+              setState(() => _searching = false);
+            },
+            child: const Text('停止搜索'),
+          ),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('关闭'),
