@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
 import '../library/library_providers.dart';
+import 'reader_session.dart';
 import 'comic_reader_screen.dart';
 import 'online_manga_reader_screen.dart';
 import 'pdf_reader_screen.dart';
@@ -22,15 +23,23 @@ class ReaderRouter extends ConsumerStatefulWidget {
 }
 
 class _ReaderRouterState extends ConsumerState<ReaderRouter> {
-  BookItem? _initialBook;
+  ReaderSession? _session;
   late final LibraryNotifier _library;
   late final AppLifecycleListener _lifecycle;
 
   @override
   void dispose() {
     _lifecycle.dispose();
-    _library.flushProgress();
+    _session?.close();
     super.dispose();
+  }
+
+  void _open() {
+    _session?.close();
+    final book = _resolveBook();
+    _session = book == null
+        ? null
+        : ReaderSession(book, target: widget.target, library: _library);
   }
 
   BookItem? _resolveBook() {
@@ -46,17 +55,18 @@ class _ReaderRouterState extends ConsumerState<ReaderRouter> {
     super.initState();
     _library = ref.read(libraryProvider.notifier);
     _lifecycle = AppLifecycleListener(
-      onInactive: _library.flushProgress,
-      onPause: _library.flushProgress,
+      onInactive: () => _session?.flush(),
+      onPause: () => _session?.flush(),
     );
-    _initialBook = _resolveBook();
+    _open();
   }
 
   @override
   void didUpdateWidget(covariant ReaderRouter oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.bookId != widget.bookId) {
-      _initialBook = _resolveBook();
+    if (oldWidget.bookId != widget.bookId ||
+        oldWidget.target != widget.target) {
+      _open();
     }
   }
 
@@ -65,10 +75,10 @@ class _ReaderRouterState extends ConsumerState<ReaderRouter> {
     final exists = ref.watch(
       libraryProvider.select((s) => s.books.any((b) => b.id == widget.bookId)),
     );
-    if (exists && _initialBook == null) {
-      _initialBook = _resolveBook();
+    if (exists && _session == null) {
+      _open();
     }
-    final book = exists ? _initialBook : null;
+    final book = exists ? _session?.book : null;
 
     if (book == null) {
       return Scaffold(
@@ -86,17 +96,34 @@ class _ReaderRouterState extends ConsumerState<ReaderRouter> {
       case BookFormat.rtf:
       case BookFormat.txt:
       case BookFormat.fb2:
-        return ReflowableReaderScreen(book: book, target: widget.target);
+        return ReflowableReaderScreen(
+          key: ObjectKey(_session),
+          session: _session,
+          book: book,
+          target: widget.target,
+        );
       case BookFormat.pdf:
-        return PdfReaderScreen(book: book);
+        return PdfReaderScreen(
+          key: ObjectKey(_session),
+          session: _session,
+          book: book,
+        );
       case BookFormat.cbz:
       case BookFormat.cbt:
       case BookFormat.cbr:
       case BookFormat.cb7:
       case BookFormat.animatedMedia:
-        return ComicReaderScreen(book: book);
+        return ComicReaderScreen(
+          key: ObjectKey(_session),
+          session: _session,
+          book: book,
+        );
       case BookFormat.onlineManga:
-        return OnlineMangaReaderScreen(book: book);
+        return OnlineMangaReaderScreen(
+          key: ObjectKey(_session),
+          session: _session,
+          book: book,
+        );
     }
   }
 }

@@ -434,6 +434,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
     int? currentChapterIndex,
     int? currentPage,
     double? scrollFraction,
+    ReadingLocation? location,
     String? chapterTitle,
   }) => _commit<void>(null, () async {
     state = state.copyWith(
@@ -444,6 +445,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
         currentChapterIndex: currentChapterIndex,
         currentPage: currentPage,
         scrollFraction: scrollFraction,
+        location: location,
         chapterTitle: chapterTitle,
       ),
     );
@@ -456,6 +458,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
     required String label,
     required String excerpt,
     double? scrollFraction,
+    ReadingLocation? location,
   }) => _commit<bool>(false, () async {
     final entry = BookmarkEntry(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
@@ -464,6 +467,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
       label: label,
       excerpt: excerpt,
       scrollFraction: scrollFraction,
+      location: location,
       createdAt: DateTime.now(),
     );
 

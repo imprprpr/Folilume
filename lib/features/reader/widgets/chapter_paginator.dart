@@ -2,17 +2,37 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../core/parsers/book_content.dart';
 
+/// Half-open UTF-16 range in the original block, excluding visual indent.
+typedef SourceRange = ({int block, int start, int end});
+
 /// Represents one measured screen-sized page of reflowable content blocks.
 class ChapterPage {
   const ChapterPage({
     required this.pageIndex,
     required this.blocks,
+    this.ranges = const [],
     this.isFirstPageOfChapter = false,
     this.isIllustrationPlatePage = false,
   });
 
   final int pageIndex;
   final List<ContentBlock> blocks;
+  final List<SourceRange> ranges;
+
+  static int locate(List<ChapterPage> pages, int block, int offset) {
+    var previous = 0;
+    for (final page in pages) {
+      for (final r in page.ranges) {
+        if (r.block > block || (r.block == block && r.start > offset)) {
+          return previous;
+        }
+        previous = page.pageIndex;
+        if (r.block == block && offset < r.end) return previous;
+      }
+    }
+    return previous;
+  }
+
   final bool isFirstPageOfChapter;
   final bool isIllustrationPlatePage;
 }
@@ -71,11 +91,16 @@ class ChapterPaginator {
     required bool useSerifFont,
     required TextDirection textDirection,
   }) {
+    List<SourceRange> allRanges() => [
+      for (final (i, b) in chapter.blocks.indexed)
+        (block: i, start: 0, end: b.text.length),
+    ];
     if (maxWidth <= 40 || maxHeight <= 80) {
       return [
         ChapterPage(
           pageIndex: 0,
           blocks: chapter.blocks,
+          ranges: allRanges(),
           isFirstPageOfChapter: true,
         ),
       ];
@@ -90,6 +115,7 @@ class ChapterPaginator {
 
     final pages = <ChapterPage>[];
     var currentBlocks = <ContentBlock>[];
+    var ranges = <SourceRange>[];
     // Reserve small header space on page 0 for chapter indicator
     var usedHeight = 46.0;
 
@@ -99,10 +125,12 @@ class ChapterPaginator {
         ChapterPage(
           pageIndex: pages.length,
           blocks: List<ContentBlock>.from(currentBlocks),
+          ranges: ranges,
           isFirstPageOfChapter: pages.isEmpty,
         ),
       );
       currentBlocks = <ContentBlock>[];
+      ranges = [];
       usedHeight = 0.0;
     }
 
@@ -116,13 +144,14 @@ class ChapterPaginator {
       return h;
     }
 
-    for (final block in chapter.blocks) {
+    for (final (index, block) in chapter.blocks.indexed) {
       if (block.type == ContentBlockType.divider) {
         const h = 32.0;
         if (usedHeight + h > maxHeight && currentBlocks.isNotEmpty) {
           finishPage();
         }
         currentBlocks.add(block);
+        ranges.add((block: index, start: 0, end: block.text.length));
         usedHeight += h;
         continue;
       }
@@ -139,6 +168,7 @@ class ChapterPaginator {
             ChapterPage(
               pageIndex: pages.length,
               blocks: [block],
+              ranges: [(block: index, start: 0, end: 0)],
               isFirstPageOfChapter: pages.isEmpty,
               isIllustrationPlatePage: true,
             ),
@@ -152,6 +182,7 @@ class ChapterPaginator {
           finishPage();
         }
         currentBlocks.add(block);
+        ranges.add((block: index, start: 0, end: block.text.length));
         usedHeight += totalH;
         continue;
       }
@@ -174,6 +205,7 @@ class ChapterPaginator {
           finishPage();
         }
         currentBlocks.add(block);
+        ranges.add((block: index, start: 0, end: block.text.length));
         usedHeight += h;
         continue;
       }
@@ -190,6 +222,7 @@ class ChapterPaginator {
           finishPage();
         }
         currentBlocks.add(block);
+        ranges.add((block: index, start: 0, end: block.text.length));
         usedHeight += h;
         continue;
       }
@@ -260,6 +293,7 @@ class ChapterPaginator {
             centered: block.centered,
           ),
         );
+        ranges.add((block: index, start: start, end: cut));
         boundaries.removeRange(0, boundaries.indexOf(cut) + 1);
         start = cut;
         usedHeight += height + paragraphGap;
@@ -274,6 +308,7 @@ class ChapterPaginator {
         ChapterPage(
           pageIndex: 0,
           blocks: chapter.blocks,
+          ranges: allRanges(),
           isFirstPageOfChapter: true,
         ),
       );

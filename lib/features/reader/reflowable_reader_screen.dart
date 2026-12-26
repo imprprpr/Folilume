@@ -18,6 +18,8 @@ import '../../core/platform/brightness_service.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
 import 'widgets/chapter_paginator.dart';
+import 'reader_session.dart';
+import 'text_position.dart';
 import 'widgets/reader_control_panel.dart';
 import 'widgets/realistic_page_turn_view.dart';
 
@@ -73,7 +75,12 @@ Future<ParsedReflowableBook> _parseReflowableFileTask(
 /// Unified immersive reader for EPUB 2/3, TXT (auto UTF-8/GBK), and FB2 books.
 /// Supports 3 reading modes: Realistic Paper Curl, Smooth Slide, and Vertical Scroll.
 class ReflowableReaderScreen extends ConsumerStatefulWidget {
-  const ReflowableReaderScreen({super.key, required this.book, this.target});
+  const ReflowableReaderScreen({
+    super.key,
+    this.session,
+    required this.book,
+    this.target,
+  });
   final BookmarkEntry? target;
 
   // A bookmark is an explicit destination. Legacy pageIndex is zero-based.
@@ -83,6 +90,7 @@ class ReflowableReaderScreen extends ConsumerStatefulWidget {
   double? get initialScroll =>
       target == null ? book.scrollFraction : target!.scrollFraction;
 
+  final ReaderSession? session;
   final BookItem book;
 
   @override
@@ -92,7 +100,111 @@ class ReflowableReaderScreen extends ConsumerStatefulWidget {
 
 class _ReflowableReaderScreenState
     extends ConsumerState<ReflowableReaderScreen> {
-  final _scrollController = ScrollController();
+  final _scrollController = ScrollController(keepScrollOffset: false);
+  final _index = TextPositionIndex();
+  final _scrollIndex = ScrollTextIndex();
+  List<String> _keys = const [];
+  ReadingLocation? _anchor;
+  TextHit? _hit;
+  String? _scrollLayout;
+  bool _restoring = false;
+  double _top = 0;
+  bool _capturePending = false;
+  String? _selection;
+  ReadingLocation? _selectedAnchor;
+  double? _legacyFraction;
+
+  ReadingLocation _at(int block, int offset) => _index.anchor(
+    _parsed!.chapters[_chapterIndex],
+    widget.book.fileHash,
+    _keys[_chapterIndex],
+    block,
+    offset,
+  );
+
+  void _rememberPage() {
+    if (_cachedPages.isEmpty) return;
+    final ranges = _cachedPages[_pageIndexInChapter].ranges;
+    _anchor = ranges.isEmpty
+        ? null
+        : _at(ranges.first.block, ranges.first.start);
+  }
+
+  void _readScroll() {
+    final pos = _scrollIndex.first(
+      _parsed!.chapters[_chapterIndex],
+      _top,
+      prefer: _anchor?.block,
+    );
+    if (pos != null) _anchor = _at(pos.$1, pos.$2);
+  }
+
+  void _layoutScroll(BookChapter chapter, ReaderSettings settings) {
+    final size = MediaQuery.sizeOf(context);
+    _top = MediaQuery.paddingOf(context).top + 28;
+    final key =
+        '$_chapterIndex|$size|$_top|${settings.fontSize}|${settings.lineHeight}|${settings.useSerifFont}|${settings.twoColumnDesktop}|${MediaQuery.textScalerOf(context)}|${Directionality.of(context)}';
+    if (key == _scrollLayout) return;
+    _paginationCacheKey = null;
+    _selection = null;
+    _selectedAnchor = null;
+    _scrollLayout = key;
+    _restoring = true;
+    _lastReportedScroll = null;
+    _scrollIndex.reset(chapter.blocks.length);
+    if (_anchor == null && _legacyFraction == null && _pageIndexInChapter > 0) {
+      // An old paginated checkpoint has no layout metadata. Approximate its
+      // original source range with today's layout before entering scroll mode.
+      final padding = MediaQuery.paddingOf(context);
+      final pages = ChapterPaginator.paginate(
+        chapter: chapter,
+        maxWidth: (size.width - (size.width >= 760 ? 112 : 44)).clamp(
+          120.0,
+          720.0,
+        ),
+        maxHeight: (size.height - padding.vertical - 72).clamp(160.0, 2000.0),
+        fontSize: settings.fontSize,
+        lineHeight: settings.lineHeight,
+        useSerifFont: settings.useSerifFont,
+        textDirection: Directionality.of(context),
+      );
+      final r = pages[_pageIndexInChapter.clamp(0, pages.length - 1)]
+          .ranges
+          .firstOrNull;
+      if (r != null) _anchor = _at(r.block, r.start);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _scrollLayout != key || !_scrollController.hasClients) {
+        return;
+      }
+      final pos = _scrollController.position;
+      final y = _anchor == null ? null : _scrollIndex.top(chapter, _anchor!);
+      final target = y == null
+          ? pos.maxScrollExtent * (_legacyFraction ?? 0)
+          : pos.pixels + y - _top;
+      _scrollController.jumpTo(target.clamp(0.0, pos.maxScrollExtent));
+      _legacyFraction = null;
+      _restoring = false;
+      if (_anchor == null) _readScroll();
+      _persistProgress();
+    });
+  }
+
+  void _rememberSelection(String? text) {
+    if (text == null || text.trim().isEmpty) {
+      return;
+    }
+    for (final i in _scrollIndex.selected.keys.toList()..sort()) {
+      _selection = text;
+      _selectedAnchor = _at(
+        i,
+        _scrollIndex.selected[i]! -
+            _scrollIndex.indent(_parsed!.chapters[_chapterIndex].blocks[i]),
+      );
+      break;
+    }
+  }
+
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _pageTurnKey = GlobalKey<RealisticPageTurnViewState>();
 
@@ -113,11 +225,20 @@ class _ReflowableReaderScreenState
   DateTime? _pointerDownTime;
   String _lastLightPaperId = 'kraft';
 
+  late final ReaderSession _session =
+      widget.session ??
+      ReaderSession(
+        widget.book,
+        target: widget.target,
+        library: ref.read(libraryProvider.notifier),
+      );
+
   @override
   void initState() {
     super.initState();
-    _chapterIndex = widget.initialChapter;
-    _pageIndexInChapter = widget.initialPage;
+    _legacyFraction = _session.fraction;
+    _chapterIndex = _session.chapter;
+    _pageIndexInChapter = _session.page;
     _scrollController.addListener(_onScroll);
     _loadBook();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -146,6 +267,7 @@ class _ReflowableReaderScreenState
   }
 
   void _onScroll() {
+    if (_restoring || _scrollLayout == null || _parsed == null) return;
     final fraction = _scrollFraction;
     if (fraction != null &&
         (_lastReportedScroll == null ||
@@ -153,7 +275,23 @@ class _ReflowableReaderScreenState
             fraction == 1 ||
             fraction == 0)) {
       _lastReportedScroll = fraction;
-      _persistProgress();
+      _selection = null;
+      _selectedAnchor = null;
+      if (!_capturePending) {
+        _capturePending = true;
+        final layout = _scrollLayout;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _capturePending = false;
+          if (!mounted ||
+              layout != _scrollLayout ||
+              _restoring ||
+              !_scrollController.hasClients) {
+            return;
+          }
+          _readScroll();
+          _persistProgress();
+        });
+      }
     }
     if (_showChrome &&
         _scrollController.hasClients &&
@@ -171,26 +309,23 @@ class _ReflowableReaderScreenState
       ));
 
       if (!mounted) return;
-      final safeIndex = _chapterIndex.clamp(
-        0,
-        (parsed.chapters.length - 1).clamp(0, 999999),
+      if (parsed.chapters.isEmpty) throw const FormatException('未找到可阅读的章节');
+      _keys = [
+        for (final chapter in parsed.chapters) ReaderSession.key(chapter.title),
+      ];
+      final saved = _session.location;
+      final safeIndex = ReaderSession.resolveChapter(
+        _keys,
+        saved?.chapterKey,
+        _chapterIndex,
       );
       setState(() {
         _parsed = parsed;
         _chapterIndex = safeIndex;
         _paginationCacheKey = null;
-      });
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        if (_scrollController.hasClients) {
-          final pos = _scrollController.position;
-          final target = widget.initialScroll;
-          if (target != null) {
-            _scrollController.jumpTo(
-              pos.maxScrollExtent * target.clamp(0.0, 1.0),
-            );
-          }
-          _persistProgress();
+        if (saved != null &&
+            saved.block < parsed.chapters[safeIndex].blocks.length) {
+          _anchor = _at(saved.block, saved.offset);
         }
       });
     } catch (e) {
@@ -199,7 +334,7 @@ class _ReflowableReaderScreenState
     }
   }
 
-  void _goToChapter(int index, {bool startAtLastPage = false}) {
+  void _goToChapter(int index, {bool startAtLastPage = false, TextHit? hit}) {
     final parsed = _parsed;
     if (parsed == null) return;
     final clamped = index.clamp(0, parsed.chapters.length - 1);
@@ -208,11 +343,13 @@ class _ReflowableReaderScreenState
       _pageIndexInChapter = 0;
       _jumpToLastPageOnChapterLoad = startAtLastPage;
       _paginationCacheKey = null;
+      _scrollLayout = null;
+      _legacyFraction = null;
+      _selection = null;
+      _selectedAnchor = null;
+      _hit = hit;
+      _anchor = hit == null ? null : _at(hit.block, hit.start);
     });
-    if (_scrollController.hasClients) {
-      _scrollController.jumpTo(0);
-    }
-    if (_scrollController.hasClients) _persistProgress();
   }
 
   void _persistProgress({int? totalChapterPages}) {
@@ -224,16 +361,14 @@ class _ReflowableReaderScreenState
         : _scrollFraction ?? 0.0;
     final pct = ((_chapterIndex + chapterFraction) / parsed.chapters.length)
         .clamp(0.0, 1.0);
-    ref
-        .read(libraryProvider.notifier)
-        .updateBookProgress(
-          bookId: widget.book.id,
-          progress: pct,
-          currentChapterIndex: _chapterIndex,
-          currentPage: _pageIndexInChapter + 1,
-          scrollFraction: totalChapterPages == null ? _scrollFraction : null,
-          chapterTitle: chapter.title,
-        );
+    _session.checkpoint(
+      location: _anchor,
+      progress: pct,
+      currentChapterIndex: _chapterIndex,
+      currentPage: _pageIndexInChapter + 1,
+      scrollFraction: totalChapterPages == null ? _scrollFraction : null,
+      chapterTitle: chapter.title,
+    );
   }
 
   Future<void> _bookmarkCurrentChapter() async {
@@ -248,8 +383,15 @@ class _ReflowableReaderScreenState
           pageIndex: _pageIndexInChapter,
           scrollFraction: _scrollFraction,
           label: chapter.title,
-          excerpt: chapter.plainTextPreview,
+          location: _selectedAnchor ?? _anchor,
+          excerpt:
+              _selection ??
+              (_anchor?.context.isNotEmpty == true
+                  ? _anchor!.context
+                  : chapter.title),
         );
+    _selection = null;
+    _selectedAnchor = null;
     if (!mounted || !saved) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -288,9 +430,9 @@ class _ReflowableReaderScreenState
       context: context,
       builder: (ctx) => _BookSearchDialog(
         chapters: parsed.chapters,
-        onSelectChapter: (idx) {
+        onSelectChapter: (hit) {
           Navigator.pop(ctx);
-          _goToChapter(idx);
+          _goToChapter(hit.chapter, hit: hit);
         },
       ),
     );
@@ -304,7 +446,7 @@ class _ReflowableReaderScreenState
     required TextDirection textDirection,
   }) {
     final key =
-        '${chapter.index}|${maxWidth.round()}|${maxHeight.round()}|${settings.fontSize}|${settings.lineHeight}|${settings.useSerifFont}';
+        '${chapter.index}|${maxWidth.round()}|${maxHeight.round()}|${settings.fontSize}|${settings.lineHeight}|${settings.useSerifFont}|$textDirection|${settings.twoColumnDesktop}';
     if (_paginationCacheKey == key && _cachedPages.isNotEmpty) {
       return _cachedPages;
     }
@@ -319,17 +461,33 @@ class _ReflowableReaderScreenState
       textDirection: textDirection,
     );
 
+    _scrollLayout = null;
+    _selection = null;
+    _selectedAnchor = null;
+    _restoring = false;
     _paginationCacheKey = key;
     _cachedPages = pages;
 
     if (_jumpToLastPageOnChapterLoad) {
       _jumpToLastPageOnChapterLoad = false;
       _pageIndexInChapter = math.max(0, pages.length - 1);
+    } else if (_anchor != null) {
+      _pageIndexInChapter = ChapterPage.locate(
+        pages,
+        _anchor!.block,
+        _anchor!.offset,
+      );
+    } else if (_legacyFraction != null) {
+      _pageIndexInChapter = (_legacyFraction!.clamp(0, 1) * (pages.length - 1))
+          .round();
     } else if (_pageIndexInChapter >= pages.length) {
       _pageIndexInChapter = math.max(0, pages.length - 1);
     }
+    _legacyFraction = null;
+    if (_anchor == null) _rememberPage();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted &&
+          _paginationCacheKey == key &&
           identical(_cachedPages, pages) &&
           !_scrollController.hasClients) {
         _persistProgress(totalChapterPages: pages.length);
@@ -365,7 +523,9 @@ class _ReflowableReaderScreenState
       _respectBookmarkMode = false;
     });
     var pageTurnMode = preferredMode;
-    if (_respectBookmarkMode && widget.target != null) {
+    if (_respectBookmarkMode &&
+        widget.target != null &&
+        _session.location == null) {
       if (widget.initialScroll != null) {
         pageTurnMode = PageTurnMode.scroll;
       } else if (widget.initialPage > 0 &&
@@ -804,43 +964,84 @@ class _ReflowableReaderScreenState
             .clamp(0, math.max(0, pages.length - 1))
             .toInt();
 
-        return RealisticPageTurnView(
-          key: _pageTurnKey,
-          mode: settings.pageTurnMode,
-          paper: paper,
-          pageCount: pages.length,
-          currentPage: safePage,
-          onCenterTap: () => setState(() => _showChrome = !_showChrome),
-          onPageChanged: (newPage) {
-            setState(() {
-              _pageIndexInChapter = newPage;
-              if (_showChrome) _showChrome = false;
-            });
-            _persistProgress(totalChapterPages: pages.length);
-          },
-          onRequestNextChapter: _chapterIndex < totalChapters - 1
-              ? () => _goToChapter(_chapterIndex + 1, startAtLastPage: false)
-              : null,
-          onRequestPrevChapter: _chapterIndex > 0
-              ? () => _goToChapter(_chapterIndex - 1, startAtLastPage: true)
-              : null,
-          pageBuilder: (ctx, pageIdx) {
-            final page = pages[pageIdx.clamp(0, pages.length - 1)];
-            return _SingleBookPageView(
-              chapter: chapter,
-              page: page,
-              pageCount: pages.length,
-              chapterIndex: _chapterIndex,
-              totalChapters: totalChapters,
-              paper: paper,
-              settings: settings,
-              topPad: topPad,
-              bottomPad: bottomPad,
-              horizontalPad: hPad,
-              usableWidth: usableW,
-              usableHeight: usableH,
+        final selection = ScrollTextIndex();
+        return SelectionArea(
+          onSelectionChanged: (content) {
+            final text = content?.plainText;
+            if (text == null ||
+                text.trim().isEmpty ||
+                selection.selected.isEmpty ||
+                !identical(_cachedPages, pages) ||
+                safePage != _pageIndexInChapter) {
+              return;
+            }
+            final page = pages[safePage];
+            final i = selection.selected.keys.reduce(math.min);
+            final range = page.ranges[i];
+            final indent =
+                page.blocks[i].type == ContentBlockType.paragraph &&
+                    page.blocks[i].indent
+                ? 2
+                : 0;
+            _selection = text;
+            _selectedAnchor = _at(
+              range.block,
+              range.start + math.max(0, selection.selected[i]! - indent),
             );
           },
+          child: RealisticPageTurnView(
+            key: _pageTurnKey,
+            mode: settings.pageTurnMode,
+            paper: paper,
+            pageCount: pages.length,
+            currentPage: safePage,
+            onCenterTap: () => setState(() => _showChrome = !_showChrome),
+            onPageChanged: (newPage) {
+              if (!mounted ||
+                  !identical(_cachedPages, pages) ||
+                  _scrollLayout != null) {
+                return;
+              }
+              setState(() {
+                if (newPage != _pageIndexInChapter) {
+                  _pageIndexInChapter = newPage;
+                  _rememberPage();
+                  _selection = null;
+                  _selectedAnchor = null;
+                }
+                if (_showChrome) _showChrome = false;
+              });
+              _persistProgress(totalChapterPages: pages.length);
+            },
+            onRequestNextChapter: _chapterIndex < totalChapters - 1
+                ? () => _goToChapter(_chapterIndex + 1, startAtLastPage: false)
+                : null,
+            onRequestPrevChapter: _chapterIndex > 0
+                ? () => _goToChapter(_chapterIndex - 1, startAtLastPage: true)
+                : null,
+            pageBuilder: (ctx, pageIdx) {
+              final page = pages[pageIdx.clamp(0, pages.length - 1)];
+              final surface = _SingleBookPageView(
+                chapter: chapter,
+                page: page,
+                hit: _hit,
+                selection: selection,
+                pageCount: pages.length,
+                chapterIndex: _chapterIndex,
+                totalChapters: totalChapters,
+                paper: paper,
+                settings: settings,
+                topPad: topPad,
+                bottomPad: bottomPad,
+                horizontalPad: hPad,
+                usableWidth: usableW,
+                usableHeight: usableH,
+              );
+              return pageIdx == safePage
+                  ? surface
+                  : SelectionContainer.disabled(child: surface);
+            },
+          ),
         );
       },
     );
@@ -853,6 +1054,7 @@ class _ReflowableReaderScreenState
     required ReaderSettings settings,
     required double width,
   }) {
+    _layoutScroll(chapter, settings);
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: (e) {
@@ -883,6 +1085,9 @@ class _ReflowableReaderScreenState
           }
         },
         child: _ChapterReadingView(
+          hit: _hit,
+          index: _scrollIndex,
+          onSelect: _rememberSelection,
           chapter: chapter,
           totalChapters: totalChapters,
           paper: paper,
@@ -900,10 +1105,46 @@ class _ReflowableReaderScreenState
   }
 }
 
+Widget _markedText(
+  TextHit? hit,
+  int block,
+  int sourceStart,
+  String raw,
+  String display, {
+  required TextStyle style,
+  TextAlign? textAlign,
+}) {
+  if (hit == null ||
+      hit.block != block ||
+      hit.end <= sourceStart ||
+      hit.start >= sourceStart + raw.length) {
+    return Text(display, style: style, textAlign: textAlign);
+  }
+  final prefix = display.length - raw.length;
+  final start = prefix + (hit.start - sourceStart).clamp(0, raw.length);
+  final end = prefix + (hit.end - sourceStart).clamp(0, raw.length);
+  return Text.rich(
+    TextSpan(
+      children: [
+        TextSpan(text: display.substring(0, start)),
+        TextSpan(
+          text: display.substring(start, end),
+          style: const TextStyle(backgroundColor: Color(0x80FFC107)),
+        ),
+        TextSpan(text: display.substring(end)),
+      ],
+    ),
+    style: style,
+    textAlign: textAlign,
+  );
+}
+
 class _SingleBookPageView extends StatelessWidget {
   const _SingleBookPageView({
     required this.chapter,
     required this.page,
+    required this.hit,
+    required this.selection,
     required this.pageCount,
     required this.chapterIndex,
     required this.totalChapters,
@@ -917,7 +1158,9 @@ class _SingleBookPageView extends StatelessWidget {
   });
 
   final BookChapter chapter;
+  final ScrollTextIndex selection;
   final ChapterPage page;
+  final TextHit? hit;
   final int pageCount;
   final int chapterIndex;
   final int totalChapters;
@@ -1008,8 +1251,17 @@ class _SingleBookPageView extends StatelessWidget {
                             ),
                             const SizedBox(height: 16),
                           ],
-                          for (final b in page.blocks)
-                            _buildBlockWidget(context, b, baseStyle),
+                          for (final (i, b) in page.blocks.indexed)
+                            TrackedSelection(
+                              index: selection,
+                              block: i,
+                              child: _buildBlockWidget(
+                                context,
+                                b,
+                                baseStyle,
+                                page.ranges[i],
+                              ),
+                            ),
                         ],
                       ),
                     ),
@@ -1055,6 +1307,7 @@ class _SingleBookPageView extends StatelessWidget {
     BuildContext context,
     ContentBlock b,
     TextStyle baseStyle,
+    SourceRange range,
   ) {
     switch (b.type) {
       case ContentBlockType.heading1:
@@ -1062,7 +1315,11 @@ class _SingleBookPageView extends StatelessWidget {
           padding: const EdgeInsets.only(top: 6, bottom: 14),
           child: SizedBox(
             width: double.infinity,
-            child: Text(
+            child: _markedText(
+              hit,
+              range.block,
+              range.start,
+              b.text,
               b.text,
               textAlign: b.centered ? TextAlign.center : TextAlign.start,
               style: baseStyle.copyWith(
@@ -1078,7 +1335,11 @@ class _SingleBookPageView extends StatelessWidget {
           padding: const EdgeInsets.only(top: 8, bottom: 12),
           child: SizedBox(
             width: double.infinity,
-            child: Text(
+            child: _markedText(
+              hit,
+              range.block,
+              range.start,
+              b.text,
               b.text,
               textAlign: b.centered ? TextAlign.center : TextAlign.start,
               style: baseStyle.copyWith(
@@ -1094,7 +1355,11 @@ class _SingleBookPageView extends StatelessWidget {
           padding: const EdgeInsets.only(top: 8, bottom: 8),
           child: SizedBox(
             width: double.infinity,
-            child: Text(
+            child: _markedText(
+              hit,
+              range.block,
+              range.start,
+              b.text,
               b.text,
               textAlign: b.centered ? TextAlign.center : TextAlign.start,
               style: baseStyle.copyWith(
@@ -1112,7 +1377,11 @@ class _SingleBookPageView extends StatelessWidget {
             border: Border(left: BorderSide(color: paper.accent, width: 3)),
             color: paper.foreground.withValues(alpha: 0.04),
           ),
-          child: Text(
+          child: _markedText(
+            hit,
+            range.block,
+            range.start,
+            b.text,
             b.text,
             style: baseStyle.copyWith(
               color: paper.mutedForeground,
@@ -1124,8 +1393,11 @@ class _SingleBookPageView extends StatelessWidget {
         return _SceneDividerWidget(paper: paper, verticalPadding: 10);
       case ContentBlockType.image:
         if (b.imageBytes == null) return const SizedBox.shrink();
-        final maxH = ChapterPaginator.inlineHeight(b,
-          usableWidth, usableHeight);
+        final maxH = ChapterPaginator.inlineHeight(
+          b,
+          usableWidth,
+          usableHeight,
+        );
         return Padding(
           padding: const EdgeInsets.symmetric(vertical: 10),
           child: _IllustrationPlateWidget(
@@ -1140,7 +1412,11 @@ class _SingleBookPageView extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 12),
           child: SizedBox(
             width: double.infinity,
-            child: Text(
+            child: _markedText(
+              hit,
+              range.block,
+              range.start,
+              b.text,
               b.indent ? '　　${b.text}' : b.text,
               textAlign: b.centered ? TextAlign.center : TextAlign.justify,
               style: baseStyle,
@@ -1221,6 +1497,9 @@ class _ChapterReadingView extends StatelessWidget {
     required this.paper,
     required this.settings,
     required this.scrollController,
+    required this.index,
+    required this.hit,
+    required this.onSelect,
     this.onPrev,
     this.onNext,
   });
@@ -1230,6 +1509,9 @@ class _ChapterReadingView extends StatelessWidget {
   final PaperPreset paper;
   final ReaderSettings settings;
   final ScrollController scrollController;
+  final ScrollTextIndex index;
+  final TextHit? hit;
+  final ValueChanged<String?> onSelect;
   final VoidCallback? onPrev;
   final VoidCallback? onNext;
 
@@ -1244,12 +1526,16 @@ class _ChapterReadingView extends StatelessWidget {
       useSerifFont: settings.useSerifFont,
     );
 
-    Widget buildBlock(ContentBlock b) {
+    Widget buildBlock(ContentBlock b, int blockIndex) {
       switch (b.type) {
         case ContentBlockType.heading1:
           return Padding(
             padding: const EdgeInsets.only(top: 12, bottom: 18),
-            child: Text(
+            child: _markedText(
+              hit,
+              blockIndex,
+              0,
+              b.text,
               b.text,
               style: baseStyle.copyWith(
                 fontSize: settings.fontSize * 1.48,
@@ -1261,7 +1547,11 @@ class _ChapterReadingView extends StatelessWidget {
         case ContentBlockType.heading2:
           return Padding(
             padding: const EdgeInsets.only(top: 16, bottom: 14),
-            child: Text(
+            child: _markedText(
+              hit,
+              blockIndex,
+              0,
+              b.text,
               b.text,
               style: baseStyle.copyWith(
                 fontSize: settings.fontSize * 1.28,
@@ -1273,7 +1563,11 @@ class _ChapterReadingView extends StatelessWidget {
         case ContentBlockType.heading3:
           return Padding(
             padding: const EdgeInsets.only(top: 14, bottom: 10),
-            child: Text(
+            child: _markedText(
+              hit,
+              blockIndex,
+              0,
+              b.text,
               b.text,
               style: baseStyle.copyWith(
                 fontSize: settings.fontSize * 1.12,
@@ -1289,7 +1583,11 @@ class _ChapterReadingView extends StatelessWidget {
               border: Border(left: BorderSide(color: paper.accent, width: 3)),
               color: paper.foreground.withValues(alpha: 0.04),
             ),
-            child: Text(
+            child: _markedText(
+              hit,
+              blockIndex,
+              0,
+              b.text,
               b.text,
               style: baseStyle.copyWith(
                 color: paper.mutedForeground,
@@ -1321,7 +1619,11 @@ class _ChapterReadingView extends StatelessWidget {
             padding: const EdgeInsets.only(bottom: 14),
             child: SizedBox(
               width: double.infinity,
-              child: Text(
+              child: _markedText(
+                hit,
+                blockIndex,
+                0,
+                b.text,
                 b.centered ? b.text : '　　${b.text}',
                 textAlign: b.centered ? TextAlign.center : TextAlign.justify,
                 style: baseStyle,
@@ -1331,7 +1633,17 @@ class _ChapterReadingView extends StatelessWidget {
       }
     }
 
-    final blocks = chapter.blocks;
+    final blocks = List.generate(
+      chapter.blocks.length,
+      (i) => KeyedSubtree(
+        key: index.keys[i],
+        child: TrackedSelection(
+          index: index,
+          block: i,
+          child: buildBlock(chapter.blocks[i], i),
+        ),
+      ),
+    );
     Widget contentBody;
     if (useTwoCols && blocks.length >= 4) {
       final mid = (blocks.length / 2).ceil();
@@ -1341,14 +1653,14 @@ class _ChapterReadingView extends StatelessWidget {
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              children: blocks.sublist(0, mid).map(buildBlock).toList(),
+              children: blocks.sublist(0, mid),
             ),
           ),
           const SizedBox(width: 48),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              children: blocks.sublist(mid).map(buildBlock).toList(),
+              children: blocks.sublist(mid),
             ),
           ),
         ],
@@ -1356,11 +1668,12 @@ class _ChapterReadingView extends StatelessWidget {
     } else {
       contentBody = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        children: blocks.map(buildBlock).toList(),
+        children: blocks,
       );
     }
 
     return SelectionArea(
+      onSelectionChanged: (s) => onSelect(s?.plainText),
       child: SingleChildScrollView(
         controller: scrollController,
         padding: EdgeInsets.fromLTRB(
@@ -1439,7 +1752,7 @@ class _BookSearchDialog extends StatefulWidget {
   });
 
   final List<BookChapter> chapters;
-  final ValueChanged<int> onSelectChapter;
+  final ValueChanged<TextHit> onSelectChapter;
 
   @override
   State<_BookSearchDialog> createState() => _BookSearchDialogState();
@@ -1450,22 +1763,9 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final q = _query.trim().toLowerCase();
-    final hits = <(int, String, String)>[];
-    if (q.isNotEmpty) {
-      for (final c in widget.chapters) {
-        for (final b in c.blocks) {
-          final idx = b.text.toLowerCase().indexOf(q);
-          if (idx >= 0) {
-            final start = (idx - 16).clamp(0, b.text.length);
-            final end = (idx + q.length + 34).clamp(0, b.text.length);
-            hits.add((c.index, c.title, '…${b.text.substring(start, end)}…'));
-            break;
-          }
-        }
-        if (hits.length >= 30) break;
-      }
-    }
+    final q = _query.trim();
+    final hits = TextPositionIndex.search(widget.chapters, q).take(30).toList();
+    final index = TextPositionIndex();
 
     return AlertDialog(
       title: const Text('书内全文搜索'),
@@ -1491,7 +1791,12 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
                   : ListView.builder(
                       itemCount: hits.length,
                       itemBuilder: (_, i) {
-                        final (chapIdx, title, snippet) = hits[i];
+                        final hit = hits[i];
+                        final chapter = widget.chapters[hit.chapter];
+                        final title = chapter.title;
+                        final text = chapter.blocks[hit.block].text;
+                        final snippet =
+                            '…${text.substring(index.boundary(text, hit.start - 16), index.boundary(text, hit.end + 34, roundUp: true))}…';
                         return ListTile(
                           title: Text(
                             title,
@@ -1503,7 +1808,7 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          onTap: () => widget.onSelectChapter(chapIdx),
+                          onTap: () => widget.onSelectChapter(hit),
                         );
                       },
                     ),
@@ -1523,10 +1828,7 @@ class _BookSearchDialogState extends State<_BookSearchDialog> {
 
 /// Editorial light-novel scene break divider (`── ◇ ──`).
 class _SceneDividerWidget extends StatelessWidget {
-  const _SceneDividerWidget({
-    required this.paper,
-    this.verticalPadding = 14,
-  });
+  const _SceneDividerWidget({required this.paper, this.verticalPadding = 14});
 
   final PaperPreset paper;
   final double verticalPadding;

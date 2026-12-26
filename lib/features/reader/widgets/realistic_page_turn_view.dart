@@ -1,7 +1,9 @@
 import 'dart:math' as math;
+
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+
 import '../../../core/models/book.dart';
 import '../../../core/motion/lumina_motion.dart';
 import '../../../core/theme/paper_theme.dart';
@@ -42,10 +44,10 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
     with SingleTickerProviderStateMixin {
   static final SpringDescription _paperSettleSpring =
       SpringDescription.withDampingRatio(
-    mass: 1.0,
-    stiffness: 360.0,
-    ratio: 1.0, // Critically damped: smooth velocity-inherited settle, zero rebound
-  );
+        mass: 1.0,
+        stiffness: 360.0,
+        ratio: 1.0, // Critically damped: smooth velocity-inherited settle, zero rebound
+      );
 
   late PageController _slideController;
   late AnimationController _curlController;
@@ -63,57 +65,78 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
   @override
   void initState() {
     super.initState();
-    _slideController = PageController(initialPage: widget.currentPage);
-    _curlController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 340),
-    )
-      ..addListener(() {
-        final v = _curlController.value.clamp(0.0, 1.0);
-        _curlFrame.value = (progress: v, touchY: _curlFrame.value.touchY);
-      })
-      ..addStatusListener((status) {
-        if (status == AnimationStatus.completed ||
-            status == AnimationStatus.dismissed) {
-          final dir = _curlDirection;
-          final shouldCommit =
-              _animatingToFinish && _curlController.value >= 0.95;
-          if (_curlDirection != 0) {
-            setState(() {
-              _curlDirection = 0;
-              _animatingToFinish = false;
-            });
-          }
-          _curlFrame.value = (progress: 0.0, touchY: 0.5);
-
-          if (shouldCommit) {
-            if (dir > 0) {
-              if (widget.currentPage < widget.pageCount - 1) {
-                widget.onPageChanged(widget.currentPage + 1);
-              } else {
-                widget.onRequestNextChapter?.call();
+    _slideController = PageController(
+      initialPage: widget.currentPage,
+      keepPage: false,
+    );
+    _curlController =
+        AnimationController(
+            vsync: this,
+            duration: const Duration(milliseconds: 340),
+          )
+          ..addListener(() {
+            final v = _curlController.value.clamp(0.0, 1.0);
+            _curlFrame.value = (progress: v, touchY: _curlFrame.value.touchY);
+          })
+          ..addStatusListener((status) {
+            if (status == AnimationStatus.completed ||
+                status == AnimationStatus.dismissed) {
+              final dir = _curlDirection;
+              final shouldCommit =
+                  _animatingToFinish && _curlController.value >= 0.95;
+              if (_curlDirection != 0) {
+                setState(() {
+                  _curlDirection = 0;
+                  _animatingToFinish = false;
+                });
               }
-            } else if (dir < 0) {
-              if (widget.currentPage > 0) {
-                widget.onPageChanged(widget.currentPage - 1);
-              } else {
-                widget.onRequestPrevChapter?.call();
+              _curlFrame.value = (progress: 0.0, touchY: 0.5);
+
+              if (shouldCommit) {
+                if (dir > 0) {
+                  if (widget.currentPage < widget.pageCount - 1) {
+                    widget.onPageChanged(widget.currentPage + 1);
+                  } else {
+                    widget.onRequestNextChapter?.call();
+                  }
+                } else if (dir < 0) {
+                  if (widget.currentPage > 0) {
+                    widget.onPageChanged(widget.currentPage - 1);
+                  } else {
+                    widget.onRequestPrevChapter?.call();
+                  }
+                }
               }
             }
-          }
-        }
-      });
+          });
   }
 
   @override
   void didUpdateWidget(covariant RealisticPageTurnView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.mode != widget.mode ||
+        oldWidget.pageCount != widget.pageCount) {
+      _curlController.stop();
+      _curlDirection = 0;
+      _animatingToFinish = false;
+    }
     if (widget.mode == PageTurnMode.slide &&
-        _slideController.hasClients &&
-        _slideController.page?.round() != widget.currentPage) {
-      _slideController.jumpToPage(
-        widget.currentPage.clamp(0, math.max(0, widget.pageCount - 1)),
-      );
+        (oldWidget.mode != widget.mode ||
+            oldWidget.currentPage != widget.currentPage ||
+            oldWidget.pageCount != widget.pageCount)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !_slideController.hasClients ||
+            widget.mode != PageTurnMode.slide) {
+          return;
+        }
+        final target = widget.currentPage
+            .clamp(0, math.max(0, widget.pageCount - 1))
+            .toInt();
+        if (_slideController.page?.round() != target) {
+          _slideController.jumpToPage(target);
+        }
+      });
     }
   }
 
@@ -294,14 +317,16 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
       topPage = buildPageSurface(safeCurrent);
       bottomPage = buildPageSurface(
         hasNext ? safeCurrent + 1 : null,
-        boundaryHint:
-            widget.onRequestNextChapter != null ? '松开进入下一章 →' : '已是最后一页',
+        boundaryHint: widget.onRequestNextChapter != null
+            ? '松开进入下一章 →'
+            : '已是最后一页',
       );
     } else {
       topPage = buildPageSurface(
         hasPrev ? safeCurrent - 1 : null,
-        boundaryHint:
-            widget.onRequestPrevChapter != null ? '← 松开返回上一章' : '已是第一页',
+        boundaryHint: widget.onRequestPrevChapter != null
+            ? '← 松开返回上一章'
+            : '已是第一页',
       );
       bottomPage = buildPageSurface(safeCurrent);
     }
@@ -313,7 +338,10 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
         if (_curlController.isAnimating) return;
         _dragStartX = details.localPosition.dx;
         final touchY = (details.localPosition.dy / height).clamp(0.15, 0.85);
-        _curlFrame.value = (progress: _curlFrame.value.progress, touchY: touchY);
+        _curlFrame.value = (
+          progress: _curlFrame.value.progress,
+          touchY: touchY,
+        );
       },
       onHorizontalDragUpdate: (details) {
         if (_curlController.isAnimating) return;
@@ -323,7 +351,8 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
         if (_curlDirection == 0) {
           if (dx < -6 && (hasNext || widget.onRequestNextChapter != null)) {
             setState(() => _curlDirection = 1);
-          } else if (dx > 6 && (hasPrev || widget.onRequestPrevChapter != null)) {
+          } else if (dx > 6 &&
+              (hasPrev || widget.onRequestPrevChapter != null)) {
             setState(() => _curlDirection = -1);
           }
         }
@@ -340,7 +369,8 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
         if (_curlDirection == 0) return;
         final vx = details.primaryVelocity ?? 0.0;
         final currentP = _curlFrame.value.progress;
-        final committed = (_curlDirection == 1 && (currentP > 0.24 || vx < -320)) ||
+        final committed =
+            (_curlDirection == 1 && (currentP > 0.24 || vx < -320)) ||
             (_curlDirection == -1 && (currentP > 0.24 || vx > 320));
 
         _animatingToFinish = committed;
@@ -388,21 +418,22 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
           if (isActiveCurl)
             Positioned.fill(
               child: IgnorePointer(
-                child: ValueListenableBuilder<({double progress, double touchY})>(
-                  valueListenable: _curlFrame,
-                  builder: (context, frame, _) {
-                    final peelFraction = _curlDirection > 0
-                        ? frame.progress
-                        : (1.0 - frame.progress);
-                    return CustomPaint(
-                      painter: _PageCurlLightingPainter(
-                        peelFraction: peelFraction,
-                        touchYFraction: frame.touchY,
-                        paper: widget.paper,
-                      ),
-                    );
-                  },
-                ),
+                child:
+                    ValueListenableBuilder<({double progress, double touchY})>(
+                      valueListenable: _curlFrame,
+                      builder: (context, frame, _) {
+                        final peelFraction = _curlDirection > 0
+                            ? frame.progress
+                            : (1.0 - frame.progress);
+                        return CustomPaint(
+                          painter: _PageCurlLightingPainter(
+                            peelFraction: peelFraction,
+                            touchYFraction: frame.touchY,
+                            paper: widget.paper,
+                          ),
+                        );
+                      },
+                    ),
               ),
             ),
         ],
@@ -425,7 +456,10 @@ class _PageCurlClipper extends CustomClipper<Path> {
   Path getClip(Size size) {
     final foldX = size.width * (1.0 - peelFraction);
     // Subtle natural slant depending on whether finger grabs upper or lower edge
-    final slant = (touchYFraction - 0.5) * size.width * 0.14 *
+    final slant =
+        (touchYFraction - 0.5) *
+        size.width *
+        0.14 *
         math.sin(peelFraction * math.pi);
     final topX = (foldX + slant).clamp(-40.0, size.width + 40.0);
     final bottomX = (foldX - slant).clamp(-40.0, size.width + 40.0);
@@ -538,10 +572,14 @@ class _PageCurlLightingPainter extends CustomPainter {
     final baseBg = paper.background;
     final hsl = HSLColor.fromColor(baseBg);
     final shadowSide = hsl
-        .withLightness((hsl.lightness - (paper.isDark ? 0.03 : 0.11)).clamp(0.0, 1.0))
+        .withLightness(
+          (hsl.lightness - (paper.isDark ? 0.03 : 0.11)).clamp(0.0, 1.0),
+        )
         .toColor();
     final highlightSide = hsl
-        .withLightness((hsl.lightness + (paper.isDark ? 0.09 : 0.06)).clamp(0.0, 1.0))
+        .withLightness(
+          (hsl.lightness + (paper.isDark ? 0.09 : 0.06)).clamp(0.0, 1.0),
+        )
         .toColor();
 
     final backRect = Rect.fromLTRB(
@@ -579,19 +617,20 @@ class _PageCurlLightingPainter extends CustomPainter {
     canvas.drawPath(
       leftLipPath,
       Paint()
-        ..shader = LinearGradient(
-          colors: [
-            Colors.transparent,
-            Colors.black.withValues(alpha: paper.isDark ? 0.30 : 0.14),
-          ],
-        ).createShader(
-          Rect.fromLTRB(
-            math.min(topX, bottomX) - flapWidth - 20,
-            0,
-            math.max(topX, bottomX) - flapWidth + 10,
-            size.height,
-          ),
-        ),
+        ..shader =
+            LinearGradient(
+              colors: [
+                Colors.transparent,
+                Colors.black.withValues(alpha: paper.isDark ? 0.30 : 0.14),
+              ],
+            ).createShader(
+              Rect.fromLTRB(
+                math.min(topX, bottomX) - flapWidth - 20,
+                0,
+                math.max(topX, bottomX) - flapWidth + 10,
+                size.height,
+              ),
+            ),
     );
 
     // 4. Crisp subtle paper spine highlight along the curl crease
@@ -606,8 +645,9 @@ class _PageCurlLightingPainter extends CustomPainter {
     canvas.drawPath(
       creasePath,
       Paint()
-        ..color = (paper.isDark ? Colors.white : Colors.black)
-            .withValues(alpha: paper.isDark ? 0.12 : 0.14)
+        ..color = (paper.isDark ? Colors.white : Colors.black).withValues(
+          alpha: paper.isDark ? 0.12 : 0.14,
+        )
         ..strokeWidth = 1.0
         ..style = PaintingStyle.stroke,
     );

@@ -1,18 +1,21 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
+
 import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
+import 'reader_session.dart';
 import 'widgets/reader_control_panel.dart';
 
 /// High-performance PDFium-powered PDF reader with immersive mode and
 /// pull-down settings sheet (Kraft/Warm/Dark paper color filtering & brightness).
 class PdfReaderScreen extends ConsumerStatefulWidget {
-  const PdfReaderScreen({super.key, required this.book});
+  const PdfReaderScreen({super.key, this.session, required this.book});
 
+  final ReaderSession? session;
   final BookItem book;
 
   @override
@@ -24,14 +27,20 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
   bool _showChrome = false;
   int _currentPage = 1;
   int _totalPages = 1;
+  bool _ready = false;
+
+  late final ReaderSession _session =
+      widget.session ??
+      ReaderSession(widget.book, library: ref.read(libraryProvider.notifier));
 
   @override
   void initState() {
     super.initState();
-    _currentPage = widget.book.currentPage.clamp(1, 999999);
+    _currentPage = _session.page + 1;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      BrightnessService.instance
-          .applyReaderBrightness(ref.read(settingsProvider).brightness);
+      BrightnessService.instance.applyReaderBrightness(
+        ref.read(settingsProvider).brightness,
+      );
     });
   }
 
@@ -43,20 +52,21 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
 
   void _saveProgress(int page, int total) {
     if (total <= 0) return;
-    ref.read(libraryProvider.notifier).updateBookProgress(
-          bookId: widget.book.id,
-          progress: (page / total).clamp(0.0, 1.0),
-          currentPage: page,
-          chapterTitle: '第 $page / $total 页',
-        );
+    _session.checkpoint(
+      location: ReadingLocation(
+        kind: LocationKind.pdf,
+        revision: widget.book.fileHash,
+        page: page - 1,
+      ),
+      progress: (page / total).clamp(0.0, 1.0),
+      currentPage: page,
+      chapterTitle: '第 $page / $total 页',
+    );
   }
 
   void _openSettingsSheet() {
     setState(() => _showChrome = false);
-    showReaderSettingsSheet(
-      context,
-      showTypographyControls: false,
-    );
+    showReaderSettingsSheet(context, showTypographyControls: false);
   }
 
   @override
@@ -75,11 +85,17 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
         backgroundColor: paper.background,
         onViewerReady: (document, controller) {
           if (!mounted) return;
-          setState(() => _totalPages = document.pages.length);
+          setState(() {
+            _totalPages = document.pages.length;
+            if (_totalPages > 0) {
+              _currentPage = _currentPage.clamp(1, _totalPages);
+            }
+          });
+          _ready = true;
           _saveProgress(_currentPage, document.pages.length);
         },
         onPageChanged: (pageNumber) {
-          if (pageNumber == null || !mounted) return;
+          if (pageNumber == null || !mounted || !_ready) return;
           setState(() => _currentPage = pageNumber);
           _saveProgress(pageNumber, _totalPages);
         },
@@ -113,8 +129,9 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
               child: FluidOverlayBar(
                 visible: _showChrome,
                 fromTop: true,
-                backgroundColor:
-                    scheme.surfaceContainerLowest.withValues(alpha: 0.90),
+                backgroundColor: scheme.surfaceContainerLowest.withValues(
+                  alpha: 0.90,
+                ),
                 borderColor: scheme.outlineVariant.withValues(alpha: 0.35),
                 child: SafeArea(
                   bottom: false,
@@ -138,19 +155,13 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
                                 widget.book.title,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .titleSmall
+                                style: Theme.of(context).textTheme.titleSmall
                                     ?.copyWith(fontWeight: FontWeight.w700),
                               ),
                               Text(
                                 'PDF · 第 $_currentPage / $_totalPages 页',
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .bodySmall
-                                    ?.copyWith(
-                                      color: scheme.onSurfaceVariant,
-                                    ),
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(color: scheme.onSurfaceVariant),
                               ),
                             ],
                           ),
@@ -220,8 +231,9 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
                 borderRadius: const BorderRadius.vertical(
                   top: Radius.circular(24),
                 ),
-                backgroundColor:
-                    scheme.surfaceContainerLowest.withValues(alpha: 0.92),
+                backgroundColor: scheme.surfaceContainerLowest.withValues(
+                  alpha: 0.92,
+                ),
                 borderColor: scheme.outlineVariant.withValues(alpha: 0.45),
                 child: SafeArea(
                   top: false,
@@ -238,8 +250,9 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
                         ),
                         Expanded(
                           child: Slider(
-                            value:
-                                _currentPage.clamp(1, _totalPages).toDouble(),
+                            value: _currentPage
+                                .clamp(1, _totalPages)
+                                .toDouble(),
                             min: 1,
                             max: _totalPages.clamp(1, 999999).toDouble(),
                             onChanged: _totalPages > 1
@@ -247,9 +260,7 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
                                     final target = v.round();
                                     setState(() => _currentPage = target);
                                     if (_controller.isReady) {
-                                      _controller.goToPage(
-                                        pageNumber: target,
-                                      );
+                                      _controller.goToPage(pageNumber: target);
                                     }
                                   }
                                 : null,

@@ -27,6 +27,7 @@ class ReadingProgress {
     int? currentPage,
     double? scrollFraction,
     String? chapterTitle,
+    ReadingLocation? location,
   }) {
     _idle?.cancel();
     _pending = true;
@@ -41,6 +42,8 @@ class ReadingProgress {
         progress: progress.clamp(0.0, 1.0),
         currentChapterIndex: currentChapterIndex ?? b.currentChapterIndex,
         currentPage: currentPage ?? b.currentPage,
+        location: location,
+        clearLocation: location == null,
         scrollFraction: scrollFraction,
         clearScrollFraction: scrollFraction == null,
         chapterTitle: chapterTitle ?? b.chapterTitle,

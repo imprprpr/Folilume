@@ -10,13 +10,15 @@ import '../../core/parsers/comic_parser.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
+import 'reader_session.dart';
 import 'widgets/reader_control_panel.dart';
 
 /// Universal comic archive & animated media reader supporting CBZ/ZIP,
 /// CBT/TAR/TGZ/TBZ2/TXZ/ZST, CBR/RAR, CB7/7Z, and animated GIF/WebP/APNG.
 class ComicReaderScreen extends ConsumerStatefulWidget {
-  const ComicReaderScreen({super.key, required this.book});
+  const ComicReaderScreen({super.key, this.session, required this.book});
 
+  final ReaderSession? session;
   final BookItem book;
 
   @override
@@ -29,11 +31,30 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
   int _pageIndex = 0;
   bool _showChrome = false;
   late PageController _pageController;
+  ComicLayoutMode? _layout;
+  double _imageOffset = 0;
+  void _syncLayout(ComicLayoutMode layout) {
+    if (_layout == layout) return;
+    _layout = layout;
+    final previous = _pageController;
+    _pageController = PageController(
+      initialPage: ComicViewport.slot(_pageIndex, layout),
+      keepPage: false,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      previous.dispose();
+    });
+  }
+
+  late final ReaderSession _session =
+      widget.session ??
+      ReaderSession(widget.book, library: ref.read(libraryProvider.notifier));
 
   @override
   void initState() {
     super.initState();
-    _pageIndex = (widget.book.currentPage - 1).clamp(0, 999999);
+    _pageIndex = _session.page;
+    _imageOffset = _session.location?.fraction ?? 0;
     _pageController = PageController(initialPage: _pageIndex);
     _loadComic();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -60,6 +81,7 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
       final maxIdx = (parsed.pageCount - 1).clamp(0, 999999);
       final safeIdx = _pageIndex.clamp(0, maxIdx);
       setState(() {
+        _layout = null;
         _comic = parsed;
         _pageIndex = safeIdx;
       });
@@ -74,20 +96,25 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     final comic = _comic;
     if (comic == null || comic.pageCount == 0) return;
     final pageNum = pageIndex + 1;
-    ref
-        .read(libraryProvider.notifier)
-        .updateBookProgress(
-          bookId: widget.book.id,
-          progress: (pageNum / comic.pageCount).clamp(0.0, 1.0),
-          currentPage: pageNum,
-          chapterTitle: '第 $pageNum / ${comic.pageCount} 页',
-        );
+    _session.checkpoint(
+      location: ReadingLocation(
+        kind: LocationKind.comic,
+        revision: widget.book.fileHash,
+        page: pageIndex,
+        fraction: _imageOffset,
+        chapterKey: widget.book.fileHash,
+      ),
+      progress: (pageNum / comic.pageCount).clamp(0.0, 1.0),
+      currentPage: pageNum,
+      chapterTitle: '第 $pageNum / ${comic.pageCount} 页',
+    );
   }
 
   void _jumpToPage(int index, {required bool isDouble}) {
     final comic = _comic;
     if (comic == null || comic.pageCount == 0) return;
     final clamped = index.clamp(0, comic.pageCount - 1);
+    _imageOffset = 0;
     setState(() => _pageIndex = clamped);
     _saveProgress(clamped);
 
@@ -242,6 +269,7 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
         comicLayout == ComicLayoutMode.doublePage && width < 720
         ? ComicLayoutMode.single
         : comicLayout;
+    _syncLayout(effectiveLayout);
     final isDouble = effectiveLayout == ComicLayoutMode.doublePage;
     final comic = _comic;
 
@@ -520,11 +548,20 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen> {
     required int decodeWidth,
   }) {
     return ComicViewport(
+      physicalPage: _pageIndex,
+      fraction: _imageOffset,
+      onStripPosition: (index, fraction) {
+        if (!mounted) return;
+        _imageOffset = fraction;
+        if (index != _pageIndex) setState(() => _pageIndex = index);
+        _saveProgress(index);
+      },
       layout: layout,
       rtl: rtl,
       controller: _pageController,
       pageCount: comic.pageCount,
       onPageChanged: (index) {
+        _imageOffset = 0;
         setState(() => _pageIndex = index);
         _saveProgress(index);
       },

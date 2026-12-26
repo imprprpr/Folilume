@@ -17,13 +17,15 @@ import '../../core/sources/scoped_network_image.dart';
 import '../../core/theme/paper_theme.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
+import 'reader_session.dart';
 import 'widgets/reader_control_panel.dart';
 
 /// 在线阅读器：把网页书源解析出的章节图片直接渲染到阅读页。
 /// 支持单页、双页、条漫、日漫右→左、纸质护眼滤镜与章节切换。
 class OnlineMangaReaderScreen extends ConsumerStatefulWidget {
-  const OnlineMangaReaderScreen({super.key, required this.book});
+  const OnlineMangaReaderScreen({super.key, this.session, required this.book});
 
+  final ReaderSession? session;
   final BookItem book;
 
   @override
@@ -47,14 +49,34 @@ class _OnlineMangaReaderScreenState
   Timer? _toastTimer;
   bool _boundaryJumpPending = false;
   late PageController _pageController;
+  ComicLayoutMode? _layout;
+  double _imageOffset = 0;
+  void _syncLayout(ComicLayoutMode layout) {
+    if (_layout == layout) return;
+    _layout = layout;
+    final previous = _pageController;
+    _pageController = PageController(
+      initialPage: ComicViewport.slot(_pageIndex, layout),
+      keepPage: false,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      previous.dispose();
+    });
+  }
+
   RequestToken? _chaptersToken;
   RequestToken? _pagesToken;
   int _chapterLoadGeneration = 0;
 
+  late final ReaderSession _session =
+      widget.session ??
+      ReaderSession(widget.book, library: ref.read(libraryProvider.notifier));
+
   @override
   void initState() {
     super.initState();
-    _pageIndex = (widget.book.currentPage - 1).clamp(0, 999999).toInt();
+    _pageIndex = _session.page;
+    _imageOffset = _session.location?.fraction ?? 0;
     _pageController = PageController(initialPage: _pageIndex);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       BrightnessService.instance.applyReaderBrightness(
@@ -164,11 +186,19 @@ class _OnlineMangaReaderScreenState
         });
         return;
       }
-      final target = widget.book.currentChapterIndex
-          .clamp(0, chapters.length - 1)
-          .toInt();
-      final targetPage = target == widget.book.currentChapterIndex
-          ? (widget.book.currentPage - 1).clamp(0, 999999).toInt()
+      final keys = [
+        for (final c in chapters)
+          ReaderSession.key(c.url.isEmpty ? c.title : c.url),
+      ];
+      final saved = _session.location;
+      final target = ReaderSession.resolveChapter(
+        keys,
+        saved?.chapterKey,
+        _session.chapter,
+      );
+      final targetPage =
+          target == _session.chapter || keys[target] == saved?.chapterKey
+          ? _session.page
           : 0;
       setState(() {
         _bookInfo = info;
@@ -176,7 +206,11 @@ class _OnlineMangaReaderScreenState
         _chapterIndex = target;
         _loadingChapters = false;
       });
-      await _loadChapter(target, targetPage: targetPage);
+      await _loadChapter(
+        target,
+        targetPage: targetPage,
+        fraction: saved?.fraction ?? 0,
+      );
     } on RequestCancelledException {
       return;
     } catch (e) {
@@ -195,6 +229,7 @@ class _OnlineMangaReaderScreenState
   Future<void> _loadChapter(
     int index, {
     int targetPage = 0,
+    double fraction = 0,
     bool startAtLastPage = false,
   }) async {
     final source = _source;
@@ -247,17 +282,8 @@ class _OnlineMangaReaderScreenState
           ? (bundle.images.length - 1)
           : targetPage;
       final safePage = desiredPage.clamp(0, bundle.images.length - 1).toInt();
-      final width = MediaQuery.sizeOf(context).width;
-      final settings = ref.read(settingsProvider);
-      final isDouble =
-          settings.comicLayout == ComicLayoutMode.doublePage && width >= 720;
-      final initialPage = isDouble ? safePage ~/ 2 : safePage;
-      final oldController = _pageController;
-      _pageController = PageController(initialPage: initialPage);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        oldController.dispose();
-      });
-
+      _layout = null;
+      _imageOffset = fraction;
       setState(() {
         _images = bundle.images;
         _pageIndex = safePage;
@@ -342,20 +368,27 @@ class _OnlineMangaReaderScreenState
       0.0,
       1.0,
     );
-    ref
-        .read(libraryProvider.notifier)
-        .updateBookProgress(
-          bookId: widget.book.id,
-          progress: progress.toDouble(),
-          currentChapterIndex: _chapterIndex,
-          currentPage: pageIndex + 1,
-          chapterTitle: chapter.title,
-        );
+    _session.checkpoint(
+      location: ReadingLocation(
+        kind: LocationKind.comic,
+        revision: widget.book.fileHash,
+        page: pageIndex,
+        fraction: _imageOffset,
+        chapterKey: ReaderSession.key(
+          chapter.url.isEmpty ? chapter.title : chapter.url,
+        ),
+      ),
+      progress: progress.toDouble(),
+      currentChapterIndex: _chapterIndex,
+      currentPage: pageIndex + 1,
+      chapterTitle: chapter.title,
+    );
   }
 
   void _jumpToPage(int index, {required bool isDouble}) {
     if (_images.isEmpty) return;
     final clamped = index.clamp(0, _images.length - 1).toInt();
+    _imageOffset = 0;
     setState(() => _pageIndex = clamped);
     _saveProgress(clamped);
     if (_pageController.hasClients) {
@@ -484,7 +517,11 @@ class _OnlineMangaReaderScreenState
       });
       _loadChapters();
     } else {
-      _loadChapter(_chapterIndex, targetPage: _pageIndex);
+      _loadChapter(
+        _chapterIndex,
+        targetPage: _pageIndex,
+        fraction: _imageOffset,
+      );
     }
   }
 
@@ -681,9 +718,11 @@ class _OnlineMangaReaderScreenState
 
   @override
   Widget build(BuildContext context) {
-    ref.watch(sourceSessionRevisionsProvider.select(
-      (revisions) => revisions[_source?.id ?? widget.book.sourceId],
-    ));
+    ref.watch(
+      sourceSessionRevisionsProvider.select(
+        (revisions) => revisions[_source?.id ?? widget.book.sourceId],
+      ),
+    );
     final (
       paperPresetId,
       comicLayout,
@@ -708,6 +747,7 @@ class _OnlineMangaReaderScreenState
         comicLayout == ComicLayoutMode.doublePage && width < 720
         ? ComicLayoutMode.single
         : comicLayout;
+    _syncLayout(effectiveLayout);
     final isDouble = effectiveLayout == ComicLayoutMode.doublePage;
     final images = _images;
 
@@ -1124,12 +1164,21 @@ class _OnlineMangaReaderScreenState
     required bool isDouble,
   }) {
     return ComicViewport(
+      physicalPage: _pageIndex,
+      fraction: _imageOffset,
+      onStripPosition: (index, fraction) {
+        if (!mounted) return;
+        _imageOffset = fraction;
+        if (index != _pageIndex) setState(() => _pageIndex = index);
+        _saveProgress(index);
+      },
       layout: layout,
       rtl: rtl,
       controller: _pageController,
       pageCount: images.length,
       onScroll: _handleBoundaryOverscroll,
       onPageChanged: (index) {
+        _imageOffset = 0;
         setState(() => _pageIndex = index);
         _saveProgress(index);
         _prefetchAround(isDouble ? index + 1 : index);

@@ -1,5 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'reading_location.dart';
+export 'reading_location.dart';
+
 enum BookFormat {
   epub('EPUB', 'epub', isComic: false, isReflowable: true),
   mobi('MOBI/AZW', 'mobi', isComic: false, isReflowable: true),
@@ -287,6 +290,7 @@ class BookmarkEntry {
     required this.chapterIndex,
     required this.pageIndex,
     this.scrollFraction,
+    this.location,
     required this.label,
     required this.excerpt,
     required this.createdAt,
@@ -296,6 +300,7 @@ class BookmarkEntry {
   final int chapterIndex;
   final int pageIndex;
   final double? scrollFraction;
+  final ReadingLocation? location;
   final String label;
   final String excerpt;
   final DateTime createdAt;
@@ -304,6 +309,7 @@ class BookmarkEntry {
     'id': id,
     'chapterIndex': chapterIndex,
     'pageIndex': pageIndex,
+    if (location != null) 'location': location!.toJson(),
     if (scrollFraction != null) 'scrollFraction': scrollFraction,
     'label': label,
     'excerpt': excerpt,
@@ -313,6 +319,7 @@ class BookmarkEntry {
   factory BookmarkEntry.fromJson(Map<String, dynamic> json) => BookmarkEntry(
     id: json['id'] as String? ?? '',
     chapterIndex: (json['chapterIndex'] as num?)?.toInt() ?? 0,
+    location: ReadingLocation.parse(json['location']),
     scrollFraction: (json['scrollFraction'] as num?)?.toDouble(),
     pageIndex: (json['pageIndex'] as num?)?.toInt() ?? 0,
     label: json['label'] as String? ?? '书签',
@@ -340,6 +347,7 @@ class BookItem {
     this.currentChapterIndex = 0,
     this.currentPage = 1,
     this.scrollFraction,
+    this.location,
     this.chapterTitle = '',
     this.bookmarks = const [],
     this.isFavorite = false,
@@ -366,6 +374,7 @@ class BookItem {
   final int currentChapterIndex;
   final int currentPage;
   final double? scrollFraction;
+  final ReadingLocation? location;
   final String chapterTitle;
   final List<BookmarkEntry> bookmarks;
   final bool isFavorite;
@@ -392,6 +401,8 @@ class BookItem {
     int? currentPage,
     double? scrollFraction,
     bool clearScrollFraction = false,
+    ReadingLocation? location,
+    bool clearLocation = false,
     String? chapterTitle,
     List<BookmarkEntry>? bookmarks,
     bool? isFavorite,
@@ -417,6 +428,7 @@ class BookItem {
       progress: progress ?? this.progress,
       currentChapterIndex: currentChapterIndex ?? this.currentChapterIndex,
       currentPage: currentPage ?? this.currentPage,
+      location: clearLocation ? null : location ?? this.location,
       scrollFraction: clearScrollFraction
           ? null
           : scrollFraction ?? this.scrollFraction,
@@ -447,6 +459,7 @@ class BookItem {
     'progress': progress,
     'currentChapterIndex': currentChapterIndex,
     'currentPage': currentPage,
+    if (location != null) 'location': location!.toJson(),
     if (scrollFraction != null) 'scrollFraction': scrollFraction,
     'chapterTitle': chapterTitle,
     'bookmarks': bookmarks.map((b) => b.toJson()).toList(),
@@ -476,6 +489,7 @@ class BookItem {
         : null,
     progress: (json['progress'] as num?)?.toDouble() ?? 0.0,
     currentChapterIndex: (json['currentChapterIndex'] as num?)?.toInt() ?? 0,
+    location: ReadingLocation.parse(json['location']),
     scrollFraction: (json['scrollFraction'] as num?)?.toDouble(),
     currentPage: (json['currentPage'] as num?)?.toInt() ?? 1,
     chapterTitle: json['chapterTitle'] as String? ?? '',
