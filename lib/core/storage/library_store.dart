@@ -1,3 +1,4 @@
+import 'reading_progress_store.dart';
 import 'safe_index.dart';
 
 import 'dart:async';
@@ -93,8 +94,19 @@ class LibraryStore {
   final Directory? directory;
   late final _books = SafeIndex<BookItem>(_indexFile, _parseBooks);
   late final _sources = SafeIndex<BookSource>(_sourcesFile, _parseSources);
+  late final ReadingProgressStore progressStore = ReadingProgressStore(
+    _progressFile,
+  );
   bool get recoveredBooks => _books.recovered;
   bool get recoveredSources => _sources.recovered;
+  bool get recoveredProgress => progressStore.recovered;
+
+  bool _loadedFromDiskVault = false;
+
+  /// True for real disk-backed vaults (both default app support dir and
+  /// explicit test [directory]). False only for pure in-memory test subclasses
+  /// that override [loadBooks]/[saveBooks] without touching disk.
+  bool get usesSeparatedProgress => directory != null || _loadedFromDiskVault;
 
   /// Number of times full metadata extraction was actually invoked (used in P2
   /// regression tests to verify duplicate files skip parsing).
@@ -161,6 +173,11 @@ class LibraryStore {
     return File(p.join(dir.path, 'library_index.json'));
   }
 
+  Future<File> _progressFile() async {
+    final dir = await _vaultDir();
+    return File(p.join(dir.path, 'reading_progress.json'));
+  }
+
   List<BookItem> _parseBooks(String raw) {
     final ids = <String>{};
     return (jsonDecode(raw) as List).map((row) {
@@ -179,16 +196,40 @@ class LibraryStore {
   }
 
   Future<List<BookItem>> loadBooks() async {
-    final items = await _books.read();
-    items.sort(
+    _loadedFromDiskVault = true;
+    final catalog = await _books.read();
+    final progressSnap = await progressStore.load();
+    final merged = catalog.map((book) {
+      final rec = progressSnap.records[book.id];
+      return rec != null ? rec.applyTo(book) : book;
+    }).toList();
+    merged.sort(
       (a, b) =>
           (b.lastOpenedAt ?? b.addedAt).compareTo(a.lastOpenedAt ?? a.addedAt),
     );
-    return items;
+    return merged;
   }
 
   Future<void> saveBooks(List<BookItem> books) =>
       _books.write(jsonEncode(books.map((b) => b.toJson()).toList()));
+
+  /// Saves ONLY the changed high-frequency reading progress records into
+  /// `reading_progress.json` without rewriting `library_index.json`.
+  Future<void> saveProgressBatch(Map<String, ReadingProgressRecord> dirty) =>
+      progressStore.upsertMany(dirty);
+
+  Future<void> removeProgressForBooks(Iterable<String> bookIds) =>
+      progressStore.removeBooks(bookIds);
+
+  Future<void> unmarkDeletedProgress(Iterable<String> bookIds) =>
+      progressStore.unmarkDeleted(bookIds);
+
+  /// Merges all latest reading progress back into legacy `library_index.json`
+  /// so downgrading to v1.5.0 preserves every reading position.
+  Future<void> exportLegacyMergedIndex() async {
+    final merged = await loadBooks();
+    await saveBooks(merged);
+  }
 
   Future<ReaderSettings> loadSettings() async {
     try {

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/book.dart';
+import '../../core/storage/reading_progress_store.dart';
 import '../../core/storage/store_provider.dart';
 import '../../core/storage/safe_index.dart';
 
@@ -25,6 +26,10 @@ class LibraryState {
     this.favoritesOnly = false,
     this.comicsOnly = false,
     this.statusMessage,
+    this.lastSavedAt,
+    this.hasUnsavedChanges = false,
+    this.lastSaveError,
+    this.catalogRevision = 0,
   });
 
   final List<BookItem> books;
@@ -37,6 +42,10 @@ class LibraryState {
   final bool favoritesOnly;
   final bool comicsOnly;
   final String? statusMessage;
+  final DateTime? lastSavedAt;
+  final bool hasUnsavedChanges;
+  final String? lastSaveError;
+  final int catalogRevision;
 
   List<BookItem> get filteredBooks {
     final q = searchQuery.trim().toLowerCase();
@@ -79,6 +88,11 @@ class LibraryState {
     bool? comicsOnly,
     String? statusMessage,
     bool clearStatus = false,
+    DateTime? lastSavedAt,
+    bool? hasUnsavedChanges,
+    String? lastSaveError,
+    bool clearLastSaveError = false,
+    int? catalogRevision,
   }) {
     return LibraryState(
       books: books ?? this.books,
@@ -95,6 +109,12 @@ class LibraryState {
       favoritesOnly: favoritesOnly ?? this.favoritesOnly,
       comicsOnly: comicsOnly ?? this.comicsOnly,
       statusMessage: clearStatus ? null : (statusMessage ?? this.statusMessage),
+      lastSavedAt: lastSavedAt ?? this.lastSavedAt,
+      hasUnsavedChanges: hasUnsavedChanges ?? this.hasUnsavedChanges,
+      lastSaveError: clearLastSaveError
+          ? null
+          : (lastSaveError ?? this.lastSaveError),
+      catalogRevision: catalogRevision ?? this.catalogRevision,
     );
   }
 }
@@ -140,7 +160,9 @@ class LibraryNotifier extends Notifier<LibraryState> {
         collections: cols,
         isLoading: false,
       );
-      if (store.recoveredBooks) _notice('已从上一份备份恢复书库，损坏的原件已保留');
+      if (store.recoveredBooks || store.recoveredProgress) {
+        _notice('已从上一份备份恢复书库，损坏的原件已保留');
+      }
       return true;
     } catch (_) {
       if (ref.mounted) {
@@ -151,6 +173,31 @@ class LibraryNotifier extends Notifier<LibraryState> {
     }
   }
 
+  /// Reloads books and collections from disk (e.g. after P5 restore or rescan).
+  Future<bool> reloadFromStore() => _queue.run(() async {
+    final store = ref.read(libraryStoreProvider);
+    store.progressStore.invalidateCache();
+    try {
+      final loaded = await store.loadBooks();
+      final cols = await store.loadCollections();
+      _reading.markSaved();
+      if (ref.mounted) {
+        state = state.copyWith(
+          books: loaded,
+          collections: cols,
+          isLoading: false,
+          hasUnsavedChanges: false,
+          clearLastSaveError: true,
+          catalogRevision: state.catalogRevision + 1,
+        );
+      }
+      return true;
+    } catch (_) {
+      _notice('重新加载书库失败，请检查存储状态');
+      return false;
+    }
+  });
+
   Future<T> _commit<T>(T failure, Future<T> Function() action) =>
       _queue.run(() async {
         if (!await ready) {
@@ -159,20 +206,103 @@ class LibraryNotifier extends Notifier<LibraryState> {
         }
         try {
           return await action();
-        } catch (_) {
+        } catch (e) {
+          if (ref.mounted) {
+            state = state.copyWith(
+              hasUnsavedChanges: _reading.pending || state.hasUnsavedChanges,
+              lastSaveError: '书库保存失败：$e',
+            );
+          }
           _notice('书库保存失败，请检查可用空间后重试');
           return failure;
         }
       });
 
   Future<void> _publish(List<BookItem> books) async {
-    await ref.read(libraryStoreProvider).saveBooks(books);
+    final store = ref.read(libraryStoreProvider);
+    await store.saveBooks(books);
+    // Keep reading_progress.json in sync if any books had pending progress
+    if (store.usesSeparatedProgress &&
+        _reading.pending &&
+        _reading.dirtyBookIds.isNotEmpty) {
+      final dirtyMap = <String, ReadingProgressRecord>{};
+      for (final b in books) {
+        if (_reading.dirtyBookIds.contains(b.id)) {
+          dirtyMap[b.id] = ReadingProgressRecord.fromBook(b);
+        }
+      }
+      if (dirtyMap.isNotEmpty) {
+        await store.saveProgressBatch(dirtyMap);
+      }
+    }
     _reading.markSaved();
-    if (ref.mounted) state = state.copyWith(books: books);
+    if (ref.mounted) {
+      state = state.copyWith(
+        books: books,
+        lastSavedAt: DateTime.now(),
+        hasUnsavedChanges: false,
+        clearLastSaveError: true,
+        catalogRevision: state.catalogRevision + 1,
+      );
+    }
   }
 
+  /// High-frequency progress flush: writes ONLY dirty records into
+  /// `reading_progress.json` without touching `library_index.json`.
   Future<void> flushProgress() => _commit<void>(null, () async {
-    if (_reading.pending) await _publish(state.books);
+    if (!_reading.pending || _reading.dirtyBookIds.isEmpty) return;
+    final store = ref.read(libraryStoreProvider);
+    final dirtyIds = _reading.dirtyBookIds;
+    if (!store.usesSeparatedProgress) {
+      await _publish(state.books);
+      return;
+    }
+    final dirtyMap = <String, ReadingProgressRecord>{};
+    for (final book in state.books) {
+      if (dirtyIds.contains(book.id)) {
+        dirtyMap[book.id] = ReadingProgressRecord.fromBook(book);
+      }
+    }
+    if (dirtyMap.isEmpty) {
+      _reading.markSaved(savedBookIds: dirtyIds);
+      return;
+    }
+    await store.saveProgressBatch(dirtyMap);
+    _reading.markSaved(savedBookIds: dirtyMap.keys);
+    if (ref.mounted) {
+      state = state.copyWith(
+        lastSavedAt: DateTime.now(),
+        hasUnsavedChanges: _reading.pending,
+        clearLastSaveError: true,
+      );
+    }
+  });
+
+  /// Manually retries saving any pending progress or unsaved library changes.
+  Future<bool> retrySave() => _commit<bool>(false, () async {
+    if (_reading.pending && _reading.dirtyBookIds.isNotEmpty) {
+      final dirtyIds = _reading.dirtyBookIds;
+      final dirtyMap = <String, ReadingProgressRecord>{};
+      for (final book in state.books) {
+        if (dirtyIds.contains(book.id)) {
+          dirtyMap[book.id] = ReadingProgressRecord.fromBook(book);
+        }
+      }
+      if (dirtyMap.isNotEmpty) {
+        await ref.read(libraryStoreProvider).saveProgressBatch(dirtyMap);
+      }
+      _reading.markSaved(savedBookIds: dirtyIds);
+    } else {
+      await _publish(state.books);
+    }
+    if (ref.mounted) {
+      state = state.copyWith(
+        lastSavedAt: DateTime.now(),
+        hasUnsavedChanges: false,
+        clearLastSaveError: true,
+      );
+    }
+    return true;
   });
 
   void setSearchQuery(String query) {
@@ -263,7 +393,12 @@ class LibraryNotifier extends Notifier<LibraryState> {
         changed = true;
       }
     }
-    if (changed) await _publish(current);
+    if (changed) {
+      await ref
+          .read(libraryStoreProvider)
+          .unmarkDeletedProgress(added.map((b) => b.id));
+      await _publish(current);
+    }
     return added;
   }
 
@@ -416,15 +551,31 @@ class LibraryNotifier extends Notifier<LibraryState> {
   });
 
   Future<void> markBookOpened(String bookId) => _commit<void>(null, () async {
-    var matched = false;
+    final store = ref.read(libraryStoreProvider);
+    BookItem? target;
     final now = DateTime.now();
     final updated = state.books.map((b) {
       if (b.id != bookId) return b;
-      matched = true;
-      return b.copyWith(lastOpenedAt: now);
+      target = b.copyWith(lastOpenedAt: now);
+      return target!;
     }).toList();
-    if (matched) {
-      await _publish(updated);
+    if (target != null) {
+      if (!store.usesSeparatedProgress) {
+        await _publish(updated);
+        return;
+      }
+      final rec = ReadingProgressRecord.fromBook(
+        target!,
+        updatedAtMicros: now.microsecondsSinceEpoch,
+      );
+      await store.saveProgressBatch({bookId: rec});
+      if (ref.mounted) {
+        state = state.copyWith(
+          books: updated,
+          lastSavedAt: DateTime.now(),
+          clearLastSaveError: true,
+        );
+      }
     }
   });
 
@@ -437,18 +588,22 @@ class LibraryNotifier extends Notifier<LibraryState> {
     ReadingLocation? location,
     String? chapterTitle,
   }) => _commit<void>(null, () async {
-    state = state.copyWith(
-      books: _reading.record(
-        state.books,
-        bookId: bookId,
-        progress: progress,
-        currentChapterIndex: currentChapterIndex,
-        currentPage: currentPage,
-        scrollFraction: scrollFraction,
-        location: location,
-        chapterTitle: chapterTitle,
-      ),
+    final nextBooks = _reading.record(
+      state.books,
+      bookId: bookId,
+      progress: progress,
+      currentChapterIndex: currentChapterIndex,
+      currentPage: currentPage,
+      scrollFraction: scrollFraction,
+      location: location,
+      chapterTitle: chapterTitle,
     );
+    if (!identical(nextBooks, state.books)) {
+      state = state.copyWith(
+        books: nextBooks,
+        hasUnsavedChanges: _reading.pending,
+      );
+    }
   });
 
   Future<bool> addBookmark({
@@ -494,8 +649,10 @@ class LibraryNotifier extends Notifier<LibraryState> {
 
   Future<void> deleteBook(BookItem book) => _commit<void>(null, () async {
     final store = ref.read(libraryStoreProvider);
+    _reading.discardBooks([book.id]);
     final updated = state.books.where((b) => b.id != book.id).toList();
     await _publish(updated);
+    await store.removeProgressForBooks([book.id]);
     await store.deleteBookFiles(book);
   });
 
@@ -504,6 +661,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
   Future<int> deleteBooks(Set<String> bookIds) => _commit<int>(0, () async {
     if (bookIds.isEmpty) return 0;
     final store = ref.read(libraryStoreProvider);
+    _reading.discardBooks(bookIds);
     final removed = <BookItem>[];
     final kept = <BookItem>[];
     for (final book in state.books) {
@@ -515,6 +673,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
     }
     if (removed.isEmpty) return 0;
     await _publish(kept);
+    await store.removeProgressForBooks(removed.map((b) => b.id));
     for (final book in removed) {
       await store.deleteBookFiles(book);
     }
