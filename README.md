@@ -1,6 +1,13 @@
 <div align="center">
 
-<img src="docs/images/preview.png" alt="Lumina Read Preview" width="100%" />
+# Lumina Read
+
+<p align="center">
+  <img src="docs/images/screen_bookshelf.png" alt="深色书架主页" width="23.5%" />
+  <img src="docs/images/screen_reader_settings.png" alt="牛皮纸阅读与外观亮度面板" width="23.5%" />
+  <img src="docs/images/screen_comic.png" alt="漫画按需阅读与存图" width="23.5%" />
+  <img src="docs/images/screen_storage.png" alt="存储统计、整库备份与应用内更新" width="23.5%" />
+</p>
 
 **专为 Android · Windows · macOS 打造的跨平台电子书与漫画阅读器，融合 Google AI-Era 视觉语言与流式大书库内核**
 
@@ -12,7 +19,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-JVM%2017-7F52FF?style=flat)](https://kotlinlang.org/)
 [![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20Windows%20%7C%20macOS-F59E0B?style=flat)](#快速上手)
 
-[项目简介](#项目简介) · [特性速览](#特性速览) · [技术栈](#技术栈) · [架构总览](#架构总览) · [性能实测](#性能实测) · [快速上手](#快速上手) · [备份与更新](#备份与更新) · [版本演进](#版本演进) · [常见排查 (FAQ)](#常见排查-faq)
+[项目简介](#项目简介) · [实机演示](#实机演示) · [特性速览](#特性速览) · [技术栈](#技术栈) · [架构总览](#架构总览) · [性能实测](#性能实测) · [快速上手](#快速上手) · [备份与更新](#备份与更新) · [版本演进](#版本演进) · [常见排查 (FAQ)](#常见排查-faq)
 
 </div>
 
@@ -28,6 +35,17 @@
 - **迁移与护眼体验割裂**：换机备份容易漏原书或误带敏感登录凭据；夜间与长时间阅读缺少真正自然的纸质纹理、壁纸取色与手势控光。
 
 **Lumina Read** 围绕以上痛点构建了一套三端统一的本地优先阅读与管理体系：以 **Flutter + Material 3 Expressive** 驱动界面，以**流式按需解析 + 独立进度索引 + 脱敏整库备份**保障大文件与大书库的流畅与安全，并在 Android 侧内置原生 **Rhino + Jsoup + OkHttp** 网页书源与漫画压缩包引擎。
+
+---
+
+## 实机演示
+
+> 以下均为 Android 17（V2454A）运行 `v1.6.0+13` 的真实实机截屏（点击图片可查看大图）。
+
+| 浅色书架外观 | 牛皮纸质感正文与阅读栏 | 动态主题色与 7 套纸质预设 |
+| :---: | :---: | :---: |
+| <img src="docs/images/screen_bookshelf_light.png" alt="浅色书架外观" width="260" /> | <img src="docs/images/screen_reader.png" alt="牛皮纸质感正文与阅读栏" width="260" /> | <img src="docs/images/screen_appearance.png" alt="动态主题色与 7 套纸质预设" width="260" /> |
+| 浅/深双外观即时切换、最近续读卡片与多维排序 | 牛皮纸纤维纹理、书内搜索、书签与章节快进 | 4 套光谱主题色、7 套纸质实时预览与分层 UA |
 
 ---
 
