@@ -16,6 +16,7 @@ import '../../core/update/app_update_service.dart';
 import '../../core/widgets/input_dialog.dart';
 import '../settings/settings_provider.dart';
 import '../update/app_update_dialog.dart';
+import 'storage_backup_sheets.dart';
 
 class AppearanceTab extends ConsumerStatefulWidget {
   const AppearanceTab({super.key});
@@ -788,6 +789,8 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                 ),
               ),
             ),
+            const SizedBox(height: 14),
+            const StorageAndBackupCard(),
             const SizedBox(height: 14),
             Card(
               child: Padding(

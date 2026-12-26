@@ -1,10 +1,12 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/book.dart';
+import '../../core/storage/library_store.dart';
 import '../../core/storage/reading_progress_store.dart';
 import '../../core/storage/store_provider.dart';
 import '../../core/storage/safe_index.dart';
@@ -12,6 +14,62 @@ import '../../core/storage/safe_index.dart';
 import '../reader/reading_progress.dart';
 export '../../core/storage/store_provider.dart';
 export '../settings/settings_provider.dart';
+
+enum BatchImportItemOutcome {
+  added,
+  duplicate,
+  repaired,
+  skipped,
+  failed,
+  cancelled,
+}
+
+@immutable
+class BatchImportItemResult {
+  const BatchImportItemResult({
+    required this.path,
+    required this.outcome,
+    this.bookId,
+    this.reason,
+  });
+
+  final String path;
+  final BatchImportItemOutcome outcome;
+  final String? bookId;
+  final String? reason;
+}
+
+@immutable
+class BatchImportReport {
+  const BatchImportReport({required this.items});
+
+  final List<BatchImportItemResult> items;
+
+  int get addedCount =>
+      items.where((i) => i.outcome == BatchImportItemOutcome.added).length;
+  int get duplicateCount =>
+      items.where((i) => i.outcome == BatchImportItemOutcome.duplicate).length;
+  int get repairedCount =>
+      items.where((i) => i.outcome == BatchImportItemOutcome.repaired).length;
+  int get skippedCount =>
+      items.where((i) => i.outcome == BatchImportItemOutcome.skipped).length;
+  int get failedCount =>
+      items.where((i) => i.outcome == BatchImportItemOutcome.failed).length;
+  int get cancelledCount =>
+      items.where((i) => i.outcome == BatchImportItemOutcome.cancelled).length;
+
+  List<String> get failedPaths => items
+      .where((i) => i.outcome == BatchImportItemOutcome.failed)
+      .map((i) => i.path)
+      .toList(growable: false);
+
+  bool get hasFailures => failedCount > 0;
+}
+
+/// Memoizes filteredBooks and lastReadBook per [LibraryState] instance so
+/// 1,000-book shelves never recompute filters on repeated reads.
+final Expando<List<BookItem>> _filteredCache = Expando<List<BookItem>>();
+final Expando<BookItem> _lastReadCache = Expando<BookItem>();
 
 @immutable
 class LibraryState {
@@ -48,8 +106,10 @@ class LibraryState {
   final int catalogRevision;
 
   List<BookItem> get filteredBooks {
+    final cached = _filteredCache[this];
+    if (cached != null) return cached;
     final q = searchQuery.trim().toLowerCase();
-    return books.where((b) {
+    final result = books.where((b) {
       if (comicsOnly && !b.format.isComic) return false;
       if (formatFilter != null && b.format != formatFilter) return false;
       if (favoritesOnly && !b.isFavorite) return false;
@@ -61,17 +121,27 @@ class LibraryState {
       return b.title.toLowerCase().contains(q) ||
           b.author.toLowerCase().contains(q) ||
           b.format.badge.toLowerCase().contains(q);
-    }).toList();
+    }).toList(growable: false);
+    _filteredCache[this] = result;
+    return result;
   }
 
   BookItem? get lastReadBook {
     if (books.isEmpty) return null;
-    final opened = books.where((b) => b.lastOpenedAt != null).toList();
-    if (opened.isNotEmpty) {
-      opened.sort((a, b) => b.lastOpenedAt!.compareTo(a.lastOpenedAt!));
-      return opened.first;
+    final cached = _lastReadCache[this];
+    if (cached != null) return cached;
+    BookItem? best;
+    DateTime? bestTime;
+    for (final b in books) {
+      final t = b.lastOpenedAt;
+      if (t != null && (bestTime == null || t.isAfter(bestTime))) {
+        best = b;
+        bestTime = t;
+      }
     }
-    return books.first;
+    final result = best ?? books.first;
+    _lastReadCache[this] = result;
+    return result;
   }
 
   LibraryState copyWith({
@@ -394,12 +464,142 @@ class LibraryNotifier extends Notifier<LibraryState> {
       }
     }
     if (changed) {
-      await ref
-          .read(libraryStoreProvider)
-          .unmarkDeletedProgress(added.map((b) => b.id));
+      final store = ref.read(libraryStoreProvider);
+      if (store.usesSeparatedProgress) {
+        await store.unmarkDeletedProgress(added.map((b) => b.id));
+      }
       await _publish(current);
     }
     return added;
+  }
+
+  Future<BatchImportReport> importPathsDetailed(
+    List<String> paths, {
+    ImportCancelToken? cancelToken,
+  }) async {
+    if (paths.isEmpty) return const BatchImportReport(items: []);
+    if (!await ready) {
+      _notice('书库不可用，未导入文件');
+      return BatchImportReport(
+        items: paths
+            .map(
+              (path) => BatchImportItemResult(
+                path: path,
+                outcome: BatchImportItemOutcome.failed,
+                reason: '书库不可用',
+              ),
+            )
+            .toList(),
+      );
+    }
+    _imports++;
+    if (ref.mounted) {
+      state = state.copyWith(isImporting: true, clearStatus: true);
+    }
+    final store = ref.read(libraryStoreProvider);
+    final prepared = <BookItem>[];
+    final itemResults = <BatchImportItemResult>[];
+    final existingIds = {for (final b in state.books) b.id};
+    final existingMissingBefore = <String>{
+      for (final b in state.books)
+        if (!b.isOnlineManga &&
+            b.filePath.isNotEmpty &&
+            !File(b.filePath).existsSync())
+          b.id,
+    };
+
+    try {
+      for (final path in paths) {
+        if (cancelToken != null && cancelToken.isCancelled) {
+          itemResults.add(
+            BatchImportItemResult(
+              path: path,
+              outcome: BatchImportItemOutcome.cancelled,
+              reason: '已取消',
+            ),
+          );
+          continue;
+        }
+        try {
+          final book = cancelToken == null
+              ? await store.importFile(path, [...state.books, ...prepared])
+              : await store.importFileStreamed(
+                  path,
+                  [...state.books, ...prepared],
+                  cancelToken: cancelToken,
+                );
+          if (book == null) {
+            itemResults.add(
+              BatchImportItemResult(
+                path: path,
+                outcome: BatchImportItemOutcome.skipped,
+                reason: '文件不存在或格式不受支持',
+              ),
+            );
+          } else if (existingIds.contains(book.id)) {
+            final wasRepaired =
+                existingMissingBefore.contains(book.id) &&
+                File(book.filePath).existsSync();
+            itemResults.add(
+              BatchImportItemResult(
+                path: path,
+                outcome: wasRepaired
+                    ? BatchImportItemOutcome.repaired
+                    : BatchImportItemOutcome.duplicate,
+                bookId: book.id,
+              ),
+            );
+          } else if (prepared.any((p) => p.id == book.id)) {
+            itemResults.add(
+              BatchImportItemResult(
+                path: path,
+                outcome: BatchImportItemOutcome.duplicate,
+                bookId: book.id,
+              ),
+            );
+          } else {
+            prepared.add(book);
+            itemResults.add(
+              BatchImportItemResult(
+                path: path,
+                outcome: BatchImportItemOutcome.added,
+                bookId: book.id,
+              ),
+            );
+          }
+        } on ImportCancelledException {
+          itemResults.add(
+            BatchImportItemResult(
+              path: path,
+              outcome: BatchImportItemOutcome.cancelled,
+              reason: '已取消',
+            ),
+          );
+        } catch (e) {
+          itemResults.add(
+            BatchImportItemResult(
+              path: path,
+              outcome: BatchImportItemOutcome.failed,
+              reason: e.toString(),
+            ),
+          );
+        }
+      }
+
+      if (prepared.isNotEmpty) {
+        await _commit<void>(null, () async {
+          await _mergeImports(prepared);
+        });
+      }
+      final report = BatchImportReport(items: itemResults);
+      if (report.failedCount > 0) {
+        _notice('有 ${report.failedCount} 个文件导入失败，请检查文件后重试');
+      }
+      return report;
+    } finally {
+      _imports--;
+      if (ref.mounted) state = state.copyWith(isImporting: _imports > 0);
+    }
   }
 
   Future<int> importPaths(List<String> paths) async {
@@ -408,32 +608,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
       _notice('书库不可用，未导入文件');
       return -1;
     }
-    _imports++;
-    state = state.copyWith(isImporting: true, clearStatus: true);
-    final store = ref.read(libraryStoreProvider);
-    final prepared = <BookItem>[];
-    var failed = 0;
-    try {
-      for (final path in paths) {
-        try {
-          final book = await store.importFile(path, [
-            ...state.books,
-            ...prepared,
-          ]);
-          if (book != null) prepared.add(book);
-        } catch (_) {
-          failed++;
-        }
-      }
-      return await _commit<int>(-1, () async {
-        final added = (await _mergeImports(prepared)).length;
-        if (failed > 0) _notice('有 $failed 个文件导入失败，请检查文件后重试');
-        return added;
-      });
-    } finally {
-      _imports--;
-      if (ref.mounted) state = state.copyWith(isImporting: _imports > 0);
-    }
+    final report = await importPathsDetailed(paths);
+    return report.addedCount;
   }
 
   Future<BookItem?> importDownloadedBytes({
@@ -652,7 +828,9 @@ class LibraryNotifier extends Notifier<LibraryState> {
     _reading.discardBooks([book.id]);
     final updated = state.books.where((b) => b.id != book.id).toList();
     await _publish(updated);
-    await store.removeProgressForBooks([book.id]);
+    if (store.usesSeparatedProgress) {
+      await store.removeProgressForBooks([book.id]);
+    }
     await store.deleteBookFiles(book);
   });
 
@@ -673,7 +851,9 @@ class LibraryNotifier extends Notifier<LibraryState> {
     }
     if (removed.isEmpty) return 0;
     await _publish(kept);
-    await store.removeProgressForBooks(removed.map((b) => b.id));
+    if (store.usesSeparatedProgress) {
+      await store.removeProgressForBooks(removed.map((b) => b.id));
+    }
     for (final book in removed) {
       await store.deleteBookFiles(book);
     }
