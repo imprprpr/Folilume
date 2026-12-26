@@ -285,7 +285,8 @@ class StorageManagerService {
       if (await vault.exists()) {
         try {
           await for (final entity in vault.list(followLinks: false)) {
-            if (entity is File && p.basename(entity.path).contains('.damaged-')) {
+            if (entity is File &&
+                p.basename(entity.path).contains('.damaged-')) {
               final sz = await _safeFileLen(entity);
               items.add(
                 CacheCleanupPreviewItem(

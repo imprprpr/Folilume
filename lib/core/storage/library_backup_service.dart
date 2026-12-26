@@ -100,6 +100,7 @@ class BackupPreflightReport {
     required this.missingOriginalIds,
     required this.reauthRequiredSources,
     required this.excludedNotices,
+    this.existingLibraryCorrupted = false,
   });
 
   final int formatVersion;
@@ -114,6 +115,7 @@ class BackupPreflightReport {
   final List<String> missingOriginalIds;
   final List<String> reauthRequiredSources;
   final List<String> excludedNotices;
+  final bool existingLibraryCorrupted;
 }
 
 @immutable
@@ -186,8 +188,14 @@ class LibraryBackupService {
     caseSensitive: false,
   );
 
+  static final RegExp _sensitiveFieldKey = RegExp(
+    r'(cookie|authorization|proxy-authorization|password|pwd|token|secret|api_?key|loginheader|loginurl|logincheckjs|session)',
+    caseSensitive: false,
+  );
+
   /// Redacts private credentials (cookies, passwords, auth headers, private
-  /// query params) from a [BookSource] before writing into a backup archive.
+  /// query params, and sensitive entries inside `ruleJson`) from a [BookSource]
+  /// before writing into a backup archive.
   static ({BookSource sanitized, bool needsReauth}) sanitizeSourceForBackup(
     BookSource source,
   ) {
@@ -200,23 +208,117 @@ class LibraryBackupService {
     final hadSecretUrl =
         cleanBase != source.baseUrl || cleanSearch != source.searchUrlTemplate;
 
+    final ruleRes = _sanitizeRuleJson(source.ruleJson);
+
     final sanitized = source.copyWith(
       baseUrl: cleanBase,
       searchUrlTemplate: cleanSearch,
       cookieHeader: '',
       authUsername: '',
       authPassword: '',
+      ruleJson: ruleRes.sanitized,
     );
-    return (sanitized: sanitized, needsReauth: hadCreds || hadSecretUrl);
+    return (
+      sanitized: sanitized,
+      needsReauth: hadCreds || hadSecretUrl || ruleRes.hadSecrets,
+    );
+  }
+
+  static ({String sanitized, bool hadSecrets}) _sanitizeRuleJson(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return (sanitized: raw, hadSecrets: false);
+    try {
+      final decoded = jsonDecode(trimmed);
+      var redacted = false;
+
+      dynamic walk(dynamic node) {
+        if (node is Map) {
+          final out = <String, dynamic>{};
+          for (final entry in node.entries) {
+            final k = entry.key.toString();
+            final v = entry.value;
+            if (_sensitiveFieldKey.hasMatch(k)) {
+              if (v != null && v.toString().trim().isNotEmpty) {
+                redacted = true;
+              }
+              continue;
+            }
+            if (k.toLowerCase() == 'header' &&
+                v is String &&
+                v.trim().isNotEmpty) {
+              final cleanHeader = _sanitizeHeaderJsonString(v);
+              if (cleanHeader.hadSecrets) redacted = true;
+              if (cleanHeader.sanitized.isNotEmpty) {
+                out[k] = cleanHeader.sanitized;
+              }
+              continue;
+            }
+            out[k] = walk(v);
+          }
+          return out;
+        }
+        if (node is List) {
+          return node.map(walk).toList();
+        }
+        if (node is String) {
+          final clean = _redactUrlSecrets(node);
+          if (clean != node) redacted = true;
+          return clean;
+        }
+        return node;
+      }
+
+      final cleaned = walk(decoded);
+      return (
+        sanitized: redacted ? jsonEncode(cleaned) : raw,
+        hadSecrets: redacted,
+      );
+    } catch (_) {
+      // If ruleJson cannot be reliably parsed and contains secret-like tokens,
+      // omit ruleJson and preserve the source as a rebindable stub.
+      if (_sensitiveFieldKey.hasMatch(trimmed)) {
+        return (sanitized: '', hadSecrets: true);
+      }
+      return (sanitized: raw, hadSecrets: false);
+    }
+  }
+
+  static ({String sanitized, bool hadSecrets}) _sanitizeHeaderJsonString(
+    String rawHeader,
+  ) {
+    try {
+      final decoded = jsonDecode(rawHeader);
+      if (decoded is Map) {
+        var redacted = false;
+        final out = <String, dynamic>{};
+        for (final entry in decoded.entries) {
+          final k = entry.key.toString();
+          if (_sensitiveFieldKey.hasMatch(k)) {
+            redacted = true;
+            continue;
+          }
+          out[k] = entry.value;
+        }
+        return (
+          sanitized: out.isEmpty ? '' : jsonEncode(out),
+          hadSecrets: redacted,
+        );
+      }
+    } catch (_) {}
+    if (_sensitiveFieldKey.hasMatch(rawHeader)) {
+      return (sanitized: '', hadSecrets: true);
+    }
+    return (sanitized: rawHeader, hadSecrets: false);
   }
 
   static BookItem _sanitizeBookForBackup(BookItem book, String vaultPath) {
-    String relOrEmpty(String? absPath) {
+    String relOrExternal(String? absPath) {
       if (absPath == null || absPath.isEmpty) return '';
       if (p.isWithin(vaultPath, absPath)) {
         return p.relative(absPath, from: vaultPath).replaceAll('\\', '/');
       }
-      return absPath;
+      // Never leak host absolute paths / usernames into backup archives.
+      return 'external/${p.basename(absPath)}';
     }
 
     final cleanHeaders = <String, String>{};
@@ -240,8 +342,8 @@ class LibraryBackupService {
       title: book.title,
       author: book.author,
       format: book.format,
-      filePath: book.isOnlineManga ? '' : relOrEmpty(book.filePath),
-      coverPath: book.coverPath != null ? relOrEmpty(book.coverPath) : null,
+      filePath: book.isOnlineManga ? '' : relOrExternal(book.filePath),
+      coverPath: book.coverPath != null ? relOrExternal(book.coverPath) : null,
       fileSize: book.fileSize,
       accentColorValue: book.accentColorValue,
       addedAt: book.addedAt,
@@ -269,20 +371,27 @@ class LibraryBackupService {
 
   static String _redactUrlSecrets(String raw) {
     final uri = Uri.tryParse(raw);
-    if (uri == null || uri.queryParameters.isEmpty) return raw;
-    var changed = false;
+    if (uri == null || !uri.hasScheme) return raw;
+    var changed = uri.userInfo.isNotEmpty;
     final cleanParams = <String, String>{};
-    for (final entry in uri.queryParameters.entries) {
-      if (_sensitiveQueryKey.hasMatch(entry.key)) {
-        changed = true;
-      } else {
-        cleanParams[entry.key] = entry.value;
+    if (uri.queryParameters.isNotEmpty) {
+      for (final entry in uri.queryParameters.entries) {
+        if (_sensitiveQueryKey.hasMatch(entry.key)) {
+          changed = true;
+        } else {
+          cleanParams[entry.key] = entry.value;
+        }
       }
     }
     if (!changed) return raw;
-    return uri
-        .replace(queryParameters: cleanParams.isEmpty ? null : cleanParams)
-        .toString();
+    return Uri(
+      scheme: uri.scheme,
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      path: uri.path,
+      queryParameters: cleanParams.isEmpty ? null : cleanParams,
+      fragment: uri.hasFragment ? uri.fragment : null,
+    ).toString();
   }
 
   /// Exports a consistent full-library `.lrbak` archive to [outputPath].
@@ -369,6 +478,28 @@ class LibraryBackupService {
       );
     }
 
+    Future<void> addStreamedFileEntry(String archivePath, File file) async {
+      _checkCancel(cancelToken);
+      final digest = await LibraryStore.computeFileSha256(file);
+      _checkCancel(cancelToken);
+      final len = await file.length();
+      final inStream = InputFileStream(file.path);
+      try {
+        final af = ArchiveFile.stream(archivePath, inStream)
+          ..compression = CompressionType.none;
+        encoder.add(af);
+      } finally {
+        await inStream.close();
+      }
+      fileEntries.add(
+        BackupManifestFileEntry(
+          archivePath: archivePath,
+          sizeBytes: len,
+          sha256Hex: digest,
+        ),
+      );
+    }
+
     var packedOriginals = 0;
     try {
       // 1. Pack data JSON files
@@ -404,7 +535,7 @@ class LibraryBackupService {
         ),
       );
 
-      // 2. Pack original book files & covers
+      // 2. Stream-pack original book files & covers without loading 300 MB into RAM
       final packedPaths = <String>{};
       for (final book in books) {
         _checkCancel(cancelToken);
@@ -413,8 +544,7 @@ class LibraryBackupService {
           if (await f.exists()) {
             final archivePath = 'files/books/${p.basename(f.path)}';
             if (packedPaths.add(archivePath)) {
-              final bytes = await f.readAsBytes();
-              await addBytesEntry(archivePath, bytes, compress: false);
+              await addStreamedFileEntry(archivePath, f);
               packedOriginals++;
             }
           } else {
@@ -426,22 +556,17 @@ class LibraryBackupService {
           if (await c.exists()) {
             final archivePath = 'files/covers/${p.basename(c.path)}';
             if (packedPaths.add(archivePath)) {
-              final bytes = await c.readAsBytes();
-              await addBytesEntry(archivePath, bytes, compress: false);
+              await addStreamedFileEntry(archivePath, c);
             }
           }
         }
       }
 
-      // 3. Pack wallpaper if present
+      // 3. Stream-pack wallpaper if present
       if (wallpaperRel != null && settings.customBackgroundPath != null) {
         final wp = File(settings.customBackgroundPath!);
         if (await wp.exists()) {
-          await addBytesEntry(
-            wallpaperRel,
-            await wp.readAsBytes(),
-            compress: false,
-          );
+          await addStreamedFileEntry(wallpaperRel, wp);
         }
       }
 
@@ -520,9 +645,9 @@ class LibraryBackupService {
       if (manifestEntry == null) {
         throw const FormatException('备份包缺少 manifest.json');
       }
-      final manifest =
-          jsonDecode(utf8.decode(manifestEntry.content as List<int>))
-              as Map<String, dynamic>;
+      final manifest = jsonDecode(
+        utf8.decode(manifestEntry.content as List<int>),
+      ) as Map<String, dynamic>;
       final formatVersion = (manifest['formatVersion'] as num?)?.toInt() ?? 0;
       if (formatVersion < 1 || formatVersion > currentFormatVersion) {
         throw FormatException('不支持的备份格式版本：v$formatVersion');
@@ -538,10 +663,12 @@ class LibraryBackupService {
               .toList();
 
       List<BookItem> existingBooks;
+      var existingCorrupted = false;
       try {
         existingBooks = await store.loadBooks();
       } catch (_) {
         existingBooks = const [];
+        existingCorrupted = true;
       }
       final existingById = {for (final b in existingBooks) b.id: b};
       final existingByHash = {
@@ -597,6 +724,7 @@ class LibraryBackupService {
             (manifest['excludedNotices'] as List<dynamic>? ?? const [])
                 .map((e) => e.toString())
                 .toList(),
+        existingLibraryCorrupted: existingCorrupted,
       );
     } finally {
       await input.close();
@@ -628,9 +756,9 @@ class LibraryBackupService {
       if (manifestEntry == null) {
         throw const FormatException('备份包缺少 manifest.json');
       }
-      final manifest =
-          jsonDecode(utf8.decode(manifestEntry.content as List<int>))
-              as Map<String, dynamic>;
+      final manifest = jsonDecode(
+        utf8.decode(manifestEntry.content as List<int>),
+      ) as Map<String, dynamic>;
       final formatVersion = (manifest['formatVersion'] as num?)?.toInt() ?? 0;
       if (formatVersion < 1 || formatVersion > currentFormatVersion) {
         throw FormatException('不支持的备份格式版本：v$formatVersion');
@@ -652,13 +780,6 @@ class LibraryBackupService {
         if (entry == null) {
           throw FormatException('备份包缺少声明的文件：${decl.archivePath}');
         }
-        final bytes = Uint8List.fromList(entry.content as List<int>);
-        final actualHash = sha256.convert(bytes).toString();
-        if (actualHash != decl.sha256Hex) {
-          throw FormatException(
-            '文件完整性校验失败（SHA-256 不匹配）：${decl.archivePath}',
-          );
-        }
         final outPath = p.canonicalize(
           p.join(stagingCanonical, decl.archivePath),
         );
@@ -667,7 +788,16 @@ class LibraryBackupService {
         }
         final outFile = File(outPath);
         await outFile.parent.create(recursive: true);
-        await outFile.writeAsBytes(bytes, flush: true);
+        final outStream = OutputFileStream(outPath);
+        try {
+          entry.writeContent(outStream);
+        } finally {
+          await outStream.close();
+        }
+        final actualHash = await LibraryStore.computeFileSha256(outFile);
+        if (actualHash != decl.sha256Hex) {
+          throw FormatException('文件完整性校验失败（SHA-256 不匹配）：${decl.archivePath}');
+        }
       }
 
       _checkCancel(cancelToken);
@@ -686,9 +816,9 @@ class LibraryBackupService {
         p.join(stagingCanonical, 'data/reading_progress.json'),
       );
       if (await stagedProgressFile.exists()) {
-        final rawProg =
-            jsonDecode(await stagedProgressFile.readAsString())
-                as Map<String, dynamic>;
+        final rawProg = jsonDecode(
+          await stagedProgressFile.readAsString(),
+        ) as Map<String, dynamic>;
         final rawRecords = rawProg['records'] as Map<String, dynamic>? ?? {};
         backupProgress = ReadingProgressSnapshot(
           schemaVersion: (rawProg['v'] as num?)?.toInt() ?? 1,
@@ -704,8 +834,17 @@ class LibraryBackupService {
         );
       }
 
-      // 3. Read current library (must succeed unless brand-new empty vault)
-      final existingBooks = await store.loadBooks();
+      // 3. Read current library; if primary + backup are both corrupted,
+      //    quarantine the damaged files aside (only AFTER staging SHA-256
+      //    validation above succeeded!) so `.lrbak` can cleanly rescue the vault.
+      List<BookItem> existingBooks;
+      try {
+        existingBooks = await store.loadBooks();
+      } catch (_) {
+        await _quarantineDamagedIndexes(vault);
+        store.progressStore.invalidateCache();
+        existingBooks = const [];
+      }
       final mergedById = <String, BookItem>{
         for (final b in existingBooks) b.id: b,
       };
@@ -738,7 +877,8 @@ class LibraryBackupService {
             p.join(stagingCanonical, 'files/books/$fileName'),
           );
           targetBookPath = p.join(booksDir.path, fileName);
-          if (await stagedMedia.exists() && !await File(targetBookPath).exists()) {
+          if (await stagedMedia.exists() &&
+              !await File(targetBookPath).exists()) {
             await stagedMedia.copy(targetBookPath);
           }
         }
@@ -749,7 +889,8 @@ class LibraryBackupService {
             p.join(stagingCanonical, 'files/covers/$coverName'),
           );
           targetCoverPath = p.join(coversDir.path, coverName);
-          if (await stagedCover.exists() && !await File(targetCoverPath).exists()) {
+          if (await stagedCover.exists() &&
+              !await File(targetCoverPath).exists()) {
             await stagedCover.copy(targetCoverPath);
           }
         }
@@ -910,9 +1051,9 @@ class LibraryBackupService {
         p.join(stagingCanonical, 'data/preferences.json'),
       );
       if (restoreSettings && await stagedPrefsFile.exists()) {
-        final prefsMap =
-            jsonDecode(await stagedPrefsFile.readAsString())
-                as Map<String, dynamic>;
+        final prefsMap = jsonDecode(
+          await stagedPrefsFile.readAsString(),
+        ) as Map<String, dynamic>;
         final rawSettings = prefsMap['settings'] as Map<String, dynamic>?;
         if (rawSettings != null) {
           var loadedSettings = ReaderSettings.fromJson(rawSettings);
@@ -1030,9 +1171,10 @@ class LibraryBackupService {
         try {
           final hash = await LibraryStore.computeFileSha256(entity);
           hashToFile.putIfAbsent(hash, () => entity);
-          nameToFiles
-              .putIfAbsent(name.toLowerCase(), () => [])
-              .add((file: entity, hash: hash));
+          nameToFiles.putIfAbsent(name.toLowerCase(), () => []).add((
+            file: entity,
+            hash: hash,
+          ));
         } catch (_) {}
       }
     }
@@ -1051,7 +1193,8 @@ class LibraryBackupService {
       // 1. Content SHA-256 exact match
       final exact = hashToFile[b.fileHash];
       if (exact != null) {
-        final targetPath = b.filePath.isNotEmpty && p.isWithin(vault.path, b.filePath)
+        final targetPath =
+            b.filePath.isNotEmpty && p.isWithin(vault.path, b.filePath)
             ? b.filePath
             : p.join(booksDir.path, '${b.id}.${b.format.id}');
         await exact.copy(targetPath);
@@ -1172,6 +1315,22 @@ class LibraryBackupService {
       merged.add(bm);
     }
     return merged;
+  }
+
+  static Future<void> _quarantineDamagedIndexes(Directory vault) async {
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    const names = [
+      'library_index.json',
+      'library_index.json.bak',
+      'reading_progress.json',
+      'reading_progress.json.bak',
+    ];
+    for (final name in names) {
+      final f = File(p.join(vault.path, name));
+      if (await f.exists()) {
+        await f.rename(p.join(vault.path, '$name.damaged-$stamp'));
+      }
+    }
   }
 
   static void _checkCancel(BackupCancelToken? token) {

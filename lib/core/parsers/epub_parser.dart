@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
 import 'package:archive/archive_io.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
+
 import 'book_content.dart';
 
 /// Lazy EPUB file handle backed by [InputFileStream] + ZIP central directory.
@@ -214,15 +216,24 @@ class EpubParser {
       }
 
       final spine = <({String path, String title})>[];
-      for (var i = 0; i < spineHrefs.length; i++) {
-        final path = spineHrefs[i];
-        final tocTitle = tocLabels[path.toLowerCase()]?.trim();
-        spine.add((
-          path: path,
-          title: (tocTitle != null && tocTitle.isNotEmpty)
-              ? tocTitle
-              : '第 ${i + 1} 节',
-        ));
+      for (final path in spineHrefs) {
+        final entry = fileMap[path.toLowerCase()];
+        if (entry == null) continue;
+        // Lightweight text-only scan of XHTML (never decodes embedded images!)
+        // so empty spine items are skipped and titles match EpubParser.parse
+        // 100%, keeping v1.5 chapterIndex & chapterKey parity intact.
+        final probe = _probeSpineChapterMeta(
+          _decodeText(entry.content),
+          tocTitle: tocLabels[path.toLowerCase()],
+          chapterDir: p.posix.dirname(path),
+          fileMap: fileMap,
+          currentChapterCount: spine.length,
+        );
+        if (probe == null) continue;
+        spine.add((path: path, title: probe));
+      }
+      if (spine.isEmpty) {
+        throw const FormatException('该 EPUB 文件未解析到可显示的章节');
       }
 
       return EpubLazyHandle._(
@@ -236,6 +247,83 @@ class EpubParser {
       await input.close();
       rethrow;
     }
+  }
+
+  /// Probes an EPUB spine XHTML file without reading any image bytes to
+  /// determine whether it has displayable content and its exact chapter title
+  /// matching [parse]. Returns `null` if the spine item would yield 0 blocks.
+  static String? _probeSpineChapterMeta(
+    String htmlText, {
+    required String? tocTitle,
+    required String chapterDir,
+    required Map<String, ArchiveFile> fileMap,
+    required int currentChapterCount,
+  }) {
+    final doc = html_parser.parse(htmlText);
+    final body = doc.body;
+    if (body == null) return null;
+
+    var hasText = false;
+    var hasImage = false;
+    String? headingTitle;
+
+    for (final el in body.querySelectorAll('h1, h2')) {
+      final t = el.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (t.isNotEmpty) {
+        headingTitle = t;
+        hasText = true;
+        break;
+      }
+    }
+    if (!hasText) {
+      final plain = body.text
+          .replaceAll(RegExp(r'[\s\u00A0\u3000]+'), '')
+          .trim();
+      hasText = plain.isNotEmpty;
+    }
+    for (final img in body.querySelectorAll('img, image')) {
+      final rawSrc =
+          img.attributes['src'] ??
+          img.attributes['xlink:href'] ??
+          img.attributes['href'];
+      if (rawSrc == null || rawSrc.trim().isEmpty) continue;
+      if (rawSrc.trim().toLowerCase().startsWith('data:image/')) {
+        hasImage = true;
+        break;
+      }
+      final resolved = _resolveZipPath(
+        chapterDir,
+        Uri.decodeFull(rawSrc.split('#').first.split('?').first.trim()),
+      );
+      if (fileMap.containsKey(resolved.toLowerCase())) {
+        hasImage = true;
+        break;
+      }
+    }
+
+    if (!hasText && !hasImage) return null;
+
+    var chapterTitle = tocTitle?.trim();
+    if (chapterTitle == null || chapterTitle.isEmpty) {
+      chapterTitle = headingTitle;
+    }
+    if (chapterTitle == null || chapterTitle.isEmpty) {
+      final htmlTitle = doc.querySelector('title')?.text.trim();
+      if (htmlTitle != null &&
+          htmlTitle.isNotEmpty &&
+          htmlTitle.toLowerCase() != 'unknown' &&
+          htmlTitle.toLowerCase() != 'untitled') {
+        chapterTitle = htmlTitle;
+      }
+    }
+    if (chapterTitle == null || chapterTitle.isEmpty) {
+      if (!hasText && hasImage) {
+        chapterTitle = currentChapterCount == 0 ? '封面 / 彩插' : '插图';
+      } else {
+        chapterTitle = '第 ${currentChapterCount + 1} 节';
+      }
+    }
+    return chapterTitle;
   }
 
   static ParsedMetadata extractMetadata(
@@ -291,8 +379,8 @@ class EpubParser {
     final opfXml = XmlDocument.parse(_decodeText(opfEntry.content));
     final opfDir = p.posix.dirname(opfPath);
 
-    final title =
-        (_firstTextByLocalName(opfXml, 'title') ?? fallbackTitle).trim();
+    final title = (_firstTextByLocalName(opfXml, 'title') ?? fallbackTitle)
+        .trim();
     final author = (_firstTextByLocalName(opfXml, 'creator') ?? '未知作者').trim();
     final cover = _extractCover(opfXml, opfDir, fileMap);
 
@@ -521,9 +609,9 @@ class EpubParser {
 
     // 1. Try EPUB3 nav.xhtml
     final navItem = manifest.values.cast<_ManifestItem?>().firstWhere(
-          (i) => i != null && i.properties.split(' ').contains('nav'),
-          orElse: () => null,
-        );
+      (i) => i != null && i.properties.split(' ').contains('nav'),
+      orElse: () => null,
+    );
     if (navItem != null) {
       final navPath = _resolveZipPath(opfDir, navItem.href);
       final navDir = p.posix.dirname(navPath);
@@ -545,12 +633,12 @@ class EpubParser {
 
     // 2. Fallback / supplement with EPUB2 NCX
     final ncxItem = manifest.values.cast<_ManifestItem?>().firstWhere(
-          (i) =>
-              i != null &&
-              (i.mediaType == 'application/x-dtbncx+xml' ||
-                  i.href.toLowerCase().endsWith('.ncx')),
-          orElse: () => null,
-        );
+      (i) =>
+          i != null &&
+          (i.mediaType == 'application/x-dtbncx+xml' ||
+              i.href.toLowerCase().endsWith('.ncx')),
+      orElse: () => null,
+    );
     if (ncxItem != null) {
       final ncxPath = _resolveZipPath(opfDir, ncxItem.href);
       final ncxDir = p.posix.dirname(ncxPath);
@@ -797,10 +885,7 @@ class EpubParser {
             final t = NovelTextNormalizer.cleanParagraph(textBuf.toString());
             textBuf.clear();
             if (t.isEmpty) return;
-            addParagraphOrDivider(
-              tag == 'li' ? '• $t' : t,
-              centered: centered,
-            );
+            addParagraphOrDivider(tag == 'li' ? '• $t' : t, centered: centered);
           }
 
           void walkInline(dom.Node child) {
@@ -838,10 +923,7 @@ class EpubParser {
 
         final t = _extractInlineWithRuby(node);
         if (t.isNotEmpty) {
-          addParagraphOrDivider(
-            tag == 'li' ? '• $t' : t,
-            centered: centered,
-          );
+          addParagraphOrDivider(tag == 'li' ? '• $t' : t, centered: centered);
         }
         return;
       }

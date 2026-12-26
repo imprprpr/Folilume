@@ -84,7 +84,10 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
         final ctrl = fields.controller('globalUaCtrl', text: currentGlobalUa);
         return AlertDialog(
           scrollable: true,
-          insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 20,
+          ),
           title: const Text('全局默认 User-Agent'),
           content: SizedBox(
             width: 460,
@@ -117,7 +120,10 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
             TextButton(
               style: TextButton.styleFrom(
                 visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
               ),
               onPressed: () => Navigator.pop(ctx, ''),
               child: const Text('恢复默认'),
@@ -125,7 +131,10 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
             TextButton(
               style: TextButton.styleFrom(
                 visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
               ),
               onPressed: () => Navigator.pop(ctx),
               child: const Text('取消'),
@@ -881,10 +890,7 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                         if (updateState.availableRelease != null)
                           FilledButton.icon(
                             onPressed: () => showAppUpdateDialog(context),
-                            icon: const Icon(
-                              Icons.download_rounded,
-                              size: 17,
-                            ),
+                            icon: const Icon(Icons.download_rounded, size: 17),
                             label: Text(
                               '查看新版本 ${updateState.availableRelease!.version.displayLabel}',
                             ),
@@ -910,10 +916,7 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                           onPressed: () => ref
                               .read(appUpdateProvider.notifier)
                               .openReleasePage(),
-                          icon: const Icon(
-                            Icons.open_in_new_rounded,
-                            size: 16,
-                          ),
+                          icon: const Icon(Icons.open_in_new_rounded, size: 16),
                           label: const Text('GitHub Releases'),
                         ),
                       ],

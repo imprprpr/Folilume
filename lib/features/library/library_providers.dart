@@ -66,10 +66,14 @@ class BatchImportReport {
   bool get hasFailures => failedCount > 0;
 }
 
-/// Memoizes filteredBooks and lastReadBook per [LibraryState] instance so
-/// 1,000-book shelves never recompute filters on repeated reads.
+/// Memoizes filteredBooks, sortedBooks, favoriteCount, and lastReadBook per
+/// [LibraryState] instance so 1,000-book shelves never recompute filters or
+/// sorts on repeated reads.
 final Expando<List<BookItem>> _filteredCache = Expando<List<BookItem>>();
 final Expando<BookItem> _lastReadCache = Expando<BookItem>();
+final Expando<int> _favoriteCountCache = Expando<int>();
+final Expando<Map<String, List<BookItem>>> _sortedTabCache =
+    Expando<Map<String, List<BookItem>>>();
 
 @immutable
 class LibraryState {
@@ -109,19 +113,21 @@ class LibraryState {
     final cached = _filteredCache[this];
     if (cached != null) return cached;
     final q = searchQuery.trim().toLowerCase();
-    final result = books.where((b) {
-      if (comicsOnly && !b.format.isComic) return false;
-      if (formatFilter != null && b.format != formatFilter) return false;
-      if (favoritesOnly && !b.isFavorite) return false;
-      if (selectedCollection != null &&
-          !b.collections.contains(selectedCollection)) {
-        return false;
-      }
-      if (q.isEmpty) return true;
-      return b.title.toLowerCase().contains(q) ||
-          b.author.toLowerCase().contains(q) ||
-          b.format.badge.toLowerCase().contains(q);
-    }).toList(growable: false);
+    final result = books
+        .where((b) {
+          if (comicsOnly && !b.format.isComic) return false;
+          if (formatFilter != null && b.format != formatFilter) return false;
+          if (favoritesOnly && !b.isFavorite) return false;
+          if (selectedCollection != null &&
+              !b.collections.contains(selectedCollection)) {
+            return false;
+          }
+          if (q.isEmpty) return true;
+          return b.title.toLowerCase().contains(q) ||
+              b.author.toLowerCase().contains(q) ||
+              b.format.badge.toLowerCase().contains(q);
+        })
+        .toList(growable: false);
     _filteredCache[this] = result;
     return result;
   }
@@ -142,6 +148,49 @@ class LibraryState {
     final result = best ?? books.first;
     _lastReadCache[this] = result;
     return result;
+  }
+
+  int get favoriteCount {
+    final cached = _favoriteCountCache[this];
+    if (cached != null) return cached;
+    var count = 0;
+    for (final b in books) {
+      if (b.isFavorite) count++;
+    }
+    _favoriteCountCache[this] = count;
+    return count;
+  }
+
+  /// Memoized per-tab filtered & sorted list keyed by `(isComicTab, sortMode)`
+  /// so bookshelf and comic tabs keep independent sorting without resorting
+  /// 1,000 books on unrelated rebuilds.
+  List<BookItem> sortedBooksFor({
+    required bool isComicTab,
+    required BookSortMode sortMode,
+  }) {
+    final map = _sortedTabCache[this] ??= <String, List<BookItem>>{};
+    final key = '${isComicTab ? 1 : 0}:${sortMode.id}';
+    final hit = map[key];
+    if (hit != null) return hit;
+
+    final List<BookItem> raw;
+    if (isComicTab) {
+      final q = searchQuery.trim().toLowerCase();
+      raw = books
+          .where((b) {
+            if (!b.format.isComic) return false;
+            if (q.isEmpty) return true;
+            return b.title.toLowerCase().contains(q) ||
+                b.author.toLowerCase().contains(q) ||
+                b.format.badge.toLowerCase().contains(q);
+          })
+          .toList(growable: false);
+    } else {
+      raw = filteredBooks;
+    }
+    final sorted = List<BookItem>.unmodifiable(sortMode.sortBooks(raw));
+    map[key] = sorted;
+    return sorted;
   }
 
   LibraryState copyWith({
@@ -523,11 +572,10 @@ class LibraryNotifier extends Notifier<LibraryState> {
         try {
           final book = cancelToken == null
               ? await store.importFile(path, [...state.books, ...prepared])
-              : await store.importFileStreamed(
-                  path,
-                  [...state.books, ...prepared],
-                  cancelToken: cancelToken,
-                );
+              : await store.importFileStreamed(path, [
+                  ...state.books,
+                  ...prepared,
+                ], cancelToken: cancelToken);
           if (book == null) {
             itemResults.add(
               BatchImportItemResult(
@@ -722,6 +770,10 @@ class LibraryNotifier extends Notifier<LibraryState> {
     );
 
     current.insert(0, book);
+    final store = ref.read(libraryStoreProvider);
+    if (store.usesSeparatedProgress) {
+      await store.unmarkDeletedProgress([book.id]);
+    }
     await _publish(current);
     return book;
   });

@@ -14,9 +14,13 @@ import '../../core/sources/source_diagnostics.dart';
 import '../library/library_providers.dart';
 
 final sourceCookieStoreProvider = Provider<SourceCookieStore>(
-  (ref) => SourceCookieStore(onSessionChanged: (id) {
-    if (ref.mounted) ref.read(sourceSessionRevisionsProvider.notifier).bump(id);
-  }),
+  (ref) => SourceCookieStore(
+    onSessionChanged: (id) {
+      if (ref.mounted) {
+        ref.read(sourceSessionRevisionsProvider.notifier).bump(id);
+      }
+    },
+  ),
 );
 
 final sourceRequestSchedulerProvider = Provider<SourceRequestScheduler>(
@@ -78,8 +82,11 @@ class ParentGroupsNotifier extends Notifier<List<String>> {
 
   Future<void> _hydrate() async {
     final loaded = await ref.read(libraryStoreProvider).loadParentGroups();
+    if (!ref.mounted) return;
     state = loaded;
   }
+
+  Future<void> reload() => _hydrate();
 
   Future<void> _save(List<String> next) async {
     state = next;
@@ -164,6 +171,8 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
       return false;
     }
   }
+
+  Future<bool> reload() => _queue.run(_hydrate);
 
   Future<T> _commit<T>(T failure, Future<T> Function() operation) =>
       _queue.run(() async {
@@ -314,8 +323,11 @@ class GlobalSearchPresetNotifier extends Notifier<Set<String>> {
     final loaded = await ref
         .read(libraryStoreProvider)
         .loadGlobalSearchSourceIds();
+    if (!ref.mounted) return;
     state = loaded.toSet();
   }
+
+  Future<void> reload() => _hydrate();
 
   Future<void> _save(Set<String> next) async {
     state = next;
@@ -779,13 +791,14 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         if (source == null) {
           throw Exception('找不到对应书源，无法保存在线漫画');
         }
-        final resolvedCoverHeaders = entry.coverUrl != null &&
-                entry.coverUrl!.trim().isNotEmpty
+        final resolvedCoverHeaders =
+            entry.coverUrl != null && entry.coverUrl!.trim().isNotEmpty
             ? ImageRequestHeaders.resolve(
                 imageUrl: entry.coverUrl!,
                 source: source,
-                globalDefaultUserAgent:
-                    ref.read(settingsProvider).defaultUserAgent,
+                globalDefaultUserAgent: ref
+                    .read(settingsProvider)
+                    .defaultUserAgent,
                 cookieStore: ref.read(sourceCookieStoreProvider),
               ).headers
             : source.buildRequestHeaders(
@@ -814,7 +827,9 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
       final coverBytes = await svc.downloadOptionalCover(
         entry.coverUrl,
         source: source,
-        token: downloadToken.createChild(maxTimeout: const Duration(seconds: 12)),
+        token: downloadToken.createChild(
+          maxTimeout: const Duration(seconds: 12),
+        ),
       );
 
       final safeName =

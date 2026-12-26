@@ -234,9 +234,7 @@ class V160SyntheticCorpus {
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>''';
-    archive.addFile(
-      ArchiveFile.string('META-INF/container.xml', containerXml),
-    );
+    archive.addFile(ArchiveFile.string('META-INF/container.xml', containerXml));
 
     final manifest = StringBuffer()
       ..writeln(
@@ -260,9 +258,7 @@ class V160SyntheticCorpus {
 
       final body = StringBuffer()
         ..writeln('<h1>第$ch章 密林插画手记</h1>')
-        ..writeln(
-          '<p>清晨的雾气漫过石桥，手绘插图记录着第 $ch 章的观测坐标与组合字素 e\u0301 🌸。</p>',
-        );
+        ..writeln('<p>清晨的雾气漫过石桥，手绘插图记录着第 $ch 章的观测坐标与组合字素 e\u0301 🌸。</p>');
 
       for (var k = 0; k < imagesPerChapter; k++) {
         imgCounter++;
@@ -297,7 +293,8 @@ class V160SyntheticCorpus {
         );
       }
 
-      final xhtml = '''<?xml version="1.0" encoding="UTF-8"?>
+      final xhtml =
+          '''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>第$ch章 密林插画手记</title></head>
@@ -308,7 +305,8 @@ $body
       archive.addFile(ArchiveFile.string('OEBPS/$chHref', xhtml));
     }
 
-    final opf = '''<?xml version="1.0" encoding="UTF-8"?>
+    final opf =
+        '''<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="2.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>合成密插轻小说</dc:title>
@@ -323,7 +321,8 @@ $spine  </spine>
 </package>''';
     archive.addFile(ArchiveFile.string('OEBPS/content.opf', opf));
 
-    final ncx = '''<?xml version="1.0" encoding="UTF-8"?>
+    final ncx =
+        '''<?xml version="1.0" encoding="UTF-8"?>
 <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
   <head><meta name="dtb:uid" content="urn:uuid:lumina-v160-epub"/></head>
   <docTitle><text>合成密插轻小说</text></docTitle>
@@ -413,7 +412,9 @@ $navPoints  </navMap>
       final hash = sha256.convert(utf8.encode('synthetic-$seed-$i')).toString();
       final isOnline = format == BookFormat.onlineManga;
       final added = baseTime.add(Duration(minutes: i * 7));
-      final opened = i % 3 == 0 ? added.add(Duration(hours: 2 + (i % 48))) : null;
+      final opened = i % 3 == 0
+          ? added.add(Duration(hours: 2 + (i % 48)))
+          : null;
       final fav = i % 5 == 0;
       final bookCols = fav ? <String>[cols[i % cols.length]] : const <String>[];
       final bookmarks = i % 4 == 0

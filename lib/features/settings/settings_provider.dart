@@ -21,7 +21,14 @@ class SettingsNotifier extends Notifier<ReaderSettings> {
 
   Future<void> _hydrate() async {
     final loaded = await ref.read(libraryStoreProvider).loadSettings();
+    if (!ref.mounted) return;
     state = loaded;
+  }
+
+  /// Reloads persisted settings from storage (e.g. after P5 backup restore).
+  Future<void> reload() async {
+    _saveTimer?.cancel();
+    await _hydrate();
   }
 
   void _update(ReaderSettings next, {bool immediate = false}) {

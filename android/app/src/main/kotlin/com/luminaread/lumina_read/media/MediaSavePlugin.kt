@@ -5,18 +5,21 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
 /**
  * Lightweight Android MediaStore bridge for saving comic pages, online manga
  * images, and light-novel illustrations to `Pictures/Lumina Read/...`.
- * On Android 10+ (API 29+), scoped MediaStore insertion requires zero runtime
- * storage permissions.
+ * Disk & MediaStore I/O run on a dedicated background thread so saving large
+ * or batch comic images never blocks the Android UI thread.
  */
 class MediaSavePlugin private constructor(
     private val context: Context,
@@ -31,6 +34,9 @@ class MediaSavePlugin private constructor(
         }
     }
 
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "saveImageToGallery" -> {
@@ -42,11 +48,15 @@ class MediaSavePlugin private constructor(
                     result.error("EMPTY_BYTES", "图片数据为空", null)
                     return
                 }
-                try {
-                    val saved = saveToGallery(bytes, fileName, mimeType, subFolder)
-                    result.success(saved)
-                } catch (e: Exception) {
-                    result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+                ioExecutor.execute {
+                    try {
+                        val saved = saveToGallery(bytes, fileName, mimeType, subFolder)
+                        mainHandler.post { result.success(saved) }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+                        }
+                    }
                 }
             }
             else -> result.notImplemented()

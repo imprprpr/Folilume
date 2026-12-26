@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../features/reader/text_position.dart';
 import '../models/book.dart';
+import '../storage/safe_index.dart';
 import 'book_content.dart';
 import 'document_parsers.dart';
 import 'epub_parser.dart';
@@ -316,24 +317,22 @@ abstract class LazyReflowableBook {
 }
 
 class _LazyEpubBook extends LazyReflowableBook {
-  _LazyEpubBook({
-    required EpubLazyHandle handle,
-    super.maxCachedChapters,
-  }) : _handle = handle,
-       super(
-         title: handle.title,
-         author: handle.author,
-         format: BookFormat.epub,
-         capability: FormatReadCapability.randomChapterRead,
-         toc: List<ChapterDescriptor>.generate(
-           handle.chapterCount,
-           (i) => ChapterDescriptor(
-             index: i,
-             title: handle.chapterTitles[i],
-             resourceKey: handle.chapterResourcePath(i),
-           ),
-         ),
-       );
+  _LazyEpubBook({required EpubLazyHandle handle, super.maxCachedChapters})
+    : _handle = handle,
+      super(
+        title: handle.title,
+        author: handle.author,
+        format: BookFormat.epub,
+        capability: FormatReadCapability.randomChapterRead,
+        toc: List<ChapterDescriptor>.generate(
+          handle.chapterCount,
+          (i) => ChapterDescriptor(
+            index: i,
+            title: handle.chapterTitles[i],
+            resourceKey: handle.chapterResourcePath(i),
+          ),
+        ),
+      );
 
   final EpubLazyHandle _handle;
 
@@ -368,6 +367,7 @@ class _LazyTxtBook extends LazyReflowableBook {
   final String _filePath;
   final String _baseDirectory;
   final _TxtEncoding _encoding;
+  final SerialQueue _ioQueue = SerialQueue();
   RandomAccessFile? _raf;
 
   static Future<LazyReflowableBook> open({
@@ -588,34 +588,44 @@ class _LazyTxtBook extends LazyReflowableBook {
   }
 
   @override
-  Future<BookChapter> _readChapterFromSource(int index) async {
-    final desc = toc[index];
-    final start = desc.byteStart ?? 0;
-    final end = desc.byteEnd ?? start;
-    final length = (end - start).clamp(0, 1 << 30);
-    _raf ??= await File(_filePath).open();
-    await _raf!.setPosition(start);
-    final bytes = await _raf!.read(length);
-    final decoded = _encoding == _TxtEncoding.gbk
-        ? gbk.decode(bytes)
-        : utf8.decode(bytes, allowMalformed: true);
-    final lines = decoded.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
-    final blocks = TxtParser.parseChapterLines(
-      lines,
-      baseDirectory: _baseDirectory,
-      allowHeadingAtStart: true,
-    );
-    return BookChapter(index: index, title: desc.title, blocks: blocks);
+  Future<BookChapter> _readChapterFromSource(int index) {
+    return _ioQueue.run(() async {
+      if (isClosed) {
+        throw StateError('书籍阅读句柄已关闭');
+      }
+      final desc = toc[index];
+      final start = desc.byteStart ?? 0;
+      final end = desc.byteEnd ?? start;
+      final length = (end - start).clamp(0, 1 << 30);
+      _raf ??= await File(_filePath).open();
+      await _raf!.setPosition(start);
+      final bytes = await _raf!.read(length);
+      final decoded = _encoding == _TxtEncoding.gbk
+          ? gbk.decode(bytes)
+          : utf8.decode(bytes, allowMalformed: true);
+      final lines = decoded
+          .replaceAll('\r\n', '\n')
+          .replaceAll('\r', '\n')
+          .split('\n');
+      final blocks = TxtParser.parseChapterLines(
+        lines,
+        baseDirectory: _baseDirectory,
+        allowHeadingAtStart: true,
+      );
+      return BookChapter(index: index, title: desc.title, blocks: blocks);
+    });
   }
 
   @override
   Future<void> close() async {
     await super.close();
-    final raf = _raf;
-    _raf = null;
-    if (raf != null) {
-      await raf.close();
-    }
+    await _ioQueue.run(() async {
+      final raf = _raf;
+      _raf = null;
+      if (raf != null) {
+        await raf.close();
+      }
+    });
   }
 }
 

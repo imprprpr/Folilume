@@ -81,11 +81,7 @@ class _ReflowableReaderScreenState
   void _readScroll() {
     final chapter = _activeChapter;
     if (chapter == null) return;
-    final pos = _scrollIndex.first(
-      chapter,
-      _top,
-      prefer: _anchor?.block,
-    );
+    final pos = _scrollIndex.first(chapter, _top, prefer: _anchor?.block);
     if (pos != null) _anchor = _at(pos.$1, pos.$2);
   }
 
@@ -270,9 +266,7 @@ class _ReflowableReaderScreenState
         unawaited(book.close());
         throw const FormatException('未找到可阅读的章节');
       }
-      _keys = [
-        for (final desc in book.toc) ReaderSession.key(desc.title),
-      ];
+      _keys = [for (final desc in book.toc) ReaderSession.key(desc.title)];
       final saved = _session.location;
       final safeIndex = ReaderSession.resolveChapter(
         _keys,
@@ -351,25 +345,28 @@ class _ReflowableReaderScreenState
       _anchor = null;
     });
     unawaited(
-      book.loadChapter(clamped).then((loaded) {
-        if (!mounted || gen != _chapterLoadGen) return;
-        setState(() {
-          _activeChapter = loaded;
-          if (hit != null && hit.block < loaded.blocks.length) {
-            _anchor = _at(hit.block, hit.start);
-          }
-        });
-        unawaited(
-          book.prefetchNeighbors(
-            clamped,
-            radius: 1,
-            isStale: () => !mounted || gen != _chapterLoadGen,
-          ),
-        );
-      }).catchError((Object e) {
-        if (!mounted || gen != _chapterLoadGen) return;
-        setState(() => _error = '章节加载失败：$e');
-      }),
+      book
+          .loadChapter(clamped)
+          .then((loaded) {
+            if (!mounted || gen != _chapterLoadGen) return;
+            setState(() {
+              _activeChapter = loaded;
+              if (hit != null && hit.block < loaded.blocks.length) {
+                _anchor = _at(hit.block, hit.start);
+              }
+            });
+            unawaited(
+              book.prefetchNeighbors(
+                clamped,
+                radius: 1,
+                isStale: () => !mounted || gen != _chapterLoadGen,
+              ),
+            );
+          })
+          .catchError((Object e) {
+            if (!mounted || gen != _chapterLoadGen) return;
+            setState(() => _error = '章节加载失败：$e');
+          }),
     );
   }
 
@@ -380,8 +377,10 @@ class _ReflowableReaderScreenState
     final chapterFraction = (totalChapterPages != null && totalChapterPages > 0)
         ? (_pageIndexInChapter + 1) / totalChapterPages
         : _scrollFraction ?? 0.0;
-    final pct = ((_chapterIndex + chapterFraction) / book.chapterCount)
-        .clamp(0.0, 1.0);
+    final pct = ((_chapterIndex + chapterFraction) / book.chapterCount).clamp(
+      0.0,
+      1.0,
+    );
     _session.checkpoint(
       location: _anchor,
       progress: pct,
@@ -616,9 +615,7 @@ class _ReflowableReaderScreenState
                                     ?.copyWith(fontWeight: FontWeight.w700),
                               ),
                               Text(
-                                book == null
-                                    ? '加载目录中…'
-                                    : '共 $totalChapters 章',
+                                book == null ? '加载目录中…' : '共 $totalChapters 章',
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(color: scheme.onSurfaceVariant),
                               ),
@@ -880,7 +877,8 @@ class _ReflowableReaderScreenState
                                             min: 0,
                                             max: (totalChapters - 1).toDouble(),
                                             divisions: totalChapters - 1,
-                                            label: book.toc[_chapterIndex].title,
+                                            label:
+                                                book.toc[_chapterIndex].title,
                                             onChanged: (v) =>
                                                 _goToChapter(v.round()),
                                           ),
@@ -1759,10 +1757,7 @@ class _ChapterReadingView extends StatelessWidget {
 }
 
 class _BookSearchDialog extends StatefulWidget {
-  const _BookSearchDialog({
-    required this.book,
-    required this.onSelectChapter,
-  });
+  const _BookSearchDialog({required this.book, required this.onSelectChapter});
 
   final LazyReflowableBook book;
   final ValueChanged<TextHit> onSelectChapter;
@@ -2162,8 +2157,7 @@ class _IllustrationLightboxViewState extends State<_IllustrationLightboxView> {
                   onPressed: () async {
                     final res = await MediaSaveService.instance.saveImageBytes(
                       bytes: widget.bytes,
-                      suggestedName:
-                          widget.caption?.trim().isNotEmpty == true
+                      suggestedName: widget.caption?.trim().isNotEmpty == true
                           ? widget.caption!.trim()
                           : 'illustration_${DateTime.now().millisecondsSinceEpoch}',
                     );

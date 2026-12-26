@@ -79,7 +79,8 @@ class ComicArchiveBook {
     final cached = _animatedCache[index];
     if (cached != null) return cached;
     final bytes = pageBytes(index);
-    final result = bytes != null && MediaFormatUtils.isAnimatedImageBytes(bytes);
+    final result =
+        bytes != null && MediaFormatUtils.isAnimatedImageBytes(bytes);
     _animatedCache[index] = result;
     return result;
   }
@@ -286,9 +287,7 @@ class ComicArchiveBook {
       }
       if (!_isValidImagePath(f.name)) continue;
       if (f.size > budget.maxExtractSingleEntryBytes) {
-        throw FormatException(
-          '单页图片超出安全大小上限（${f.name}，${f.size} B）',
-        );
+        throw FormatException('单页图片超出安全大小上限（${f.name}，${f.size} B）');
       }
       totalUncompressed += f.size;
       if (totalUncompressed > budget.maxExtractTotalBytes) {
@@ -505,10 +504,7 @@ class ComicArchiveBook {
     try {
       final rawPaths = await _archiveChannel.invokeListMethod<String>(
         'extractArchive',
-        <String, dynamic>{
-          'archivePath': filePath,
-          'outputDir': tempDir.path,
-        },
+        <String, dynamic>{'archivePath': filePath, 'outputDir': tempDir.path},
       );
       final entries = await _collectGuardedExtractedEntries(
         tempDir,

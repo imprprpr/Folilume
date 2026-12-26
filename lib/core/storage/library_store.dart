@@ -382,7 +382,7 @@ class LibraryStore {
     final vault = await _vaultDir();
     final books = Directory(p.join(vault.path, 'books'));
     if (!p.equals(p.dirname(path), books.path) ||
-        p.basenameWithoutExtension(path) != book.id) {
+        _stripCompositeExtension(p.basename(path)) != book.id) {
       throw const FormatException('书籍路径不属于当前书库');
     }
     await books.create(recursive: true);
@@ -412,7 +412,7 @@ class LibraryStore {
     final vault = await _vaultDir();
     final books = Directory(p.join(vault.path, 'books'));
     if (!p.equals(p.dirname(path), books.path) ||
-        p.basenameWithoutExtension(path) != book.id) {
+        _stripCompositeExtension(p.basename(path)) != book.id) {
       throw const FormatException('书籍路径不属于当前书库');
     }
     await books.create(recursive: true);
@@ -710,13 +710,7 @@ class LibraryStore {
 
   static String _extractCompositeExtension(String filename) {
     final lower = filename.toLowerCase();
-    const composite = [
-      'fb2.zip',
-      'tar.gz',
-      'tar.bz2',
-      'tar.xz',
-      'tar.zst',
-    ];
+    const composite = ['fb2.zip', 'tar.gz', 'tar.bz2', 'tar.xz', 'tar.zst'];
     for (final ext in composite) {
       if (lower.endsWith('.$ext')) return ext;
     }

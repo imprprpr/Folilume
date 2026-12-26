@@ -254,10 +254,7 @@ class MediaSaveService {
       }
       final bytes = resp.bodyBytes;
       if (bytes.isEmpty || !MediaFormatUtils.isLikelyImageBytes(bytes)) {
-        return const MediaSaveResult(
-          saved: false,
-          message: '返回内容不是有效图片，已中止保存',
-        );
+        return const MediaSaveResult(saved: false, message: '返回内容不是有效图片，已中止保存');
       }
       return await saveImageBytes(
         bytes: bytes,
@@ -371,10 +368,9 @@ class MediaSaveService {
       savedCount: saved,
       failedCount: failed,
       cancelled: false,
-      targetDirectory: desktopTargetDir?.path ?? 'Pictures/Lumina Read/$safeFolder',
-      message: failed == 0
-          ? '已保存全部 $saved 页图片'
-          : '已保存 $saved 页，失败 $failed 页',
+      targetDirectory:
+          desktopTargetDir?.path ?? 'Pictures/Lumina Read/$safeFolder',
+      message: failed == 0 ? '已保存全部 $saved 页图片' : '已保存 $saved 页，失败 $failed 页',
     );
   }
 
@@ -399,9 +395,6 @@ class MediaSaveService {
       candidate = p.join(dir, '${stem}_$n$ext');
       if (!File(candidate).existsSync()) return candidate;
     }
-    return p.join(
-      dir,
-      '${stem}_${DateTime.now().millisecondsSinceEpoch}$ext',
-    );
+    return p.join(dir, '${stem}_${DateTime.now().millisecondsSinceEpoch}$ext');
   }
 }

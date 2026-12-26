@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../../core/storage/library_backup_service.dart';
 import '../../core/storage/storage_manager_service.dart';
+import '../discover/discover_providers.dart';
 import 'library_providers.dart';
 
 /// Glassmorphic「存储、缓存与备份」card embedded in [AppearanceTab] (P5 & P6).
@@ -105,9 +106,8 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                 const Divider(),
                 Text(
                   '预计清理 ${preview.items.length} 项，释放 ${StorageUsageBreakdown.formatBytes(preview.estimatedReclaimBytes)}',
-                  style: Theme.of(ctx).textTheme.labelMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: Theme.of(ctx).textTheme.labelMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ],
             ),
@@ -222,13 +222,22 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                   '新增 ${preflight.newBookIds.length} 本 · 重复 ${preflight.duplicateBookIds.length} 本 · 冲突 ${preflight.conflictingBookIds.length} 本 · 缺失原件 ${preflight.missingOriginalIds.length} 本',
                   style: Theme.of(ctx).textTheme.bodySmall,
                 ),
+                if (preflight.existingLibraryCorrupted) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '检测到当前书库索引损坏，恢复时将先保留损坏原件副本再从备份重建书库。',
+                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(ctx).colorScheme.error,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
                 if (preflight.reauthRequiredSources.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(
                     '有 ${preflight.reauthRequiredSources.length} 个书源已脱敏，恢复后需重新登录。',
-                    style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(ctx).colorScheme.primary,
-                    ),
+                    style: Theme.of(ctx).textTheme.bodySmall
+                        ?.copyWith(color: Theme.of(ctx).colorScheme.primary),
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -284,6 +293,11 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
       if (!mounted) return;
       if (res.success) {
         await ref.read(libraryProvider.notifier).reloadFromStore();
+        await ref.read(settingsProvider.notifier).reload();
+        await ref.read(parentGroupsProvider.notifier).reload();
+        await ref.read(bookSourcesProvider.notifier).reload();
+        await ref.read(globalSearchPresetProvider.notifier).reload();
+        if (!mounted) return;
         _showSnack(
           '恢复完成：新增 ${res.addedBooks} 本，更新 ${res.updatedBooks} 本，跳过 ${res.skippedBooks} 本',
         );
@@ -298,9 +312,7 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
 
   Future<void> _rescanMissingFiles() async {
     if (_busyAction) return;
-    final uri = await FilePicker.pickDirectory(
-      dialogTitle: '选择要重扫的本地书籍文件夹',
-    );
+    final uri = await FilePicker.pickDirectory(dialogTitle: '选择要重扫的本地书籍文件夹');
     if (uri == null || !mounted) return;
     final dirPath = uri.scheme == 'file' ? uri.toFilePath() : uri.path;
     if (dirPath.isEmpty) return;
@@ -308,9 +320,8 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
     setState(() => _busyAction = true);
     try {
       final store = ref.read(libraryStoreProvider);
-      final res = await LibraryBackupService(
-        store,
-      ).rescanAndRebind(Directory(dirPath));
+      final res = await LibraryBackupService(store)
+          .rescanAndRebind(Directory(dirPath));
       if (!mounted) return;
       if (res.reboundBookIds.isNotEmpty) {
         await ref.read(libraryProvider.notifier).reloadFromStore();
@@ -372,9 +383,8 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                     '存储、缓存与备份',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                    ),
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.w700),
                   ),
                 ),
                 IconButton(
@@ -407,9 +417,8 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
               const SizedBox(height: 4),
               Text(
                 lastError,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: scheme.error),
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: scheme.error),
               ),
             ],
             if (usage != null) ...[

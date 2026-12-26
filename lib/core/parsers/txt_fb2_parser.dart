@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+
 import 'package:charset/charset.dart';
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
+
 import 'book_content.dart';
 import 'media_format_utils.dart';
 
@@ -17,9 +19,7 @@ class TxtParser {
     caseSensitive: false,
   );
 
-  static final RegExp _mdImageLine = RegExp(
-    r'^!\[([^\]]*)\]\(([^)]+)\)$',
-  );
+  static final RegExp _mdImageLine = RegExp(r'^!\[([^\]]*)\]\(([^)]+)\)$');
 
   static final RegExp _bracketImageLine = RegExp(
     r'^\[img:([^\]]+)\]$',
@@ -80,7 +80,9 @@ class TxtParser {
       return null;
     }
     try {
-      final cleanRel = Uri.decodeFull(trimmed.split('#').first.split('?').first);
+      final cleanRel = Uri.decodeFull(
+        trimmed.split('#').first.split('?').first,
+      );
       final root = p.canonicalize(baseDirectory);
       final candidate = p.canonicalize(p.join(root, cleanRel));
       // Prevent path traversal outside the book's parent directory.
@@ -119,10 +121,7 @@ class TxtParser {
         );
         if (imgBytes != null) {
           blocks.add(
-            ContentBlock.illustration(
-              bytes: imgBytes,
-              caption: mdImg.group(1),
-            ),
+            ContentBlock.illustration(bytes: imgBytes, caption: mdImg.group(1)),
           );
           isFirst = false;
           continue;
@@ -195,10 +194,7 @@ class TxtParser {
         );
         if (imgBytes != null) {
           currentBlocks.add(
-            ContentBlock.illustration(
-              bytes: imgBytes,
-              caption: mdImg.group(1),
-            ),
+            ContentBlock.illustration(bytes: imgBytes, caption: mdImg.group(1)),
           );
           continue;
         }
@@ -366,7 +362,9 @@ class Fb2Parser {
             final t = NovelTextNormalizer.cleanParagraph(el.innerText);
             if (t.isNotEmpty) {
               sectionTitle ??= t;
-              blocks.add(ContentBlock(type: ContentBlockType.heading2, text: t));
+              blocks.add(
+                ContentBlock(type: ContentBlockType.heading2, text: t),
+              );
             }
             return;
           }
@@ -409,13 +407,12 @@ class Fb2Parser {
           if (name == 'poem' || name == 'stanza') {
             for (final child in el.childElements) {
               if (child.name.local == 'v') {
-                final line = NovelTextNormalizer.cleanParagraph(child.innerText);
+                final line = NovelTextNormalizer.cleanParagraph(
+                  child.innerText,
+                );
                 if (line.isNotEmpty) {
                   blocks.add(
-                    ContentBlock(
-                      type: ContentBlockType.quote,
-                      text: line,
-                    ),
+                    ContentBlock(type: ContentBlockType.quote, text: line),
                   );
                 }
               } else {
@@ -462,11 +459,15 @@ class Fb2Parser {
         }
 
         if (blocks.isNotEmpty) {
-          final isImgOnly = blocks.every((b) => b.type == ContentBlockType.image);
+          final isImgOnly = blocks.every(
+            (b) => b.type == ContentBlockType.image,
+          );
           chapters.add(
             BookChapter(
               index: chapters.length,
-              title: sectionTitle ?? (isImgOnly ? '插图' : '第 ${chapters.length + 1} 章'),
+              title:
+                  sectionTitle ??
+                  (isImgOnly ? '插图' : '第 ${chapters.length + 1} 章'),
               blocks: blocks,
             ),
           );
