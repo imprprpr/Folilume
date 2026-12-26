@@ -3,10 +3,10 @@
 # Lumina Read
 
 <p align="center">
-  <img src="docs/images/screen_bookshelf.png" alt="深色书架主页" width="23.5%" />
-  <img src="docs/images/screen_reader_settings.png" alt="牛皮纸阅读与外观亮度面板" width="23.5%" />
-  <img src="docs/images/screen_comic.png" alt="漫画按需阅读与存图" width="23.5%" />
-  <img src="docs/images/screen_storage.png" alt="存储统计、整库备份与应用内更新" width="23.5%" />
+  <img src="docs/images/bookshelf_dark.png" alt="深色书架主页" width="23.5%" />
+  <img src="docs/images/reader_settings.png" alt="牛皮纸阅读与外观亮度面板" width="23.5%" />
+  <img src="docs/images/comic_reader.png" alt="漫画按需阅读与存图" width="23.5%" />
+  <img src="docs/images/storage_backup.png" alt="存储统计、整库备份与应用内更新" width="23.5%" />
 </p>
 
 **专为 Android · Windows · macOS 打造的跨平台电子书与漫画阅读器，融合 Google AI-Era 视觉语言与流式大书库内核**
@@ -44,7 +44,7 @@
 
 | 浅色书架外观 | 牛皮纸质感正文与阅读栏 | 动态主题色与 7 套纸质预设 |
 | :---: | :---: | :---: |
-| <img src="docs/images/screen_bookshelf_light.png" alt="浅色书架外观" width="260" /> | <img src="docs/images/screen_reader.png" alt="牛皮纸质感正文与阅读栏" width="260" /> | <img src="docs/images/screen_appearance.png" alt="动态主题色与 7 套纸质预设" width="260" /> |
+| <img src="docs/images/bookshelf_light.png" alt="浅色书架外观" width="260" /> | <img src="docs/images/reader_kraft.png" alt="牛皮纸质感正文与阅读栏" width="260" /> | <img src="docs/images/appearance_themes.png" alt="动态主题色与 7 套纸质预设" width="260" /> |
 | 浅/深双外观即时切换、最近续读卡片与多维排序 | 牛皮纸纤维纹理、书内搜索、书签与章节快进 | 4 套光谱主题色、7 套纸质实时预览与分层 UA |
 
 ---
