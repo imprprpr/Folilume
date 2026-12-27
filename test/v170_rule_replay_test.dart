@@ -9,6 +9,8 @@ import 'package:lumina_read/core/sources/book_source_service.dart';
 import 'package:lumina_read/core/sources/image_request_headers.dart';
 import 'package:lumina_read/core/sources/legado_rule_normalizer.dart';
 import 'package:lumina_read/core/sources/source_import_export.dart';
+import 'package:lumina_read/core/sources/source_pack_pipeline.dart';
+import 'package:path/path.dart' as p;
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -411,6 +413,187 @@ void main() {
         service.searchOrBrowse(malformed, query: 'x'),
         throwsA(anything),
       );
+    });
+  });
+
+  group('M5 full rule adaptation pipeline & CLI contract', () {
+    test('double normalization is idempotent, reversed/batched order keeps identical permanent IDs, and share vs private separates credentials & scripts', () async {
+      final rawPack = <Map<String, dynamic>>[
+        V170ReplayFixtures.legacyFlatLegado(baseUrl: baseUrl),
+        V170ReplayFixtures.nestedLegado(baseUrl: baseUrl),
+        V170ReplayFixtures.jsScriptLegado(baseUrl: baseUrl),
+        V170ReplayFixtures.nativeGutendex(baseUrl),
+        V170ReplayFixtures.nativeOpds(baseUrl),
+        V170ReplayFixtures.nativeCustomJson(baseUrl),
+        // Secret-bearing source to verify share exclusion vs private retention.
+        {
+          'id': 'secret_opds_1',
+          'name': '带私密参数 OPDS',
+          'type': BookSourceType.opds.id,
+          'baseUrl': '$baseUrl/opds?token=SECRET_TOK_99',
+          'searchUrlTemplate': '$baseUrl/opds?token=SECRET_TOK_99&q={query}',
+          'cookieHeader': 'sid=SECRET_COOKIE_88',
+          'authUsername': 'private_user',
+          'authPassword': 'private_password',
+        },
+        // Duplicate of legacyFlatLegado
+        V170ReplayFixtures.legacyFlatLegado(baseUrl: baseUrl),
+        // Invalid stub
+        {'bookSourceName': '', 'bookSourceUrl': ''},
+      ];
+
+      final privateRun1 = await SourcePackPipeline.run(
+        rawInput: jsonEncode(rawPack),
+        inputLabel: 'synthetic_m5.json',
+        license: 'Apache-2.0',
+        mode: SourcePackExportMode.private,
+        dryRun: true,
+      );
+      expect(privateRun1.totalInput, 9);
+      expect(privateRun1.invalidCount, 1);
+      expect(privateRun1.duplicateCount, 1);
+      expect(privateRun1.validCount, 7);
+      expect(privateRun1.exportedCount, 7);
+      expect(privateRun1.inputSha256.length, 64);
+      expect(privateRun1.toolVersion, sourcePackToolVersion);
+
+      // Verify double normalization idempotence (run pipeline again on exported output!)
+      final privateRun2 = await SourcePackPipeline.run(
+        rawInput: jsonEncode(privateRun1.exportedSources),
+        inputLabel: 'synthetic_m5_round2.json',
+        license: 'Apache-2.0',
+        mode: SourcePackExportMode.private,
+        dryRun: true,
+      );
+      expect(privateRun2.exportedCount, privateRun1.exportedCount);
+      expect(
+        jsonEncode(privateRun2.exportedSources),
+        jsonEncode(privateRun1.exportedSources),
+      );
+
+      // Reversed input order & Base64+Zlib container produce the EXACT SAME IDs and matchKeys!
+      final reversedRun = await SourcePackPipeline.run(
+        rawInput: V170ReplayFixtures.encodeBase64Zlib(
+          rawPack.reversed.toList(),
+        ),
+        mode: SourcePackExportMode.private,
+        dryRun: true,
+      );
+      expect(reversedRun.detectedFormat, SourcePackInputFormat.base64Zlib);
+      final idsForward = {
+        for (final s in privateRun1.exportedSources) s['id'] as String,
+      };
+      final idsReversed = {
+        for (final s in reversedRun.exportedSources) s['id'] as String,
+      };
+      expect(idsReversed, idsForward);
+
+      // Cross-check ID parity against SourceImportExport + SourceIdentity!
+      final importedBack = SourceImportExport.parseRawPayload(
+        jsonEncode(privateRun1.exportedSources),
+      );
+      expect(importedBack.map((e) => e.source.id).toSet(), idsForward);
+
+      // Share mode excludes scripts and secret-bearing URLs/credentials cleanly!
+      final shareRun = await SourcePackPipeline.run(
+        rawInput: jsonEncode(rawPack),
+        inputLabel: 'synthetic_m5.json',
+        license: 'Apache-2.0',
+        mode: SourcePackExportMode.share,
+        dryRun: true,
+      );
+      // JS script source + secret OPDS excluded in share mode -> 5 share-safe sources left.
+      expect(shareRun.shareExcludedCount, 2);
+      expect(shareRun.exportedCount, 5);
+      final shareDump = jsonEncode(shareRun.exportedSources);
+      expect(shareDump, isNot(contains('SECRET_TOK_99')));
+      expect(shareDump, isNot(contains('SECRET_COOKIE_88')));
+      expect(shareDump, isNot(contains('private_password')));
+      expect(shareDump, isNot(contains('@js:')));
+    });
+
+    test('tool/source_pack.dart CLI handles --help, --dry-run, formal export, and exit codes without modifying input', () async {
+      final tmpDir = await Directory.systemTemp.createTemp('lumina_m5_cli_');
+      addTearDown(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+      final inputFile = File(p.join(tmpDir.path, 'input_pack.json'));
+      final outDir = Directory(p.join(tmpDir.path, 'out'));
+      final rawPayload = jsonEncode([
+        V170ReplayFixtures.legacyFlatLegado(baseUrl: baseUrl),
+        V170ReplayFixtures.nativeOpds(baseUrl),
+      ]);
+      await inputFile.writeAsString(rawPayload);
+      final beforeText = await inputFile.readAsString();
+
+      // Locate dart binary from Flutter SDK / PATH
+      final dartBin = Platform.isWindows ? 'dart.bat' : 'dart';
+
+      final helpRes = await Process.run(dartBin, [
+        'run',
+        'tool/source_pack.dart',
+        '--help',
+      ]);
+      expect(helpRes.exitCode, 0);
+      expect(helpRes.stdout.toString(), contains('--dry-run'));
+
+      // Exit code 2 for missing --input
+      final badArgs = await Process.run(dartBin, [
+        'run',
+        'tool/source_pack.dart',
+        '--dry-run',
+      ]);
+      expect(badArgs.exitCode, 2);
+
+      // Exit code 3 for missing file
+      final missingFile = await Process.run(dartBin, [
+        'run',
+        'tool/source_pack.dart',
+        '--input',
+        p.join(tmpDir.path, 'nope.json'),
+        '--dry-run',
+      ]);
+      expect(missingFile.exitCode, 3);
+
+      // Dry run writes NOTHING to outDir and returns valid JSON report
+      final dryRes = await Process.run(dartBin, [
+        'run',
+        'tool/source_pack.dart',
+        '--input',
+        inputFile.path,
+        '--dry-run',
+        '--mode',
+        'share',
+        '--license',
+        'Apache-2.0',
+      ]);
+      expect(dryRes.exitCode, 0, reason: dryRes.stderr.toString());
+      expect(await outDir.exists(), isFalse);
+      final dryJson =
+          jsonDecode(dryRes.stdout.toString()) as Map<String, dynamic>;
+      expect(dryJson['dryRun'], isTrue);
+      expect((dryJson['stats'] as Map)['exportedCount'], 2);
+
+      // Formal run creates independent output directory and never modifies input
+      final runRes = await Process.run(dartBin, [
+        'run',
+        'tool/source_pack.dart',
+        '--input',
+        inputFile.path,
+        '--output',
+        outDir.path,
+        '--mode',
+        'share',
+        '--license',
+        'Apache-2.0',
+      ]);
+      expect(runRes.exitCode, 0, reason: runRes.stderr.toString());
+      expect(
+        await File(p.join(outDir.path, 'sources.share.json')).exists(),
+        isTrue,
+      );
+      expect(await File(p.join(outDir.path, 'report.json')).exists(), isTrue);
+      expect(await inputFile.readAsString(), beforeText);
     });
   });
 }

@@ -105,3 +105,14 @@
   - `flutter test --no-pub -r expanded test/v170_source_management_test.dart test/v142_n7_diagnostics_test.dart test/v142_n4_n6_cancel_scheduler_test.dart` → **14 passed / 0 failed**（退出码 `0`）
   - 覆盖：M4-A 五阶段健康诊断（搜索/详情/目录/取页/图片，OPDS 标示「不适用」，前置失败标示后续「未执行」，不改写/自动停用书源）；M4-B 统一脱敏覆盖账号、密码、Cookie、Basic/Bearer、查询词、路径参数、签名 URL 与响应正文；M4-C 预设状态机区分载入中/读取失败/从未配置/部分失效/全部失效（发出 0 请求）/显式清空/恢复默认，并覆盖停用、删除与重绑；M4-D/E 200 条与 1,000 条合成包分组与类型筛选、跨批去重、批次写入失败仅重试失败批（最终 198 唯一有效源）、区分已导入与未联网验证，以及 1,000 条预览（< 1,500ms）与协作取消（< 300ms）。
 - **缺口**：真机界面滚动与大包导入交互将在批次 7 实测。
+
+### 批次 5 / M5（规则适配工具链与 Dart/Kotlin 双端离线回放）
+- **状态**：已完成
+- **变更文件**：`lib/core/sources/source_pack_pipeline.dart`、`tool/source_pack.dart`、`test/v170_rule_replay_test.dart`、`android/app/src/test/kotlin/com/luminaread/lumina_read/engine/MangaWebEngineRuleReplayTest.kt`
+- **执行命令与结果**：
+  - `flutter analyze --no-pub` → `No issues found!`（退出码 `0`）
+  - `flutter test --no-pub -r expanded test/v170_rule_replay_test.dart test/ported_manga_sources_test.dart test/source_packs_explore_test.dart` → **8 passed / 0 failed**（完整工作区存在未入库本地 `exports/`，故 `ported_manga_sources_test` 1 项与 `source_packs_explore_test` 3 项均正常执行通过；将在批次 7 干净副本复测并如实记录无 `exports/` 时的 4 项跳过）
+  - `.\gradlew.bat :app:testDebugUnitTest --offline` → `BUILD SUCCESSFUL`（**15 passed / 0 failed**，在原有 11 项基础上新增 `MangaWebEngineRuleReplayTest` 4 项全链路 JVM 回放用例）
+  - 工具链命令：`dart run tool/source_pack.dart --input <file> --output <dir> [--dry-run] [--mode share|private] [--license <spdx>] [--help]`（退出码 `0`=成功、`2`=参数/覆盖保护错误、`3`=文件/格式/零有效源失败；`--dry-run` 不写盘且不修改输入；正式导出分离 `sources.share.json` 与 `sources.private.json` 并附 `report.json` 记录工具版本、许可、输入 SHA-256、逐项统计与语义差异；二次规范化严格幂等；正序/倒序/压缩包/Dart 导入导出永久 ID 100% 一致；脚本与未知字段原样保留且解析阶段不执行脚本）。
+  - 双端契约对照：`MangaWebEngineRuleReplayTest` 覆盖搜索（UTF-8 编码、正则替换 `##`、`||` 回退、自定义 UA）、302 重定向详情页、目录顺序、多页 `nextContentUrl` 图片顺序与 Referer/UA、POST 表单与 Rhino `@js:` + `org.jsoup.Jsoup`、401/500/缺失 `bookList` 异常分类，以及预取消零请求。
+- **缺口**：仅私有未入库大包样本的 4 项测试在干净副本中按条件跳过（核心合成回放完全不依赖私有样本）。
