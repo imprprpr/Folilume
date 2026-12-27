@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -158,7 +159,9 @@ class MediaSaveService {
           saved: true,
           savedPath: path ?? uri,
           displayName: fileName,
-          message: '已保存到相册（Pictures/$subFolder/$fileName）',
+          message: uri?.startsWith('file:') == true
+              ? '已保存到应用目录（$path），卸载前请另存'
+              : '已保存到相册（Pictures/$subFolder/$fileName）',
         );
       } on PlatformException catch (e) {
         return MediaSaveResult(
@@ -244,7 +247,7 @@ class MediaSaveService {
     final ownsClient = httpClient == null;
     try {
       final resp = await client
-          .get(uri, headers: request.headers)
+          .send(http.Request('GET', uri)..headers.addAll(request.headers))
           .timeout(const Duration(seconds: 25));
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         return MediaSaveResult(
@@ -252,7 +255,24 @@ class MediaSaveService {
           message: '图片下载失败（HTTP ${resp.statusCode}）',
         );
       }
-      final bytes = resp.bodyBytes;
+      const limit = 32 * 1024 * 1024;
+      if ((resp.contentLength ?? 0) > limit) {
+        await resp.stream.listen(null).cancel();
+        return const MediaSaveResult(saved: false, message: '图片超过 32 MB，已中止保存');
+      }
+      final buffer = BytesBuilder(copy: false);
+      await for (final chunk in resp.stream.timeout(
+        const Duration(seconds: 25),
+      )) {
+        if (buffer.length + chunk.length > limit) {
+          return const MediaSaveResult(
+            saved: false,
+            message: '图片超过 32 MB，已中止保存',
+          );
+        }
+        buffer.add(chunk);
+      }
+      final bytes = buffer.takeBytes();
       if (bytes.isEmpty || !MediaFormatUtils.isLikelyImageBytes(bytes)) {
         return const MediaSaveResult(saved: false, message: '返回内容不是有效图片，已中止保存');
       }

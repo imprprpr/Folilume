@@ -20,7 +20,7 @@ class SafeIndex<T> {
   final _queue = SerialQueue();
   bool recovered = false;
 
-  Future<List<T>> read() => _queue.run(() async {
+  Future<List<T>> read({bool repair = true}) => _queue.run(() async {
     final file = await resolve();
     final backup = File('${file.path}.bak');
     final exists = await file.exists();
@@ -36,6 +36,7 @@ class SafeIndex<T> {
     }
     final raw = await backup.readAsString();
     final items = decode(raw);
+    if (!repair) return items;
     if (exists) {
       await file.copy(
         '${file.path}.damaged-${DateTime.now().microsecondsSinceEpoch}',

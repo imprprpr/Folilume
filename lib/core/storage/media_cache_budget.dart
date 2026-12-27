@@ -18,6 +18,14 @@ class MediaCacheBudget {
   int maxDecodedBitmapBytes = 96 * 1024 * 1024; // 96 MB
 
   /// Max disk budget for temporary archive extraction / rebuildable media cache.
+  int get diskLimit => maxDiskCacheBytes.clamp(0, maxExtractTotalBytes);
+  static final _active = <String>{};
+  static void track(Directory dir) => _active.add(p.canonicalize(dir.path));
+  static void release(Directory dir) =>
+      _active.remove(p.canonicalize(dir.path));
+  static bool busy(String path) =>
+      p.basename(path) == '.restore-undo' ||
+      _active.contains(p.canonicalize(path));
   int maxDiskCacheBytes = 256 * 1024 * 1024; // 256 MB
 
   /// Extraction safety guards for TAR / CBR / CB7 archives.
@@ -76,8 +84,9 @@ class MediaCacheBudget {
     if (!await root.exists()) return 0;
     var reclaimedBytes = 0;
     try {
-      await for (final entity in root.list()) {
+      await for (final entity in root.list(followLinks: false)) {
         if (entity is Directory &&
+            !busy(entity.path) &&
             p.basename(entity.path).startsWith('lumina_comic_')) {
           reclaimedBytes += await _directorySize(entity);
           try {

@@ -183,7 +183,10 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen>
         widget.book.filePath,
         fallbackTitle: widget.book.title,
       );
-      if (!mounted) return;
+      if (!mounted) {
+        await parsed.dispose();
+        return;
+      }
       final maxIdx = (parsed.pageCount - 1).clamp(0, 999999);
       final safeIdx = _pageIndex.clamp(0, maxIdx);
       setState(() {

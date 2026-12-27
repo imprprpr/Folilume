@@ -95,7 +95,7 @@ class MediaSavePlugin private constructor(
                 val done = ContentValues().apply {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
                 }
-                resolver.update(uri, done, null, null)
+                check(resolver.update(uri, done, null, null) > 0) { "保存相册记录失败" }
                 return mapOf(
                     "uri" to uri.toString(),
                     "path" to "$relativePath/$fileName",
@@ -110,10 +110,17 @@ class MediaSavePlugin private constructor(
         val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             ?: context.filesDir
         val outDir = File(baseDir, cleanSub).apply { mkdirs() }
-        val target = File(outDir, fileName)
-        FileOutputStream(target).use { out ->
-            out.write(bytes)
-            out.flush()
+        var target = File(outDir, fileName)
+        val original = target
+        var index = 1
+        while (!target.createNewFile()) {
+            target = File(outDir, "${original.nameWithoutExtension}_${index++}.${original.extension}")
+        }
+        try {
+            FileOutputStream(target).use { it.write(bytes) }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
         }
         MediaScannerConnection.scanFile(
             context,

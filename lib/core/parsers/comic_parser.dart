@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive_io.dart';
@@ -7,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../storage/media_cache_budget.dart';
+import 'archive_entry_bytes.dart';
 import 'book_content.dart';
 import 'media_format_utils.dart';
 
@@ -26,8 +28,7 @@ class _ComicPageEntry {
   Uint8List readBytes() {
     if (rawBytes != null) return rawBytes!;
     if (diskFile != null) return diskFile!.readAsBytesSync();
-    final content = archiveFile!.content;
-    return Uint8List.fromList(content as List<int>);
+    return readEntryBytes(archiveFile!);
   }
 }
 
@@ -165,6 +166,7 @@ class ComicArchiveBook {
     } catch (_) {}
     final dir = _ownedTempDir;
     if (dir != null) {
+      MediaCacheBudget.release(dir);
       try {
         if (await dir.exists()) {
           await dir.delete(recursive: true);
@@ -203,8 +205,11 @@ class ComicArchiveBook {
         final archive = ZipDecoder().decodeStream(input);
         final images = archive.files.where(_isValidComicArchiveFile).toList()
           ..sort((a, b) => naturalCompare(a.name, b.name));
-        final cover = images.isNotEmpty
-            ? Uint8List.fromList(images.first.content as List<int>)
+        final cover =
+            images.isNotEmpty &&
+                images.first.size <=
+                    MediaCacheBudget.instance.maxExtractSingleEntryBytes
+            ? readEntryBytes(images.first)
             : null;
         final isAnim =
             cover != null && MediaFormatUtils.isAnimatedImageBytes(cover);
@@ -277,6 +282,9 @@ class ComicArchiveBook {
 
     final archive = _decodeArchiveByMagic(bytes);
     final budget = MediaCacheBudget.instance;
+    if (archive.files.length > budget.maxExtractFileCount) {
+      throw const FormatException('压缩包文件过多');
+    }
     final images = <ArchiveFile>[];
     var totalUncompressed = 0;
 
@@ -398,17 +406,74 @@ class ComicArchiveBook {
       );
     }
 
-    // 4. TAR / TGZ / TBZ2 / TXZ / ZST: enforce input size guard before isolate parse
-    final fileLen = await file.length();
-    if (fileLen > MediaCacheBudget.instance.maxExtractTotalBytes) {
-      throw const FormatException('压缩包体积超出流式安全预算，建议转换为 CBZ 格式');
+    // TAR indexes retain slices of a file stream. Compressed variants use
+    // one bounded temporary TAR, shared until the reader is disposed.
+    final budget = MediaCacheBudget.instance;
+    Directory? scratch;
+    InputFileStream? input;
+    try {
+      var path = filePath;
+      if (header.length >= 2 &&
+          const [0x1f, 0x42, 0xfd, 0x28].contains(header.first) &&
+          (header.first != 0x42 ||
+              (header.length > 2 && header[1] == 0x5a && header[2] == 0x68))) {
+        scratch = await Directory.systemTemp.createTemp('lumina_comic_');
+        MediaCacheBudget.track(scratch);
+        path = p.join(scratch.path, 'pages.tar');
+        var limit = budget.diskLimit;
+        if (Platform.isAndroid) {
+          final free = await _archiveChannel.invokeMethod<int>('usableSpace', {
+            'outputDir': scratch.path,
+          });
+          if (free != null) limit = (free - 16 * 1024 * 1024).clamp(0, limit);
+        }
+        if (limit == 0) throw const FileSystemException('设备可用空间不足');
+        await compute(_unpackTar, (
+          path: filePath,
+          out: path,
+          limit: limit,
+          magic: header.first,
+        ));
+      }
+      if (await File(path).length() > budget.maxExtractTotalBytes) {
+        throw const FormatException('漫画超过容量预算');
+      }
+      input = InputFileStream(path);
+      final entries = <_ComicPageEntry>[];
+      var count = 0;
+      TarDecoder().decodeStream(
+        input,
+        throwOnError: true,
+        callback: (entry) {
+          if (++count > budget.maxExtractFileCount ||
+              entry.size > budget.maxExtractSingleEntryBytes) {
+            throw const FormatException('漫画条目超过预算');
+          }
+          if (!MediaCacheBudget.isSafeArchiveEntryPath(entry.name)) {
+            throw const FormatException('漫画路径异常');
+          }
+          if (entry.isFile && _isValidImagePath(entry.name)) {
+            entries.add(_ComicPageEntry(name: entry.name, archiveFile: entry));
+          }
+        },
+      );
+      entries.sort((a, b) => naturalCompare(a.name, b.name));
+      return ComicArchiveBook._(
+        input,
+        scratch,
+        12,
+        title: fallbackTitle,
+        entries: entries,
+        maxCompressedBytes: maxCompressedBytes,
+      );
+    } catch (_) {
+      await input?.close();
+      if (scratch != null) {
+        MediaCacheBudget.release(scratch);
+        await scratch.delete(recursive: true);
+      }
+      rethrow;
     }
-    final bytes = await file.readAsBytes();
-    return compute(_parseBytesIsolateTask, (
-      bytes: bytes,
-      title: fallbackTitle,
-      maxCompressedBytes: maxCompressedBytes,
-    ));
   }
 
   static Future<Uint8List> _readHeaderBytes(File file, int maxBytes) async {
@@ -451,14 +516,20 @@ class ComicArchiveBook {
       return ZipDecoder().decodeBytes(bytes);
     }
     if (bytes.length >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B) {
-      final unpacked = GZipDecoder().decodeBytes(bytes);
+      final unpacked = GZipDecoder().decodeBytes(
+        bytes,
+        maxOutputSize: MediaCacheBudget.instance.maxExtractTotalBytes,
+      );
       return TarDecoder().decodeBytes(unpacked);
     }
     if (bytes.length >= 3 &&
         bytes[0] == 0x42 &&
         bytes[1] == 0x5A &&
         bytes[2] == 0x68) {
-      final unpacked = BZip2Decoder().decodeBytes(bytes);
+      final unpacked = BZip2Decoder().decodeBytes(
+        bytes,
+        maxOutputSize: MediaCacheBudget.instance.maxExtractTotalBytes,
+      );
       return TarDecoder().decodeBytes(unpacked);
     }
     if (bytes.length >= 6 &&
@@ -468,7 +539,10 @@ class ComicArchiveBook {
         bytes[3] == 0x58 &&
         bytes[4] == 0x5A &&
         bytes[5] == 0x00) {
-      final unpacked = XZDecoder().decodeBytes(bytes);
+      final unpacked = XZDecoder().decodeBytes(
+        bytes,
+        maxOutputSize: MediaCacheBudget.instance.maxExtractTotalBytes,
+      );
       return TarDecoder().decodeBytes(unpacked);
     }
     if (bytes.length >= 4 &&
@@ -476,7 +550,10 @@ class ComicArchiveBook {
         bytes[1] == 0xB5 &&
         bytes[2] == 0x2F &&
         bytes[3] == 0xFD) {
-      final unpacked = ZstdDecoder().decodeBytes(bytes);
+      final unpacked = ZstdDecoder().decodeBytes(
+        bytes,
+        maxOutputSize: MediaCacheBudget.instance.maxExtractTotalBytes,
+      );
       return TarDecoder().decodeBytes(unpacked);
     }
     if (bytes.length >= 265 &&
@@ -500,11 +577,18 @@ class ComicArchiveBook {
     int? maxCompressedBytes,
   }) async {
     final tempDir = await Directory.systemTemp.createTemp('lumina_comic_');
+    MediaCacheBudget.track(tempDir);
     final rootCanonical = p.canonicalize(tempDir.path);
     try {
       final rawPaths = await _archiveChannel.invokeListMethod<String>(
         'extractArchive',
-        <String, dynamic>{'archivePath': filePath, 'outputDir': tempDir.path},
+        <String, dynamic>{
+          'archivePath': filePath,
+          'outputDir': tempDir.path,
+          'maxBytes': MediaCacheBudget.instance.diskLimit,
+          'maxEntry': MediaCacheBudget.instance.maxExtractSingleEntryBytes,
+          'maxFiles': MediaCacheBudget.instance.maxExtractFileCount,
+        },
       );
       final entries = await _collectGuardedExtractedEntries(
         tempDir,
@@ -521,10 +605,73 @@ class ComicArchiveBook {
       );
     } catch (_) {
       try {
+        MediaCacheBudget.release(tempDir);
         if (await tempDir.exists()) await tempDir.delete(recursive: true);
       } catch (_) {}
       rethrow;
     }
+  }
+
+  /// Refuse extraction unless the selected tool can first enumerate sizes.
+  static Future<bool> _preflightTool(String tool, String path) async {
+    final budget = MediaCacheBudget.instance;
+    var count = 0, total = 0;
+    void check(String name, int size) {
+      if (!MediaCacheBudget.isSafeArchiveEntryPath(name) ||
+          size < 0 ||
+          size > budget.maxExtractSingleEntryBytes ||
+          ++count > budget.maxExtractFileCount ||
+          (total += size) > budget.diskLimit) {
+        throw const FormatException('压缩包路径或解压容量超出范围');
+      }
+    }
+
+    if (tool == 'tar') {
+      final listing = await Process.run('tar', ['-tvf', path]);
+      if (listing.exitCode != 0) return false;
+      for (final line in const LineSplitter().convert(
+        listing.stdout as String,
+      )) {
+        if (line.startsWith('d')) continue;
+        final m = RegExp(
+          r'^-\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+(.+)$',
+        ).firstMatch(line);
+        if (m == null) return false;
+        check(m[2]!, int.parse(m[1]!));
+      }
+    } else if (tool == '7z') {
+      final listing = await Process.run('7z', ['l', '-slt', '-ba', path]);
+      if (listing.exitCode != 0) return false;
+      String? name;
+      for (final line in const LineSplitter().convert(
+        listing.stdout as String,
+      )) {
+        if (line.startsWith('Path = ')) {
+          if (name != null) return false;
+          name = line.substring(7);
+        }
+        if (line.startsWith('Size = ') && name != null) {
+          check(name, int.tryParse(line.substring(7)) ?? -1);
+          name = null;
+        }
+        if (line.startsWith('Symbolic Link = ') ||
+            line.startsWith('Hard Link = ')) {
+          return false;
+        }
+      }
+      if (name != null) return false;
+    } else {
+      final listing = await Process.run('lsar', ['-json', path]);
+      if (listing.exitCode != 0) return false;
+      final records =
+          jsonDecode(listing.stdout as String)['lsarContents'] as List;
+      for (final row in records) {
+        if (row['XADIsDirectory'] == 1) continue;
+        if (row['XADIsLink'] == 1) return false;
+        check(row['XADFileName'] as String, row['XADFileSize'] as int? ?? -1);
+      }
+    }
+    return count > 0;
   }
 
   static Future<ComicArchiveBook> _extractViaDesktopTool(
@@ -533,38 +680,33 @@ class ComicArchiveBook {
     int? maxCompressedBytes,
   }) async {
     final tempDir = await Directory.systemTemp.createTemp('lumina_comic_');
+    MediaCacheBudget.track(tempDir);
     final rootCanonical = p.canonicalize(tempDir.path);
     try {
-      var result = await Process.run('tar', [
-        '-xf',
-        filePath,
-        '-C',
-        tempDir.path,
-      ]);
-      if (result.exitCode != 0) {
+      final tools = ['tar', '7z', if (Platform.isMacOS) 'unar'];
+      var extracted = false;
+      for (final tool in tools) {
         try {
-          result = await Process.run('7z', [
-            'x',
-            '-y',
-            '-o${tempDir.path}',
-            filePath,
-          ]);
-        } catch (_) {}
+          if (!await _preflightTool(tool, filePath)) continue;
+          final args = switch (tool) {
+            'tar' => ['-xf', filePath, '-C', tempDir.path],
+            '7z' => ['x', '-y', '-o${tempDir.path}', filePath],
+            _ => ['-q', '-o', tempDir.path, filePath],
+          };
+          final result = await Process.run(tool, args);
+          if (result.exitCode == 0) {
+            extracted = true;
+            break;
+          }
+          // Never mix partly extracted files from two tools.
+          await tempDir.delete(recursive: true);
+          await tempDir.create();
+        } on ProcessException {
+          continue;
+        }
       }
-      if (result.exitCode != 0 && Platform.isMacOS) {
-        try {
-          result = await Process.run('unar', [
-            '-q',
-            '-o',
-            tempDir.path,
-            filePath,
-          ]);
-        } catch (_) {}
-      }
-      if (result.exitCode != 0) {
-        throw FormatException(
-          '无法解压该 RAR/7Z 漫画包（${result.stderr.toString().trim()}）。建议安装 7-Zip 或转换为 CBZ/CBT 格式。',
-        );
+      if (!extracted) {
+        throw const FormatException('无法校验或读取 RAR/7Z，请安装 7-Zip 或转换为 CBZ');
       }
 
       final entries = await _collectGuardedExtractedEntries(
@@ -581,6 +723,7 @@ class ComicArchiveBook {
       );
     } catch (_) {
       try {
+        MediaCacheBudget.release(tempDir);
         if (await tempDir.exists()) await tempDir.delete(recursive: true);
       } catch (_) {}
       rethrow;
@@ -622,7 +765,7 @@ class ComicArchiveBook {
         throw FormatException('解压单页超出安全上限：$rel');
       }
       totalBytes += size;
-      if (totalBytes > budget.maxExtractTotalBytes) {
+      if (totalBytes > budget.diskLimit) {
         throw const FormatException('解压总容量超出安全预算');
       }
       validFiles.add((file: f, relName: rel));
@@ -663,12 +806,40 @@ class ComicArchiveBook {
   }
 }
 
-ComicArchiveBook _parseBytesIsolateTask(
-  ({Uint8List bytes, String title, int? maxCompressedBytes}) args,
-) {
-  return ComicArchiveBook.parse(
-    args.bytes,
-    fallbackTitle: args.title,
-    maxCompressedBytes: args.maxCompressedBytes,
-  );
+Future<void> _unpackTar(
+  ({String path, String out, int limit, int magic}) args,
+) async {
+  final input = InputFileStream(args.path);
+  try {
+    final output = OutputFileStream(args.out);
+    try {
+      final ok = switch (args.magic) {
+        0x1f => GZipDecoder().decodeStream(
+          input,
+          output,
+          maxOutputSize: args.limit,
+        ),
+        0x42 => BZip2Decoder().decodeStream(
+          input,
+          output,
+          maxOutputSize: args.limit,
+        ),
+        0xfd => XZDecoder().decodeStream(
+          input,
+          output,
+          maxOutputSize: args.limit,
+        ),
+        _ => ZstdDecoder().decodeStream(
+          input,
+          output,
+          maxOutputSize: args.limit,
+        ),
+      };
+      if (!ok) throw const FormatException('无法解压漫画或超过空间预算');
+    } finally {
+      await output.close();
+    }
+  } finally {
+    await input.close();
+  }
 }

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -157,17 +158,17 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
       final ts = DateTime.now()
           .toIso8601String()
           .replaceAll(':', '-')
-          .split('.')
-          .first;
+          .replaceAll('.', '-');
       final outPath = p.join(backupsDir.path, 'LuminaRead_backup_$ts.lrbak');
 
-      final res = await LibraryBackupService(store).exportBackup(
-        outputPath: outPath,
-        flushPending: () => ref.read(libraryProvider.notifier).flushProgress(),
-      );
+      final res = await ref
+          .read(libraryProvider.notifier)
+          .maintenance(
+            () => LibraryBackupService(store).exportBackup(outputPath: outPath),
+          );
       if (!mounted) return;
       _showSnack(
-        '已导出整库备份（${res.bookCount} 本书，${StorageUsageBreakdown.formatBytes(res.archiveBytes)}）：${p.basename(res.archivePath)}',
+        '已导出整库备份（${res.bookCount} 本书，${StorageUsageBreakdown.formatBytes(res.archiveBytes)}）：${p.basename(res.archivePath)}，可在「恢复备份」中另存',
       );
       await _refreshUsage();
     } catch (e) {
@@ -179,21 +180,84 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
 
   Future<void> _importBackupWithPreflight() async {
     if (_busyAction) return;
-    final picked = await FilePicker.pickFiles(
-      dialogTitle: '选择 Lumina Read 备份包（.lrbak）',
-      type: FileType.custom,
-      allowedExtensions: const ['lrbak', 'zip'],
-    );
-    if (picked.isEmpty || !mounted) return;
-    final path = picked.first.path;
-    if (path == null || path.isEmpty) return;
+    String? path;
+    try {
+      final dir = await _manager().backupsDirectory();
+      final local = await dir.exists()
+          ? await dir
+                .list(followLinks: false)
+                .where((e) => e is File && e.path.endsWith('.lrbak'))
+                .cast<File>()
+                .toList()
+          : <File>[];
+      local.sort((a, b) => b.path.compareTo(a.path));
+      if (!mounted) return;
+      if (local.isNotEmpty) {
+        final choice = await showDialog<({File? file, bool save})>(
+          context: context,
+          builder: (ctx) => SimpleDialog(
+            title: const Text('整库备份'),
+            children: [
+              SimpleDialogOption(
+                onPressed: () =>
+                    Navigator.pop(ctx, (file: null as File?, save: false)),
+                child: const Text('选择外部备份文件'),
+              ),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 24),
+                child: Text('应用内备份会随卸载删除，请提前另存。'),
+              ),
+              for (final file in local)
+                ListTile(
+                  title: Text(p.basename(file.path)),
+                  onTap: () => Navigator.pop(ctx, (file: file, save: false)),
+                  trailing: IconButton(
+                    tooltip: '另存备份',
+                    icon: const Icon(Icons.save_alt),
+                    onPressed: () =>
+                        Navigator.pop(ctx, (file: file, save: true)),
+                  ),
+                ),
+            ],
+          ),
+        );
+        if (choice == null || !mounted) return;
+        final file = choice.file;
+        if (file != null && choice.save) {
+          if (!FilePicker.supportsSaveFileFromStream) {
+            throw UnsupportedError('当前平台不支持流式另存');
+          }
+          final saved = await FilePicker.saveFileFromStream(
+            fileName: p.basename(file.path),
+            data: file.openRead().map(Uint8List.fromList),
+            mimeType: 'application/zip',
+          );
+          if (mounted && saved != null) _showSnack('已另存备份');
+          return;
+        }
+        path = file?.path;
+      }
+      if (path == null) {
+        final picked = await FilePicker.pickFiles(
+          dialogTitle: '选择备份文件',
+          type: FileType.any,
+        );
+        if (picked.isEmpty) return;
+        path = picked.first.path;
+      }
+    } catch (e) {
+      if (mounted) _showSnack('选择或另存失败：$e');
+      return;
+    }
+    if (path == null || path.isEmpty || !mounted) return;
+    final selected = path;
 
     final store = ref.read(libraryStoreProvider);
     final backupSvc = LibraryBackupService(store);
 
     BackupPreflightReport preflight;
     try {
-      preflight = await backupSvc.inspectBackup(path);
+      preflight = await backupSvc.inspectBackup(selected);
     } catch (e) {
       _showSnack('备份预检失败：$e');
       return;
@@ -225,7 +289,9 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                 if (preflight.existingLibraryCorrupted) ...[
                   const SizedBox(height: 8),
                   Text(
-                    '检测到当前书库索引损坏，恢复时将先保留损坏原件副本再从备份重建书库。',
+                    preflight.catalogCorrupted
+                        ? '书目索引无法读取。继续将保留损坏副本，并用备份重建书目。'
+                        : '进度索引无法读取。继续将保留原有书目和损坏副本，并从书目及备份恢复可用进度。',
                     style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                       color: Theme.of(ctx).colorScheme.error,
                       fontWeight: FontWeight.w600,
@@ -241,30 +307,9 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                   ),
                 ],
                 const SizedBox(height: 12),
-                DropdownButtonFormField<RestoreConflictPolicy>(
-                  initialValue: policy,
-                  decoration: const InputDecoration(
-                    labelText: '冲突处理策略',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                  items: const [
-                    DropdownMenuItem(
-                      value: RestoreConflictPolicy.keepNewer,
-                      child: Text('保留较新进度并合并书签（推荐）'),
-                    ),
-                    DropdownMenuItem(
-                      value: RestoreConflictPolicy.skipExisting,
-                      child: Text('跳过已有书目，仅导入新增'),
-                    ),
-                    DropdownMenuItem(
-                      value: RestoreConflictPolicy.overwrite,
-                      child: Text('用备份覆盖已有进度'),
-                    ),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) setModalState(() => policy = v);
-                  },
+                RestorePolicySelector(
+                  policy: policy,
+                  onChanged: (v) => setModalState(() => policy = v),
                 ),
               ],
             ),
@@ -286,16 +331,23 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
 
     setState(() => _busyAction = true);
     try {
-      final res = await backupSvc.restoreBackup(
-        backupPath: path,
-        policy: policy,
-      );
+      final res = await ref
+          .read(libraryProvider.notifier)
+          .maintenance(
+            () => backupSvc.restoreBackup(backupPath: selected, policy: policy),
+            rescue: true,
+            reload: (r) => r.success,
+          );
       if (!mounted) return;
       if (res.success) {
-        await ref.read(libraryProvider.notifier).reloadFromStore();
         await ref.read(settingsProvider.notifier).reload();
+        if (!mounted) return;
         await ref.read(parentGroupsProvider.notifier).reload();
-        await ref.read(bookSourcesProvider.notifier).reload();
+        if (!mounted) return;
+        if (!await ref.read(bookSourcesProvider.notifier).reload()) {
+          throw StateError('书源重载失败，请重启');
+        }
+        if (!mounted) return;
         await ref.read(globalSearchPresetProvider.notifier).reload();
         if (!mounted) return;
         _showSnack(
@@ -305,6 +357,8 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
       } else {
         _showSnack(res.errorMessage ?? '恢复失败');
       }
+    } catch (e) {
+      _showSnack('恢复或加载失败：$e');
     } finally {
       if (mounted) setState(() => _busyAction = false);
     }
@@ -320,11 +374,56 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
     setState(() => _busyAction = true);
     try {
       final store = ref.read(libraryStoreProvider);
-      final res = await LibraryBackupService(store)
-          .rescanAndRebind(Directory(dirPath));
+      final controller = ref.read(libraryProvider.notifier);
+      final svc = LibraryBackupService(store);
+      final hashes = <String, String>{};
+      Future<RescanRebindResult> scan(Map<String, String> approved) =>
+          controller.maintenance(
+            () => svc.rescanAndRebind(
+              Directory(dirPath),
+              confirmedRebinds: approved,
+              confirmedHashes: hashes,
+            ),
+            reload: (r) => r.reboundBookIds.isNotEmpty,
+          );
+      var res = await scan({});
+      final approved = <String, String>{};
+      for (final item in res.pendingConfirmation) {
+        if (!mounted) return;
+        final yes = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('确认重绑不同内容'),
+            content: Text(
+              '《${item.bookTitle}》与 ${item.candidatePath} 的摘要不同。重绑会保留进度和书签，但位置可能变化。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('跳过'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('确认重绑'),
+              ),
+            ],
+          ),
+        );
+        if (yes == true) {
+          approved[item.bookId] = item.candidatePath;
+          hashes[item.bookId] = item.candidateHash;
+        }
+      }
       if (!mounted) return;
-      if (res.reboundBookIds.isNotEmpty) {
-        await ref.read(libraryProvider.notifier).reloadFromStore();
+      if (approved.isNotEmpty) {
+        final previous = res.reboundBookIds.length;
+        res = await scan(approved);
+        if (!mounted) return;
+        _showSnack(
+          '已重绑 ${previous + res.reboundBookIds.length} 本，仍缺失 ${res.stillMissingBookIds.length} 本',
+        );
+        await _refreshUsage();
+        return;
       }
       _showSnack(
         '重扫完成：自动按摘要重绑 ${res.reboundBookIds.length} 本，待确认同名冲突 ${res.pendingConfirmation.length} 本，仍缺失 ${res.stillMissingBookIds.length} 本',
@@ -341,8 +440,10 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
     if (_busyAction) return;
     setState(() => _busyAction = true);
     try {
-      await ref.read(libraryProvider.notifier).flushProgress();
-      await ref.read(libraryStoreProvider).exportLegacyMergedIndex();
+      final store = ref.read(libraryStoreProvider);
+      await ref
+          .read(libraryProvider.notifier)
+          .maintenance(store.exportLegacyMergedIndex);
       _showSnack('已将最新阅读进度合并写回旧版兼容索引（library_index.json）');
     } catch (e) {
       _showSnack('写入旧版兼容索引失败：$e');
@@ -361,9 +462,14 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final (lastSavedAt, hasUnsaved, lastError) = ref.watch(
+    final (lastSavedAt, hasUnsaved, lastError, status) = ref.watch(
       libraryProvider.select(
-        (s) => (s.lastSavedAt, s.hasUnsavedChanges, s.lastSaveError),
+        (s) => (
+          s.lastSavedAt,
+          s.hasUnsavedChanges,
+          s.lastSaveError,
+          s.statusMessage,
+        ),
       ),
     );
     final usage = _usage;
@@ -401,11 +507,14 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
             ),
             const SizedBox(height: 6),
             Text(
-              lastSavedAt != null
-                  ? '最近成功保存：${_formatTime(lastSavedAt)}${hasUnsaved ? ' · 有待保存进度' : ' · 已同步'}'
-                  : (hasUnsaved ? '有未落盘的阅读进度' : '书库与独立进度索引运行正常'),
+              status ??
+                  (lastError != null
+                      ? '有更改未能保存'
+                      : lastSavedAt != null
+                      ? '最近成功保存：${_formatTime(lastSavedAt)}${hasUnsaved ? ' · 有待保存进度' : ' · 已同步'}'
+                      : (hasUnsaved ? '有未落盘的阅读进度' : '书库与独立进度索引运行正常')),
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: lastError != null
+                color: status != null || lastError != null
                     ? scheme.error
                     : (hasUnsaved ? scheme.primary : scheme.onSurfaceVariant),
                 fontWeight: (hasUnsaved || lastError != null)
@@ -533,4 +642,43 @@ class _UsagePill extends StatelessWidget {
       ),
     );
   }
+}
+
+class RestorePolicySelector extends StatelessWidget {
+  const RestorePolicySelector({
+    super.key,
+    required this.policy,
+    required this.onChanged,
+  });
+  final RestoreConflictPolicy policy;
+  final ValueChanged<RestoreConflictPolicy> onChanged;
+  @override
+  Widget build(BuildContext context) =>
+      DropdownButtonFormField<RestoreConflictPolicy>(
+        initialValue: policy,
+        isExpanded: true,
+        itemHeight: null,
+        decoration: const InputDecoration(
+          labelText: '冲突处理策略',
+          border: OutlineInputBorder(),
+          isDense: true,
+        ),
+        items: const [
+          DropdownMenuItem(
+            value: RestoreConflictPolicy.keepNewer,
+            child: Text('较新进度，合并书签'),
+          ),
+          DropdownMenuItem(
+            value: RestoreConflictPolicy.skipExisting,
+            child: Text('跳过已有书目'),
+          ),
+          DropdownMenuItem(
+            value: RestoreConflictPolicy.overwrite,
+            child: Text('覆盖已有进度'),
+          ),
+        ],
+        onChanged: (v) {
+          if (v != null) onChanged(v);
+        },
+      );
 }

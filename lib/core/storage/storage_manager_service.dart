@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'library_store.dart';
+import 'media_cache_budget.dart';
 
 /// Selectable rebuildable cleanup categories. Never includes original books,
 /// covers, active indexes, or user wallpapers.
@@ -218,6 +219,7 @@ class StorageManagerService {
         try {
           await for (final entity in tempRoot.list(followLinks: false)) {
             if (entity is Directory &&
+                !MediaCacheBudget.busy(entity.path) &&
                 p.basename(entity.path).startsWith('lumina_comic_')) {
               final sz = await _dirSize(entity);
               items.add(
@@ -240,6 +242,7 @@ class StorageManagerService {
           await for (final entity in parent.list(followLinks: false)) {
             final base = p.basename(entity.path);
             if (entity is Directory &&
+                !MediaCacheBudget.busy(entity.path) &&
                 (base.startsWith('.import-') || base.startsWith('.restore-'))) {
               final sz = await _dirSize(entity);
               items.add(
@@ -328,6 +331,7 @@ class StorageManagerService {
       }
 
       try {
+        if (MediaCacheBudget.busy(item.path)) continue;
         final type = FileSystemEntity.typeSync(item.path, followLinks: false);
         if (type == FileSystemEntityType.directory) {
           await Directory(item.path).delete(recursive: true);

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
@@ -8,6 +9,7 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:path/path.dart' as p;
 import 'package:xml/xml.dart';
 
+import 'archive_entry_bytes.dart';
 import 'book_content.dart';
 
 /// Lazy EPUB file handle backed by [InputFileStream] + ZIP central directory.
@@ -51,7 +53,7 @@ class EpubLazyHandle {
         ],
       );
     }
-    final htmlText = EpubParser._decodeText(entry.content);
+    final htmlText = EpubParser._decodeText(readEntryBytes(entry));
     final doc = html_parser.parse(htmlText);
     final chapterDir = p.posix.dirname(spec.path);
     final blocks = EpubParser._extractBlocks(doc.body, chapterDir, _fileMap);
@@ -147,12 +149,33 @@ class EpubParser {
     }
   }
 
-  /// Opens an EPUB file lazily via [InputFileStream]. Only parses container,
-  /// OPF manifest, and TOC labels upfront; individual chapters are loaded on demand.
+  /// Probe spine titles and empty chapters off the UI isolate. Return only
+  /// the small directory, never a live file descriptor or parsed XHTML.
   static Future<EpubLazyHandle> openLazyFile(
     String filePath, {
     required String fallbackTitle,
   }) async {
+    final index = await Isolate.run(() => _indexSpine(filePath, fallbackTitle));
+    final handle = InputFileStream(filePath);
+    try {
+      final files = _buildFileMap(ZipDecoder().decodeStream(handle));
+      return EpubLazyHandle._(
+        handle,
+        files,
+        index.spine,
+        title: index.title,
+        author: index.author,
+      );
+    } catch (_) {
+      await handle.close();
+      rethrow;
+    }
+  }
+
+  static Future<
+    ({List<({String path, String title})> spine, String title, String author})
+  >
+  _indexSpine(String filePath, String fallbackTitle) async {
     final input = InputFileStream(filePath);
     try {
       final archive = ZipDecoder().decodeStream(input);
@@ -223,7 +246,7 @@ class EpubParser {
         // so empty spine items are skipped and titles match EpubParser.parse
         // 100%, keeping v1.5 chapterIndex & chapterKey parity intact.
         final probe = _probeSpineChapterMeta(
-          _decodeText(entry.content),
+          _decodeText(readEntryBytes(entry)),
           tocTitle: tocLabels[path.toLowerCase()],
           chapterDir: p.posix.dirname(path),
           fileMap: fileMap,
@@ -236,16 +259,13 @@ class EpubParser {
         throw const FormatException('该 EPUB 文件未解析到可显示的章节');
       }
 
-      return EpubLazyHandle._(
-        input,
-        fileMap,
-        spine,
+      return (
+        spine: spine,
         title: title.isEmpty ? fallbackTitle : title,
         author: author.isEmpty ? '未知作者' : author,
       );
-    } catch (_) {
+    } finally {
       await input.close();
-      rethrow;
     }
   }
 
@@ -432,7 +452,7 @@ class EpubParser {
       final entry = fileMap[chapterPath.toLowerCase()];
       if (entry == null) continue;
 
-      final htmlText = _decodeText(entry.content);
+      final htmlText = _decodeText(readEntryBytes(entry));
       final doc = html_parser.parse(htmlText);
       final chapterDir = p.posix.dirname(chapterPath);
       final blocks = _extractBlocks(doc.body, chapterDir, fileMap);
@@ -591,10 +611,7 @@ class EpubParser {
       final entry = fileMap[resolved];
       if (entry != null) {
         final ext = p.posix.extension(resolved).replaceAll('.', '');
-        return (
-          Uint8List.fromList(entry.content as List<int>),
-          ext.isEmpty ? 'jpg' : ext,
-        );
+        return (readEntryBytes(entry), ext.isEmpty ? 'jpg' : ext);
       }
     }
     return null;
@@ -709,7 +726,7 @@ class EpubParser {
       for (final path in candidates) {
         final exact = fileMap[path];
         if (exact != null) {
-          return Uint8List.fromList(exact.content as List<int>);
+          return readEntryBytes(exact);
         }
       }
       // Fuzzy fallback for fan-translated light-novel EPUBs with mismatched
@@ -719,7 +736,7 @@ class EpubParser {
         final suffix = '/$baseName';
         for (final entry in fileMap.entries) {
           if (entry.key == baseName || entry.key.endsWith(suffix)) {
-            return Uint8List.fromList(entry.value.content as List<int>);
+            return readEntryBytes(entry.value);
           }
         }
       }

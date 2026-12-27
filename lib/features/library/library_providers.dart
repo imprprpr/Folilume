@@ -213,7 +213,7 @@ class LibraryState {
     bool clearLastSaveError = false,
     int? catalogRevision,
   }) {
-    return LibraryState(
+    final result = LibraryState(
       books: books ?? this.books,
       collections: collections ?? this.collections,
       isLoading: isLoading ?? this.isLoading,
@@ -235,6 +235,18 @@ class LibraryState {
           : (lastSaveError ?? this.lastSaveError),
       catalogRevision: catalogRevision ?? this.catalogRevision,
     );
+    if (identical(result.books, this.books) &&
+        result.formatFilter == this.formatFilter &&
+        result.searchQuery == this.searchQuery &&
+        result.favoritesOnly == this.favoritesOnly &&
+        result.selectedCollection == this.selectedCollection &&
+        result.comicsOnly == this.comicsOnly) {
+      _sortedTabCache[result] = _sortedTabCache[this];
+      _filteredCache[result] = _filteredCache[this];
+      _favoriteCountCache[result] = _favoriteCountCache[this];
+      _lastReadCache[result] = _lastReadCache[this];
+    }
+    return result;
   }
 }
 
@@ -254,7 +266,35 @@ final storageNoticeProvider = NotifierProvider<StorageNotice, String?>(
 class LibraryNotifier extends Notifier<LibraryState> {
   late final ReadingProgress _reading = ReadingProgress(flushProgress);
   final _queue = SerialQueue();
-  late final Future<bool> ready;
+  late Future<bool> ready;
+  List<BookItem>? _pendingCatalog;
+
+  Future<T> maintenance<T>(
+    Future<T> Function() action, {
+    bool rescue = false,
+    bool Function(T)? reload,
+  }) => _queue.run(() async {
+    if (!await ready && !rescue) throw StateError('书库尚未就绪');
+    if (_pendingCatalog != null) throw StateError('请先重试保存书目');
+    try {
+      await _flush();
+    } catch (e) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          hasUnsavedChanges: true,
+          lastSaveError: '进度保存失败：$e',
+        );
+      }
+      rethrow;
+    }
+    return ref.read(libraryStoreProvider).exclusive(() async {
+      final result = await action();
+      if (reload?.call(result) == true && !await _reload()) {
+        throw StateError('已写入但重新加载失败，请重启检查');
+      }
+      return result;
+    });
+  });
   int _imports = 0;
 
   @override
@@ -294,11 +334,16 @@ class LibraryNotifier extends Notifier<LibraryState> {
 
   /// Reloads books and collections from disk (e.g. after P5 restore or rescan).
   Future<bool> reloadFromStore() => _queue.run(() async {
+    if (_reading.pending || _pendingCatalog != null) return false;
+    return _reload();
+  });
+  Future<bool> _reload() async {
     final store = ref.read(libraryStoreProvider);
     store.progressStore.invalidateCache();
     try {
       final loaded = await store.loadBooks();
       final cols = await store.loadCollections();
+      ready = Future.value(true);
       _reading.markSaved();
       if (ref.mounted) {
         state = state.copyWith(
@@ -306,40 +351,56 @@ class LibraryNotifier extends Notifier<LibraryState> {
           collections: cols,
           isLoading: false,
           hasUnsavedChanges: false,
+          clearStatus: true,
           clearLastSaveError: true,
           catalogRevision: state.catalogRevision + 1,
         );
       }
       return true;
     } catch (_) {
+      ready = Future.value(false);
+      if (ref.mounted) {
+        state = state.copyWith(statusMessage: '重新加载失败，已暂停写入');
+      }
       _notice('重新加载书库失败，请检查存储状态');
       return false;
     }
-  });
+  }
 
-  Future<T> _commit<T>(T failure, Future<T> Function() action) =>
-      _queue.run(() async {
-        if (!await ready) {
-          _notice('书库不可用，未保存更改');
-          return failure;
-        }
-        try {
-          return await action();
-        } catch (e) {
-          if (ref.mounted) {
-            state = state.copyWith(
-              hasUnsavedChanges: _reading.pending || state.hasUnsavedChanges,
-              lastSaveError: '书库保存失败：$e',
-            );
-          }
-          _notice('书库保存失败，请检查可用空间后重试');
-          return failure;
-        }
-      });
+  Future<T> _commit<T>(
+    T failure,
+    Future<T> Function() action, {
+    bool beforeRetry = false,
+  }) => _queue.run(() async {
+    if (!await ready) {
+      _notice('书库不可用，未保存更改');
+      return failure;
+    }
+    try {
+      if (!beforeRetry && _pendingCatalog != null) {
+        await _publish(_pendingCatalog!);
+      }
+      return await action();
+    } catch (e) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          hasUnsavedChanges:
+              _pendingCatalog != null ||
+              _reading.pending ||
+              state.hasUnsavedChanges,
+          lastSaveError: '书库保存失败：$e',
+        );
+      }
+      _notice('书库保存失败，请检查可用空间后重试');
+      return failure;
+    }
+  });
 
   Future<void> _publish(List<BookItem> books) async {
     final store = ref.read(libraryStoreProvider);
-    await store.saveBooks(books);
+    // Persist outstanding positions first. A failed catalog write can be
+    // retried without repeating destructive file operations.
+    if (books.length >= state.books.length) _pendingCatalog = books;
     // Keep reading_progress.json in sync if any books had pending progress
     if (store.usesSeparatedProgress &&
         _reading.pending &&
@@ -354,6 +415,8 @@ class LibraryNotifier extends Notifier<LibraryState> {
         await store.saveProgressBatch(dirtyMap);
       }
     }
+    await store.saveBooks(books);
+    _pendingCatalog = null;
     _reading.markSaved();
     if (ref.mounted) {
       state = state.copyWith(
@@ -368,7 +431,11 @@ class LibraryNotifier extends Notifier<LibraryState> {
 
   /// High-frequency progress flush: writes ONLY dirty records into
   /// `reading_progress.json` without touching `library_index.json`.
-  Future<void> flushProgress() => _commit<void>(null, () async {
+  Future<bool> flushProgress() => _commit(false, () async {
+    await _flush();
+    return true;
+  });
+  Future<void> _flush() async {
     if (!_reading.pending || _reading.dirtyBookIds.isEmpty) return;
     final store = ref.read(libraryStoreProvider);
     final dirtyIds = _reading.dirtyBookIds;
@@ -395,7 +462,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
         clearLastSaveError: true,
       );
     }
-  });
+  }
 
   /// Manually retries saving any pending progress or unsaved library changes.
   Future<bool> retrySave() => _commit<bool>(false, () async {
@@ -468,13 +535,22 @@ class LibraryNotifier extends Notifier<LibraryState> {
     await ref.read(libraryStoreProvider).saveCollections(next);
   }
 
-  Future<void> toggleFavorite(String bookId) => _commit<void>(null, () async {
-    final updated = state.books.map((b) {
-      if (b.id != bookId) return b;
-      return b.copyWith(isFavorite: !b.isFavorite);
-    }).toList();
-    await _publish(updated);
-  });
+  Future<void> toggleFavorite(String bookId) {
+    final previous = state.books.where((b) => b.id == bookId).firstOrNull;
+    final pending = _pendingCatalog?.where((b) => b.id == bookId).firstOrNull;
+    final retry =
+        pending != null &&
+        previous != null &&
+        pending.isFavorite != previous.isFavorite;
+    return _commit<void>(null, () async {
+      if (retry) return;
+      final updated = state.books.map((b) {
+        if (b.id != bookId) return b;
+        return b.copyWith(isFavorite: !b.isFavorite);
+      }).toList();
+      await _publish(updated);
+    });
+  }
 
   Future<void> setBookCollections(String bookId, List<String> cols) =>
       _commit<void>(null, () async {
@@ -635,9 +711,22 @@ class LibraryNotifier extends Notifier<LibraryState> {
       }
 
       if (prepared.isNotEmpty) {
-        await _commit<void>(null, () async {
+        final saved = await _commit(false, () async {
           await _mergeImports(prepared);
+          return true;
         });
+        if (!saved) {
+          for (var i = 0; i < itemResults.length; i++) {
+            final item = itemResults[i];
+            if (item.outcome == BatchImportItemOutcome.added) {
+              itemResults[i] = BatchImportItemResult(
+                path: item.path,
+                outcome: BatchImportItemOutcome.failed,
+                reason: '书目保存失败，请重试',
+              );
+            }
+          }
+        }
       }
       final report = BatchImportReport(items: itemResults);
       if (report.failedCount > 0) {
@@ -827,12 +916,53 @@ class LibraryNotifier extends Notifier<LibraryState> {
       chapterTitle: chapterTitle,
     );
     if (!identical(nextBooks, state.books)) {
+      final before = state;
       state = state.copyWith(
         books: nextBooks,
         hasUnsavedChanges: _reading.pending,
       );
+      final changed = nextBooks.firstWhere((b) => b.id == bookId);
+      if (_pendingCatalog != null) {
+        final rec = ReadingProgressRecord.fromBook(changed);
+        _pendingCatalog = [
+          for (final book in _pendingCatalog!)
+            book.id == bookId ? rec.applyTo(book) : book,
+        ];
+      }
+      final cached = _sortedTabCache[before];
+      if (cached != null) {
+        final inherited = <String, List<BookItem>>{};
+        for (final entry in cached.entries) {
+          final rows = entry.value;
+          final index = rows.indexWhere((b) => b.id == bookId);
+          if (index < 0) {
+            inherited[entry.key] = rows;
+            continue;
+          }
+          final mode = BookSortMode.fromId(entry.key.split(':').last);
+          final updated = rows.toList()..removeAt(index);
+          var pos = index;
+          if (mode == BookSortMode.recentRead ||
+              mode == BookSortMode.progressDesc) {
+            var lo = 0, hi = updated.length;
+            while (lo < hi) {
+              final mid = (lo + hi) ~/ 2;
+              if (mode.compare(updated[mid], changed) < 0) {
+                lo = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+            pos = lo;
+          }
+          updated.insert(pos, changed);
+          inherited[entry.key] = List.unmodifiable(updated);
+        }
+        _sortedTabCache[state] = inherited;
+      }
+      _favoriteCountCache[state] = _favoriteCountCache[before];
     }
-  });
+  }, beforeRetry: true);
 
   Future<bool> addBookmark({
     required String bookId,

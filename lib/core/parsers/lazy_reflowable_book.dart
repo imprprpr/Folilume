@@ -126,11 +126,11 @@ abstract class LazyReflowableBook {
           maxCachedChapters: maxCachedChapters,
         );
       case BookFormat.txt:
-        return _LazyTxtBook.open(
-          filePath: path,
-          fallbackTitle: fallbackTitle,
-          maxCachedChapters: maxCachedChapters,
-        );
+        return compute(_openIndexedTxt, (
+          path: path,
+          title: fallbackTitle,
+          limit: maxCachedChapters,
+        ));
       case BookFormat.mobi:
       case BookFormat.docx:
       case BookFormat.html:
@@ -367,7 +367,7 @@ class _LazyTxtBook extends LazyReflowableBook {
   final String _filePath;
   final String _baseDirectory;
   final _TxtEncoding _encoding;
-  final SerialQueue _ioQueue = SerialQueue();
+  late final SerialQueue _ioQueue = SerialQueue();
   RandomAccessFile? _raf;
 
   static Future<LazyReflowableBook> open({
@@ -420,7 +420,6 @@ class _LazyTxtBook extends LazyReflowableBook {
     // Also track non-empty line start offsets in case there is only 1 chapter
     // with > 180 blocks and we need the 120-block chunking parity with TxtParser.
     final singleChapterLineStarts = <int>[];
-    var foundHeading = false;
 
     final lineBuf = BytesBuilder(copy: false);
     var lineStartOffset = startOffset;
@@ -431,8 +430,8 @@ class _LazyTxtBook extends LazyReflowableBook {
       final cleaned = NovelTextNormalizer.cleanParagraph(decoded);
       if (cleaned.isEmpty) return;
 
+      if (chapters.isEmpty) singleChapterLineStarts.add(thisLineStart);
       if (TxtParser.isChapterHeading(cleaned)) {
-        foundHeading = true;
         if (currentHasContent) {
           chapters.add(
             ChapterDescriptor(
@@ -451,16 +450,17 @@ class _LazyTxtBook extends LazyReflowableBook {
           currentStart = thisLineStart;
           currentHasContent = true;
         }
-        if (!foundHeading) {
-          singleChapterLineStarts.add(thisLineStart);
-        }
       }
     }
 
     await for (final chunk in file.openRead(startOffset)) {
       var i = 0;
       while (i < chunk.length) {
-        final nl = chunk.indexOf(0x0A, i);
+        var nl = i;
+        while (nl < chunk.length && chunk[nl] != 10 && chunk[nl] != 13) {
+          nl++;
+        }
+        if (nl == chunk.length) nl = -1;
         if (nl < 0) {
           lineBuf.add(chunk.sublist(i));
           cursor += chunk.length - i;
@@ -490,10 +490,8 @@ class _LazyTxtBook extends LazyReflowableBook {
       );
     }
 
-    // Match TxtParser's 120-block chunking when no chapter headings exist.
-    if (!foundHeading &&
-        chapters.length == 1 &&
-        singleChapterLineStarts.length > 180) {
+    // Match TxtParser's 120-block chunking for every single chapter, including a leading title.
+    if (chapters.length == 1 && singleChapterLineStarts.length > 180) {
       const chunkSize = 120;
       final chunked = <ChapterDescriptor>[];
       for (var i = 0; i < singleChapterLineStarts.length; i += chunkSize) {
@@ -706,3 +704,11 @@ Future<ParsedReflowableBook> _parseEagerReflowableTask(
       throw UnsupportedError('非流式格式');
   }
 }
+
+Future<LazyReflowableBook> _openIndexedTxt(
+  ({String path, String title, int limit}) args,
+) => _LazyTxtBook.open(
+  filePath: args.path,
+  fallbackTitle: args.title,
+  maxCachedChapters: args.limit,
+);

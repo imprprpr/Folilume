@@ -229,57 +229,57 @@ enum BookSortMode {
   /// Returns a freshly sorted copy of [books] without mutating the input list.
   List<BookItem> sortBooks(List<BookItem> books) {
     final sorted = List<BookItem>.from(books);
+    sorted.sort(compare);
+    return sorted;
+  }
+
+  int compare(BookItem a, BookItem b) {
     int compareAddedDesc(BookItem a, BookItem b) {
       final cmp = b.addedAt.compareTo(a.addedAt);
       return cmp != 0 ? cmp : a.id.compareTo(b.id);
     }
 
-    sorted.sort((a, b) {
-      switch (this) {
-        case BookSortMode.recentRead:
-          final aOpen = a.lastOpenedAt;
-          final bOpen = b.lastOpenedAt;
-          if (aOpen != null && bOpen != null) {
-            final cmp = bOpen.compareTo(aOpen);
-            if (cmp != 0) return cmp;
-          } else if (aOpen != null) {
-            return -1;
-          } else if (bOpen != null) {
-            return 1;
-          }
-          return compareAddedDesc(a, b);
-        case BookSortMode.addedNewest:
-          return compareAddedDesc(a, b);
-        case BookSortMode.addedOldest:
-          final cmp = a.addedAt.compareTo(b.addedAt);
-          return cmp != 0 ? cmp : a.id.compareTo(b.id);
-        case BookSortMode.titleAsc:
-          final cmp = a.title.toLowerCase().compareTo(b.title.toLowerCase());
-          return cmp != 0 ? cmp : compareAddedDesc(a, b);
-        case BookSortMode.progressDesc:
-          final cmp = b.progress.compareTo(a.progress);
+    switch (this) {
+      case BookSortMode.recentRead:
+        final aOpen = a.lastOpenedAt;
+        final bOpen = b.lastOpenedAt;
+        if (aOpen != null && bOpen != null) {
+          final cmp = bOpen.compareTo(aOpen);
           if (cmp != 0) return cmp;
-          final aOpen = a.lastOpenedAt;
-          final bOpen = b.lastOpenedAt;
-          if (aOpen != null && bOpen != null) {
-            final openCmp = bOpen.compareTo(aOpen);
-            if (openCmp != 0) return openCmp;
-          } else if (aOpen != null) {
-            return -1;
-          } else if (bOpen != null) {
-            return 1;
-          }
-          return compareAddedDesc(a, b);
-        case BookSortMode.authorAsc:
-          final cmp = a.author.toLowerCase().compareTo(b.author.toLowerCase());
-          if (cmp != 0) return cmp;
-          final titleCmp = a.title.toLowerCase().compareTo(
-            b.title.toLowerCase(),
-          );
-          return titleCmp != 0 ? titleCmp : compareAddedDesc(a, b);
-      }
-    });
-    return sorted;
+        } else if (aOpen != null) {
+          return -1;
+        } else if (bOpen != null) {
+          return 1;
+        }
+        return compareAddedDesc(a, b);
+      case BookSortMode.addedNewest:
+        return compareAddedDesc(a, b);
+      case BookSortMode.addedOldest:
+        final cmp = a.addedAt.compareTo(b.addedAt);
+        return cmp != 0 ? cmp : a.id.compareTo(b.id);
+      case BookSortMode.titleAsc:
+        final cmp = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        return cmp != 0 ? cmp : compareAddedDesc(a, b);
+      case BookSortMode.progressDesc:
+        final cmp = b.progress.compareTo(a.progress);
+        if (cmp != 0) return cmp;
+        final aOpen = a.lastOpenedAt;
+        final bOpen = b.lastOpenedAt;
+        if (aOpen != null && bOpen != null) {
+          final openCmp = bOpen.compareTo(aOpen);
+          if (openCmp != 0) return openCmp;
+        } else if (aOpen != null) {
+          return -1;
+        } else if (bOpen != null) {
+          return 1;
+        }
+        return compareAddedDesc(a, b);
+      case BookSortMode.authorAsc:
+        final cmp = a.author.toLowerCase().compareTo(b.author.toLowerCase());
+        if (cmp != 0) return cmp;
+        final titleCmp = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        return titleCmp != 0 ? titleCmp : compareAddedDesc(a, b);
+    }
   }
 }
 

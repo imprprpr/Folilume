@@ -136,25 +136,28 @@ class ReadingProgressStore {
   int writeCount = 0;
   int lastWriteBytes = 0;
   int totalWriteBytes = 0;
+  int backupWriteBytes = 0;
 
   ReadingProgressSnapshot? _cache;
 
   Future<ReadingProgressSnapshot> load() => _queue.run(_loadUnlocked);
 
-  Future<ReadingProgressSnapshot> _loadUnlocked() async {
+  Future<ReadingProgressSnapshot> peek() =>
+      _queue.run(() => _loadUnlocked(repair: false));
+  Future<ReadingProgressSnapshot> _loadUnlocked({bool repair = true}) async {
     final file = await resolve();
     final backup = File('${file.path}.bak');
     final exists = await file.exists();
     if (!exists && !await backup.exists()) {
       const empty = ReadingProgressSnapshot();
-      _cache = empty;
+      if (repair) _cache = empty;
       return empty;
     }
     if (exists) {
       try {
         final raw = utf8.decode(await file.readAsBytes());
         final parsed = _decodeSnapshot(raw);
-        _cache = parsed;
+        if (repair) _cache = parsed;
         return parsed;
       } on FileSystemException {
         rethrow;
@@ -164,6 +167,7 @@ class ReadingProgressStore {
     }
     final raw = await backup.readAsString();
     final parsed = _decodeSnapshot(raw);
+    if (!repair) return parsed;
     if (exists) {
       await file.copy(
         '${file.path}.damaged-${DateTime.now().microsecondsSinceEpoch}',
@@ -261,6 +265,7 @@ class ReadingProgressStore {
         return;
       }
       await _replace(backup, previous);
+      backupWriteBytes += utf8.encode(previous).length;
     } else if (await backup.exists()) {
       throw StateError('进度索引缺失，请先恢复备份');
     }
@@ -286,6 +291,14 @@ class ReadingProgressStore {
     },
     'deletedIds': snapshot.deletedIds.toList(),
   });
+
+  static ReadingProgressSnapshot decodeBackup(String raw) {
+    final snapshot = _decodeSnapshot(raw);
+    if (snapshot.schemaVersion > currentSchemaVersion) {
+      throw const FormatException('不支持的进度版本');
+    }
+    return snapshot;
+  }
 
   static ReadingProgressSnapshot _decodeSnapshot(String raw) {
     final decoded = jsonDecode(raw);

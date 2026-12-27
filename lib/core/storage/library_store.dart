@@ -1,5 +1,6 @@
 import 'reading_progress_store.dart';
 import 'safe_index.dart';
+import 'media_cache_budget.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -7,6 +8,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -19,6 +21,8 @@ import '../parsers/document_parsers.dart';
 import '../parsers/epub_parser.dart';
 import '../parsers/mobi_azw_parser.dart';
 import '../parsers/txt_fb2_parser.dart';
+
+part 'restore_journal.dart';
 
 /// Cooperative cancellation token for streaming file imports.
 class ImportCancelToken {
@@ -91,6 +95,18 @@ ParsedMetadata _extractMetadataOnlyTask(
 /// Local-first FileVault + JSON metadata index + SharedPreferences reader settings & book sources.
 class LibraryStore {
   LibraryStore({this.directory});
+  final _storeQueue = SerialQueue();
+  final _serialZone = Object();
+  Future<T> serial<T>(Future<T> Function() work) =>
+      RestoreJournal.active || Zone.current[_serialZone] == true
+      ? work()
+      : _storeQueue.run(() => runZoned(work, zoneValues: {_serialZone: true}));
+  Future<T> exclusive<T>(Future<T> Function() work) => RestoreJournal.active
+      ? work()
+      : _storeQueue.run(
+          () => runZoned(work, zoneValues: {RestoreJournal: true}),
+        );
+
   final Directory? directory;
   late final _books = SafeIndex<BookItem>(_indexFile, _parseBooks);
   late final _sources = SafeIndex<BookSource>(_sourcesFile, _parseSources);
@@ -158,7 +174,23 @@ class LibraryStore {
     0xFF7A3E48,
   ];
 
-  Future<Directory> _vaultDir() async {
+  void blockUntilRecovery() {
+    _opening = null;
+  }
+
+  Future<Directory>? _opening;
+  Future<Directory> _vaultDir() =>
+      _opening ??= _openVault().catchError((Object e) {
+        _opening = null;
+        throw e;
+      });
+  Future<Directory> _openVault() async {
+    final vault = await _resolveVault();
+    await RestoreJournal.recover(vault);
+    return vault;
+  }
+
+  Future<Directory> _resolveVault() async {
     if (directory != null) return directory!;
     final support = await getApplicationSupportDirectory();
     final dir = Directory(p.join(support.path, 'lumina_vault'));
@@ -195,7 +227,10 @@ class LibraryStore {
     }).toList();
   }
 
-  Future<List<BookItem>> loadBooks() async {
+  Future<List<BookItem>> readCatalog({bool repair = false}) =>
+      _books.read(repair: repair);
+  List<BookItem> validateCatalog(String raw) => _parseBooks(raw);
+  Future<List<BookItem>> loadBooks() => serial(() async {
     _loadedFromDiskVault = true;
     final catalog = await _books.read();
     final progressSnap = await progressStore.load();
@@ -208,21 +243,22 @@ class LibraryStore {
           (b.lastOpenedAt ?? b.addedAt).compareTo(a.lastOpenedAt ?? a.addedAt),
     );
     return merged;
-  }
+  });
 
-  Future<void> saveBooks(List<BookItem> books) =>
-      _books.write(jsonEncode(books.map((b) => b.toJson()).toList()));
+  Future<void> saveBooks(List<BookItem> books) => serial(
+    () => _books.write(jsonEncode(books.map((b) => b.toJson()).toList())),
+  );
 
   /// Saves ONLY the changed high-frequency reading progress records into
   /// `reading_progress.json` without rewriting `library_index.json`.
   Future<void> saveProgressBatch(Map<String, ReadingProgressRecord> dirty) =>
-      progressStore.upsertMany(dirty);
+      serial(() => progressStore.upsertMany(dirty));
 
   Future<void> removeProgressForBooks(Iterable<String> bookIds) =>
-      progressStore.removeBooks(bookIds);
+      serial(() => progressStore.removeBooks(bookIds));
 
   Future<void> unmarkDeletedProgress(Iterable<String> bookIds) =>
-      progressStore.unmarkDeleted(bookIds);
+      serial(() => progressStore.unmarkDeleted(bookIds));
 
   /// Merges all latest reading progress back into legacy `library_index.json`
   /// so downgrading to v1.5.0 preserves every reading position.
@@ -231,44 +267,57 @@ class LibraryStore {
     await saveBooks(merged);
   }
 
-  Future<ReaderSettings> loadSettings() async {
+  Future<SharedPreferences> _preferences() async {
+    if (directory != null ||
+        _opening != null ||
+        Platform.isAndroid ||
+        Platform.isIOS) {
+      await _vaultDir();
+    }
+    return SharedPreferences.getInstance();
+  }
+
+  Future<ReaderSettings> loadSettings() => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await _preferences();
       final raw = prefs.getString(_settingsKey);
       if (raw == null || raw.isEmpty) return const ReaderSettings();
       return ReaderSettings.fromJson(jsonDecode(raw) as Map<String, dynamic>);
     } catch (_) {
+      if (RestoreJournal.active) rethrow;
       return const ReaderSettings();
     }
-  }
+  });
 
-  Future<void> saveSettings(ReaderSettings settings) async {
+  Future<void> saveSettings(ReaderSettings settings) => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_settingsKey, jsonEncode(settings.toJson()));
+      final prefs = await _preferences();
+      if (!await prefs.setString(_settingsKey, jsonEncode(settings.toJson()))) {
+        throw StateError('设置写入失败');
+      }
     } catch (_) {
-      // Ignore persistence failures on restricted sandboxes
+      if (RestoreJournal.active) rethrow;
     }
-  }
+  });
 
   Future<File> _sourcesFile() async {
     final dir = await _vaultDir();
     return File(p.join(dir.path, 'book_sources.json'));
   }
 
-  Future<List<BookSource>> loadBookSources() async {
+  Future<List<BookSource>> loadBookSources() => serial(() async {
     final file = await _sourcesFile();
     if (await file.exists() || await File('${file.path}.bak').exists()) {
       return _sources.read();
     }
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _preferences();
     final legacy = prefs.getString(_sourcesKey);
     if (legacy == null || legacy.isEmpty) return const [];
     final parsed = _parseSources(legacy);
     await saveBookSources(parsed);
     await prefs.remove(_sourcesKey);
     return parsed;
-  }
+  });
 
   List<BookSource> _parseSources(String raw) {
     return (jsonDecode(raw) as List).map((row) {
@@ -280,99 +329,120 @@ class LibraryStore {
     }).toList();
   }
 
-  Future<void> saveBookSources(List<BookSource> sources) =>
-      _sources.write(jsonEncode(sources.map((s) => s.toJson()).toList()));
+  Future<void> saveBookSources(List<BookSource> sources) => serial(
+    () => _sources.write(jsonEncode(sources.map((s) => s.toJson()).toList())),
+  );
 
-  Future<List<String>> loadParentGroups() async {
+  Future<List<String>> loadParentGroups() => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await _preferences();
       final list = prefs.getStringList(_parentGroupsKey);
       if (list == null) return const [];
       return list.where((g) => g.trim().isNotEmpty).toList();
     } catch (_) {
+      if (RestoreJournal.active) rethrow;
       return const [];
     }
-  }
+  });
 
-  Future<void> saveParentGroups(List<String> groups) async {
+  Future<void> saveParentGroups(List<String> groups) => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_parentGroupsKey, groups);
-    } catch (_) {}
-  }
+      final prefs = await _preferences();
+      if (!await prefs.setStringList(_parentGroupsKey, groups)) {
+        throw StateError('设置写入失败');
+      }
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+    }
+  });
 
-  Future<List<String>> loadCollections() async {
+  Future<List<String>> loadCollections() => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await _preferences();
       final list = prefs.getStringList(_collectionsKey);
       if (list == null || list.isEmpty) {
         return const ['我的收藏', '稍后再读', '推理与科幻', '漫画精选'];
       }
       return list;
     } catch (_) {
+      if (RestoreJournal.active) rethrow;
       return const ['我的收藏', '稍后再读', '推理与科幻', '漫画精选'];
     }
-  }
+  });
 
-  Future<void> saveCollections(List<String> collections) async {
+  Future<void> saveCollections(List<String> collections) => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_collectionsKey, collections);
-    } catch (_) {}
-  }
+      final prefs = await _preferences();
+      if (!await prefs.setStringList(_collectionsKey, collections)) {
+        throw StateError('设置写入失败');
+      }
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+    }
+  });
 
-  Future<List<String>> loadGlobalSearchSourceIds() async {
+  Future<List<String>> loadGlobalSearchSourceIds() => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await _preferences();
       return prefs.getStringList(_globalSearchSourcesKey) ?? const [];
     } catch (_) {
+      if (RestoreJournal.active) rethrow;
       return const [];
     }
-  }
+  });
 
-  Future<void> saveGlobalSearchSourceIds(List<String> ids) async {
+  Future<void> saveGlobalSearchSourceIds(List<String> ids) => serial(() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_globalSearchSourcesKey, ids);
-    } catch (_) {}
-  }
+      final prefs = await _preferences();
+      if (!await prefs.setStringList(_globalSearchSourcesKey, ids)) {
+        throw StateError('设置写入失败');
+      }
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+    }
+  });
 
   /// Stores a user-picked wallpaper safely inside the app vault so it persists
   /// even if the original photo is moved or Android clears FilePicker cache.
-  Future<String> saveWallpaperBytes(Uint8List bytes, String filename) async {
-    final vault = await _vaultDir();
-    final dir = Directory(p.join(vault.path, 'wallpapers'));
-    await dir.create(recursive: true);
+  Future<String> saveWallpaperBytes(Uint8List bytes, String filename) =>
+      serial(() async {
+        final vault = await _vaultDir();
+        final dir = Directory(p.join(vault.path, 'wallpapers'));
+        await dir.create(recursive: true);
 
-    final rawExt = p.extension(filename).toLowerCase().replaceAll('.', '');
-    final ext = rawExt.isEmpty ? 'jpg' : rawExt;
-    final targetPath = p.join(
-      dir.path,
-      'bg_${DateTime.now().millisecondsSinceEpoch}.$ext',
-    );
-    await File(targetPath).writeAsBytes(bytes, flush: true);
+        final rawExt = p.extension(filename).toLowerCase().replaceAll('.', '');
+        final ext = rawExt.isEmpty ? 'jpg' : rawExt;
+        final targetPath = p.join(
+          dir.path,
+          'bg_${DateTime.now().millisecondsSinceEpoch}.$ext',
+        );
+        await File(targetPath).writeAsBytes(bytes, flush: true);
 
-    // Clean up older unused wallpaper files so disk stays tidy
-    try {
-      await for (final entity in dir.list()) {
-        if (entity is File && entity.path != targetPath) {
-          await entity.delete();
+        // Clean up older unused wallpaper files so disk stays tidy
+        try {
+          await for (final entity in dir.list()) {
+            if (entity is File && entity.path != targetPath) {
+              await entity.delete();
+            }
+          }
+        } catch (_) {
+          if (RestoreJournal.active) rethrow;
         }
-      }
-    } catch (_) {}
 
-    return targetPath;
-  }
+        return targetPath;
+      });
 
-  Future<void> clearWallpaperFiles() async {
+  Future<void> clearWallpaperFiles() => serial(() async {
     try {
       final vault = await _vaultDir();
       final dir = Directory(p.join(vault.path, 'wallpapers'));
       if (await dir.exists()) {
         await dir.delete(recursive: true);
       }
-    } catch (_) {}
-  }
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+    }
+  });
 
   // A missing local file must not destroy an existing book's notes. Only
   // restore a hash match at its canonical vault location.
@@ -392,11 +462,13 @@ class LibraryStore {
 
   Future<void> _writeMedia(String path, Uint8List bytes) async {
     final temp = await File(path).parent.createTemp('.import-');
+    MediaCacheBudget.track(temp);
     try {
       final file = File(p.join(temp.path, 'content'));
       await file.writeAsBytes(bytes, flush: true);
       await file.rename(path);
     } finally {
+      MediaCacheBudget.release(temp);
       await temp.delete(recursive: true);
     }
   }
@@ -425,6 +497,9 @@ class LibraryStore {
     return book;
   }
 
+  Future<int> copyForRebind(File source, String target, String hash) =>
+      _copyVerifiedStream(source, target, expectedHash: hash);
+
   Future<int> _copyVerifiedStream(
     File source,
     String targetPath, {
@@ -432,6 +507,7 @@ class LibraryStore {
     ImportCancelToken? cancelToken,
   }) async {
     final temp = await File(targetPath).parent.createTemp('.import-');
+    MediaCacheBudget.track(temp);
     try {
       final staged = File(p.join(temp.path, 'content'));
       Digest? digest;
@@ -464,6 +540,7 @@ class LibraryStore {
       await staged.rename(targetPath);
       return totalBytes;
     } finally {
+      MediaCacheBudget.release(temp);
       if (await temp.exists()) {
         await temp.delete(recursive: true);
       }
@@ -479,7 +556,7 @@ class LibraryStore {
     Uint8List? overrideCoverBytes,
     bool favorite = false,
     List<String> collections = const [],
-  }) async {
+  }) => serial(() async {
     final ext = _extractCompositeExtension(filename);
     final format = BookFormat.fromFilename(filename);
     if (format == null) return null;
@@ -511,7 +588,13 @@ class LibraryStore {
 
     final id = hash.substring(0, 16);
     final storedBookPath = p.join(booksDir.path, '$id.$ext');
-    await _writeMedia(storedBookPath, bytes);
+    if (await File(storedBookPath).exists()) {
+      if (await computeFileSha256(File(storedBookPath)) != hash) {
+        throw const FormatException('目标已存在且内容不符');
+      }
+    } else {
+      await _writeMedia(storedBookPath, bytes);
+    }
 
     return _finalizeBookItem(
       id: id,
@@ -526,7 +609,7 @@ class LibraryStore {
       favorite: favorite,
       collections: collections,
     );
-  }
+  });
 
   Future<BookItem?> importFile(
     String sourcePath,
@@ -544,10 +627,12 @@ class LibraryStore {
       return inFlight;
     }
 
-    final future = _importFileInternal(
-      sourcePath,
-      existingBooks,
-      cancelToken: cancelToken,
+    final future = serial(
+      () => _importFileInternal(
+        sourcePath,
+        existingBooks,
+        cancelToken: cancelToken,
+      ),
     );
     _inFlightImports[canonical] = future;
     try {
@@ -596,6 +681,7 @@ class LibraryStore {
     final storedBookPath = p.join(booksDir.path, '$id.$ext');
 
     final tempDir = await booksDir.createTemp('.import-');
+    MediaCacheBudget.track(tempDir);
     try {
       final stagedPath = p.join(tempDir.path, 'content.$ext');
       final fileSize = await _copyVerifiedStream(
@@ -644,7 +730,13 @@ class LibraryStore {
       }
 
       // 4. Commit staged file atomically only after metadata & checks succeed.
-      await File(stagedPath).rename(storedBookPath);
+      if (await File(storedBookPath).exists()) {
+        if (await computeFileSha256(File(storedBookPath)) != hash) {
+          throw const FormatException('目标已存在且内容不符');
+        }
+      } else {
+        await File(stagedPath).rename(storedBookPath);
+      }
       return await _finalizeBookItem(
         id: id,
         hash: hash,
@@ -655,6 +747,7 @@ class LibraryStore {
         coversDir: coversDir,
       );
     } finally {
+      MediaCacheBudget.release(tempDir);
       if (await tempDir.exists()) {
         await tempDir.delete(recursive: true);
       }
