@@ -8,6 +8,8 @@ import 'package:lumina_read/core/models/book_source.dart';
 import 'package:lumina_read/core/sources/book_source_service.dart';
 import 'package:lumina_read/core/sources/image_request_headers.dart';
 import 'package:lumina_read/core/sources/legado_rule_normalizer.dart';
+import 'package:lumina_read/core/sources/manga_source_engine.dart';
+import 'package:lumina_read/core/sources/source_diagnostics.dart';
 import 'package:lumina_read/core/sources/source_import_export.dart';
 import 'package:lumina_read/core/sources/source_pack_pipeline.dart';
 import 'package:path/path.dart' as p;
@@ -594,6 +596,67 @@ void main() {
       );
       expect(await File(p.join(outDir.path, 'report.json')).exists(), isTrue);
       expect(await inputFile.readAsString(), beforeText);
+    });
+
+    test('M5/M6 Dart bridge payload contract matches Kotlin engine schema and desktop reports unsupported JS capability before calling native channel while keeping OPDS runnable', () async {
+      final jsSource = BookSource(
+        id: 'src_bridge_1',
+        name: '桥接契约测试源',
+        description: '',
+        type: BookSourceType.legadoJs,
+        baseUrl: baseUrl,
+        searchUrlTemplate: '$baseUrl/search?q={{key}}',
+        userAgent: 'LuminaBridgeUA/1.7',
+        cookieHeader: 'sid=bridge_cookie',
+        rateLimitDownload: true,
+        ruleJson: jsonEncode(
+          V170ReplayFixtures.legacyFlatLegado(baseUrl: baseUrl),
+        ),
+      );
+
+      const engine = MangaSourceEngine();
+      final payload = engine.buildSourcePayloadForTest(
+        jsSource,
+        globalUserAgentOverride: 'GlobalUA/1.0',
+      );
+      expect(payload['id'], 'src_bridge_1');
+      expect(payload['baseUrl'], baseUrl);
+      expect(payload['userAgent'], 'LuminaBridgeUA/1.7');
+      expect(payload['cookieHeader'], 'sid=bridge_cookie');
+      expect(payload['rateLimit'], isTrue);
+      expect(payload['rules'], isA<Map>());
+      expect((payload['rules'] as Map)['ruleSearch'], isA<Map>());
+
+      if (!Platform.isAndroid) {
+        await expectLater(
+          engine.search(jsSource, 'star'),
+          throwsA(isA<UnsupportedError>()),
+        );
+        final diag = SourceDiagnosticsService(
+          bookSourceService: BookSourceService(client: http.Client()),
+          isAndroidProvider: () => false,
+          platformLabelProvider: () => 'Windows',
+        );
+        final jsReport = await diag.diagnosePipeline(jsSource);
+        expect(jsReport.overallHealthy, isFalse);
+        expect(
+          jsReport.baseDiagnostic.outcome,
+          DiagnosticOutcome.platformUnsupported,
+        );
+        expect(
+          jsReport.stageOf(PipelineStage.detail).status,
+          PipelineStageStatus.notExecuted,
+        );
+
+        final opds = BookSource.fromJson(
+          V170ReplayFixtures.nativeOpds(baseUrl),
+        );
+        final opdsReport = await diag.diagnosePipeline(
+          opds,
+          probeQuery: 'paper',
+        );
+        expect(opdsReport.overallHealthy, isTrue);
+      }
     });
   });
 }

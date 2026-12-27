@@ -116,3 +116,23 @@
   - 工具链命令：`dart run tool/source_pack.dart --input <file> --output <dir> [--dry-run] [--mode share|private] [--license <spdx>] [--help]`（退出码 `0`=成功、`2`=参数/覆盖保护错误、`3`=文件/格式/零有效源失败；`--dry-run` 不写盘且不修改输入；正式导出分离 `sources.share.json` 与 `sources.private.json` 并附 `report.json` 记录工具版本、许可、输入 SHA-256、逐项统计与语义差异；二次规范化严格幂等；正序/倒序/压缩包/Dart 导入导出永久 ID 100% 一致；脚本与未知字段原样保留且解析阶段不执行脚本）。
   - 双端契约对照：`MangaWebEngineRuleReplayTest` 覆盖搜索（UTF-8 编码、正则替换 `##`、`||` 回退、自定义 UA）、302 重定向详情页、目录顺序、多页 `nextContentUrl` 图片顺序与 Referer/UA、POST 表单与 Rhino `@js:` + `org.jsoup.Jsoup`、401/500/缺失 `bookList` 异常分类，以及预取消零请求。
 - **缺口**：仅私有未入库大包样本的 4 项测试在干净副本中按条件跳过（核心合成回放完全不依赖私有样本）。
+
+### 批次 6 / M6（原生引擎拆分进入条件评估）
+- **状态**：**条件未满足，延期**（保持 `MangaWebEngine.kt` 与 `SourceEnginePlugin.kt` 现有稳定入口与全部 MethodChannel 签名零破坏，未勾选已完成）
+- **变更文件**：`test/v170_rule_replay_test.dart`（补充 Dart 桥接载荷契约与桌面端不支持能力前置提示测试）、`docs/verification-v1.7.0.md`
+- **覆盖表与进入条件核查**：
+
+| 职责边界 | 现有 JVM / Dart 回放覆盖 | 尚缺回放样本（阻断拆分的证据缺口） | 风险说明 |
+|---|---|---|---|
+| 会话管理 (`SourceCookieManager`) | `MangaWebEngineCookieTest` (2 项)：同域/跨域隔离、`Max-Age=0` 注销墓碑、脚本 vs 服务端 Cookie、会话清除 | 跨 302 跨域重定向跳转期间的 Cookie/Authorization 剥离实测 | 单独抽出而其他模块未完成全覆盖易产生隐蔽循环依赖 |
+| 请求调度与取消 (`SourceTaskScheduler`) | `MangaWebEngineCancelSchedulerTest` (5 项) + `RuleReplayTest` 预取消 (1 项)：并发限流、交互抢占、队列超时、429/503 有限重试、POST 不重试、取消中断 | 无显著缺口（`SourceTaskScheduler.kt` 已是独立文件） | 已独立，无需额外拆分 |
+| 网络传输与编码 (`fetch` / `decodeBody`) | `MangaWebEngineUaTest` (4 项) + `RuleReplayTest` (302、UTF-8、POST、401/500) | GBK / GB18030 / Shift-JIS 字符集探测与响应解压缩边界样本、跨主机 302 凭据剥离样本 | 拆出传输层若编码回退顺序偏差会导致老旧中文/日漫站点乱码 |
+| 请求构造 (`buildSearchRequest` / `buildExploreRequest`) | 静态模板 `{{key}}`、POST JSON/表单体、5 层 UA 合并 | `exploreUrl` 内嵌 `@js:` 动态返回 `Map`/`headers` 字符串、非 UTF-8 表单编码、翻页 `{{page}}` 规则样本 | 依赖 `RuleEvaluator.runJsRaw`，在规则求值未全量锁定前强行拆离易引入循环引用 |
+| 规则求值 (`RuleEvaluator`，~975 行) | CSS 选择器、`||` 回退、`##regex##rep` 正则替换、多页 `nextContentUrl` 顺序 | `@json:` JSONPath、`&&` 合并、`%%` 交错合并、`tag.`/`class.`/`id.` 简写、`@css:` 前缀与复杂 HTML 属性提取边界样本 | 占比最大且承载 848+ 外部规则方言，缺少全方言回放即拆分有极高回归风险 |
+| 脚本桥 (`JsBridge` / `JsSource` / `JsCache`) | 基础 `@js:` 与 `org.jsoup.Jsoup` DOM 解析 | `java.ajax` / `java.post` / `java.base64Encode` / `java.md5Encode` / `java.hexDecodeToString` / `java.put/get` / `JsSource` 持久化变量 / `JsCache` TTL 回放样本 | 与 `MangaWebEngine` 实例状态耦合，缺脚本桥全套回放易破坏登录态和加密解密规则 |
+| MethodChannel 桥接 (`SourceEnginePlugin`) | Dart 侧载荷契约 + 桌面端不支持能力前置提示 + Android 实机集成 | Robolectric / Android Instrumentation 级 `MethodChannel` 全量自动化回放 | 纯 JVM 单测无法覆盖 `android.os.Handler(Looper.getMainLooper())` 主线程派发 |
+
+- **延期决定与补测计划**：
+  1. 严格遵循手册第七节 M6 准则（*"缺样本则交付补测计划、覆盖表、延期原因和风险，标为‘条件未满足，延期’。不能勾选已完成"*），本轮**不强行拆分 `MangaWebEngine.kt`**，避免在规则方言与脚本桥缺少完整等价证明的前提下破坏 848+ 线上图源兼容性。
+  2. 已在本轮（M5）先建立 `MangaWebEngineRuleReplayTest.kt`（使 JVM 测试从 11 项提升至 15 项），并验证桌面端在调用前明确抛出/提示不支持 Android 原生 JS/Jsoup 引擎，同时保留 OPDS / Gutendex / CustomJSON 正常运行。
+  3. 下一阶段补测计划：在独立分支补齐上述 7 项缺失的合成 JVM/Instrumentation 回放样本（目标覆盖 `RuleEvaluator` 与 `JsBridge` 所有公开方法），达成全方言 0 差异后再按「网络传输 → 请求构造 → 规则求值 → 脚本桥 → 会话管理」顺序逐类纯移动提交。
