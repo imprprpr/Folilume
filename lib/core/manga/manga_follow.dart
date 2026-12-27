@@ -690,12 +690,13 @@ class MangaChapterDiffEngine {
     final isBaseline =
         existing.snapshotVersion == 0 && existing.chapters.isEmpty;
 
-    // H10: Explicit partial pagination result MUST NOT overwrite a prior snapshot.
-    if (!isBaseline &&
-        (completeness == TocCompleteness.partial || hasMorePages)) {
+    // An incomplete first result cannot establish the baseline either.
+    if (completeness == TocCompleteness.partial || hasMorePages) {
       final held = existing.copyWith(
         lastAttemptAt: clock,
-        lastError: '目录分页未完整返回（当前仅获取 ${deduped.length} 章），已保留上次完整目录等待复核',
+        lastError: isBaseline
+            ? '目录分页未完整返回（当前仅获取 ${deduped.length} 章），等待首次完整目录'
+            : '目录分页未完整返回（当前仅获取 ${deduped.length} 章），已保留上次完整目录等待复核',
         tocPendingVerification: true,
       );
       return MangaChapterDiffOutcome(

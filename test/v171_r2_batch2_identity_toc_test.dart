@@ -583,6 +583,16 @@ void main() {
       );
       await svc.followBook(book);
       await svc.setNotificationsEnabled(book.id, true);
+      nextResult = MangaTocFetchResult(
+        chapters: baseChapters.take(3).toList(),
+        completeness: TocCompleteness.partial,
+        hasMorePages: true,
+      );
+      final firstPartial = await svc.refreshBook(book.id);
+      expect(firstPartial.succeeded, isFalse);
+      expect(firstPartial.record.chapters, isEmpty);
+      expect(firstPartial.record.lastSuccessAt, isNull);
+      nextResult = MangaTocFetchResult(chapters: baseChapters);
       final rInit = await svc.refreshBook(book.id);
       expect(rInit.succeeded, isTrue);
       expect(rInit.record.chapters, hasLength(12));
@@ -747,7 +757,7 @@ void main() {
 
   group('H11: Offline Subset Positioning & Missing-Chapter Prompt', () {
     testWidgets(
-      'subset {C03, C09} with saved C05 prompts missing-offline without jumping or overwriting; explicit click navigates; C09 restores full-book index 8 / page 9 / fraction 0.42',
+      'subset {C03, C09} with saved C05 prompts missing-offline without jumping or overwriting; explicit click navigates; C09 follows prepended chapter but preserves page 9 / fraction 0.42',
       (tester) async {
         final src = BookSource(
           id: 'src_h11',
@@ -878,7 +888,23 @@ void main() {
             chapterKey: c09Key,
           ),
         );
-        await tester.runAsync(() => store.saveBooks([bookC09]));
+        await tester.runAsync(() async {
+          await store.saveBooks([bookC09]);
+          final followed = MangaFollowService(
+            store: store,
+            followStore: MangaFollowStore(store),
+            tocFetcher: (_, _) async => [
+              for (var i = 0; i <= 12; i++)
+                MangaChapter(
+                  id: 'c${i.toString().padLeft(2, '0')}',
+                  title: 'C${i.toString().padLeft(2, '0')}',
+                  url: '$baseUrl/c${i.toString().padLeft(2, '0')}',
+                ),
+            ],
+          );
+          await followed.followBook(bookC09);
+          expect((await followed.refreshBook(bookC09.id)).succeeded, isTrue);
+        });
 
         await tester.runAsync(
           () => tester.pumpWidget(
@@ -914,7 +940,7 @@ void main() {
           () => LibraryStore(directory: tempVault).loadBooks(),
         ))!.single;
         expect(persistedC09.location?.chapterKey, c09Key);
-        expect(persistedC09.currentChapterIndex, 8);
+        expect(persistedC09.currentChapterIndex, 9);
         expect(persistedC09.currentPage, 9);
         expect(persistedC09.location?.fraction, closeTo(0.42, 0.01));
       },

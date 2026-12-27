@@ -816,10 +816,26 @@ class _OnlineMangaReaderScreenState
     final String effectiveChapterKey;
     if (_usingOfflineChapters && _activeOfflineManifest != null) {
       final m = _activeOfflineManifest!;
-      fullChapterIndex = m.orderIndex;
+      final tracked = _followRecord?.chapters ?? const <TrackedChapter>[];
+      final urlKey = SourceIdentity.normalizeChapterUrl(m.chapterUrl);
+      final matches = tracked
+          .where((ch) {
+            if (ch.internalId == m.chapterId ||
+                ch.sourceChapterId == m.chapterId) {
+              return true;
+            }
+            return urlKey.isNotEmpty &&
+                [ch.url, ...ch.urlAliases].any(
+                  (url) => SourceIdentity.normalizeChapterUrl(url) == urlKey,
+                );
+          })
+          .toList(growable: false);
+      fullChapterIndex = matches.length == 1
+          ? matches.single.orderIndex
+          : m.orderIndex;
       final candidates = <int>[
         m.totalBookChapters ?? 0,
-        _followRecord?.chapters.length ?? 0,
+        tracked.length,
         fullChapterIndex + 1,
         _chapters.length,
       ];
