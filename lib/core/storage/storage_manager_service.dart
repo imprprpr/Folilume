@@ -32,6 +32,7 @@ class StorageUsageBreakdown {
     required this.tempFilesBytes,
     required this.backupsBytes,
     this.offlineDownloadsBytes = 0,
+    this.offlineTempBytes = 0,
   });
 
   final int originalBooksBytes;
@@ -42,6 +43,7 @@ class StorageUsageBreakdown {
   final int tempFilesBytes;
   final int backupsBytes;
   final int offlineDownloadsBytes;
+  final int offlineTempBytes;
 
   int get totalBytes =>
       originalBooksBytes +
@@ -51,7 +53,8 @@ class StorageUsageBreakdown {
       rebuildableCacheBytes +
       tempFilesBytes +
       backupsBytes +
-      offlineDownloadsBytes;
+      offlineDownloadsBytes +
+      offlineTempBytes;
 
   static String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
@@ -158,10 +161,20 @@ class StorageManagerService {
     );
     final offlineDir = Directory(p.join(vault.path, 'offline'));
     var offlineBytes = 0;
+    var offlineTempBytes = 0;
     if (await offlineDir.exists()) {
       await for (final entity in offlineDir.list(followLinks: false)) {
         final base = p.basename(entity.path);
-        if (base.startsWith('.tmp-')) continue;
+        if (base.startsWith('.tmp-')) {
+          // M03: Account offline .tmp-* staging directories separately from
+          // completed offline chapters so temp usage is transparent.
+          if (entity is Directory) {
+            offlineTempBytes += await _dirSize(entity);
+          } else if (entity is File) {
+            offlineTempBytes += await _safeFileLen(entity);
+          }
+          continue;
+        }
         if (entity is Directory) {
           offlineBytes += await _dirSize(entity);
         } else if (entity is File) {
@@ -196,6 +209,11 @@ class StorageManagerService {
       CacheCleanupTarget.comicTempDirs,
       CacheCleanupTarget.damagedIndexSnapshots,
     });
+    // Exclude offline `.tmp-*` from generic tempFilesBytes so offlineTempBytes
+    // is accounted cleanly in its own dedicated bucket without double-counting.
+    final genericTempBytes = tempPreview.items
+        .where((it) => !p.basename(it.path).startsWith('.tmp-'))
+        .fold<int>(0, (sum, it) => sum + it.bytes);
 
     return StorageUsageBreakdown(
       originalBooksBytes: booksBytes,
@@ -203,9 +221,10 @@ class StorageManagerService {
       indexAndProgressBytes: indexBytes,
       wallpapersBytes: wallpapersBytes,
       rebuildableCacheBytes: cachePreview.estimatedReclaimBytes,
-      tempFilesBytes: tempPreview.estimatedReclaimBytes,
+      tempFilesBytes: genericTempBytes,
       backupsBytes: backupsBytes,
       offlineDownloadsBytes: offlineBytes,
+      offlineTempBytes: offlineTempBytes,
     );
   }
 
@@ -255,16 +274,25 @@ class StorageManagerService {
           }
         } catch (_) {}
       }
-      // Also check orphaned vault .import-* / .restore-* temp dirs
+      // Also check orphaned vault .import-* / .restore-* / offline .tmp-* temp dirs
+      // (strictly skipping active/busy directories tracked in MediaCacheBudget, M03).
       final vault = await store.vaultDirectory();
-      for (final parent in [vault, Directory(p.join(vault.path, 'books'))]) {
+      for (final parent in [
+        vault,
+        Directory(p.join(vault.path, 'books')),
+        Directory(p.join(vault.path, 'offline')),
+      ]) {
         if (!await parent.exists()) continue;
+        final isOfflineParent = p.basename(parent.path) == 'offline';
         try {
           await for (final entity in parent.list(followLinks: false)) {
             final base = p.basename(entity.path);
+            final isTempDir = isOfflineParent
+                ? base.startsWith('.tmp-')
+                : (base.startsWith('.import-') || base.startsWith('.restore-'));
             if (entity is Directory &&
                 !MediaCacheBudget.busy(entity.path) &&
-                (base.startsWith('.import-') || base.startsWith('.restore-'))) {
+                isTempDir) {
               final sz = await _dirSize(entity);
               items.add(
                 CacheCleanupPreviewItem(
@@ -379,7 +407,7 @@ class StorageManagerService {
   static int? _lastSpaceProbeBytes;
 
   /// Probes actual free disk space in bytes on the volume hosting [dir] (H08).
-  /// Cached briefly (3s) so multi-page downloads don't spawn a subprocess per page.
+  /// Cached briefly (15s) so multi-page downloads don't spawn a subprocess per page.
   /// Returns `null` when the host platform does not expose free-space probing.
   static Future<int?> probeAvailableSpaceBytes(
     Directory dir, {
@@ -388,10 +416,10 @@ class StorageManagerService {
     final now = DateTime.now();
     if (!forceRefresh &&
         _lastSpaceProbeAt != null &&
-        _lastSpaceProbeBytes != null &&
         now.difference(_lastSpaceProbeAt!) < const Duration(seconds: 15)) {
       return _lastSpaceProbeBytes;
     }
+    _lastSpaceProbeAt = now;
     try {
       int? freeBytes;
       if (Platform.isWindows) {
@@ -435,14 +463,13 @@ class StorageManagerService {
         }
       }
       if (freeBytes != null && freeBytes >= 0) {
-        _lastSpaceProbeAt = now;
         _lastSpaceProbeBytes = freeBytes;
         return freeBytes;
       }
     } catch (_) {
       // Fail open on platforms/sandboxes where subprocess probe is unavailable.
     }
-    return null;
+    return _lastSpaceProbeBytes;
   }
 
   static Future<int> _dirSize(Directory dir) async {

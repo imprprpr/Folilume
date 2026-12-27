@@ -13,11 +13,50 @@ final mangaFollowStoreProvider = Provider<MangaFollowStore>(
   (ref) => MangaFollowStore(ref.read(libraryStoreProvider)),
 );
 
+/// Delivered follow-update alerts inbox for real in-app consumption & verification (M02).
+class FollowNotificationInboxNotifier
+    extends Notifier<List<FollowNotificationEvent>> {
+  @override
+  List<FollowNotificationEvent> build() => const [];
+
+  void append(List<FollowNotificationEvent> events) {
+    if (events.isEmpty) return;
+    final seen = state.map((e) => e.eventId).toSet();
+    final fresh = events
+        .where((e) => seen.add(e.eventId))
+        .toList(growable: false);
+    if (fresh.isEmpty) return;
+    state = [...fresh, ...state];
+  }
+
+  void clear() => state = const [];
+}
+
+final followNotificationInboxProvider =
+    NotifierProvider<
+      FollowNotificationInboxNotifier,
+      List<FollowNotificationEvent>
+    >(FollowNotificationInboxNotifier.new);
+
+/// Delivery channel for follow-update alerts. Defaults to delivering into
+/// [followNotificationInboxProvider]; can be overridden in tests to inject
+/// delivery failures and verify retry recovery (M02).
+final followNotificationDelivererProvider =
+    Provider<FollowNotificationDeliverer>((ref) {
+      return (events) async {
+        ref.read(followNotificationInboxProvider.notifier).append(events);
+        return true;
+      };
+    });
+
 final mangaFollowServiceProvider = Provider<MangaFollowService>((ref) {
   return MangaFollowService(
     store: ref.read(libraryStoreProvider),
     followStore: ref.read(mangaFollowStoreProvider),
     scheduler: ref.read(sourceRequestSchedulerProvider),
+    notificationPermissionProvider: () =>
+        ref.read(mangaFollowProvider).notificationPermission,
+    notificationDeliverer: ref.read(followNotificationDelivererProvider),
     tocFetcher: (record, token) async {
       final sources = ref.read(bookSourcesProvider);
       final source = sources.cast<BookSource?>().firstWhere(
@@ -74,11 +113,13 @@ class MangaFollowState {
     this.records = const <String, MangaFollowRecord>{},
     this.isRefreshing = false,
     this.onlyUpdates = false,
+    this.notificationPermission = FollowNotificationPermission.notRequested,
   });
 
   final Map<String, MangaFollowRecord> records;
   final bool isRefreshing;
   final bool onlyUpdates;
+  final FollowNotificationPermission notificationPermission;
 
   List<MangaFollowRecord> get followedList {
     final active = records.values.where((r) => r.following).toList();
@@ -92,14 +133,21 @@ class MangaFollowState {
       .where((r) => r.following)
       .fold<int>(0, (sum, r) => sum + r.newCount);
 
+  int get totalPendingNotifications => records.values
+      .where((r) => r.following)
+      .fold<int>(0, (sum, r) => sum + r.pendingNotifications.length);
+
   MangaFollowState copyWith({
     Map<String, MangaFollowRecord>? records,
     bool? isRefreshing,
     bool? onlyUpdates,
+    FollowNotificationPermission? notificationPermission,
   }) => MangaFollowState(
     records: records ?? this.records,
     isRefreshing: isRefreshing ?? this.isRefreshing,
     onlyUpdates: onlyUpdates ?? this.onlyUpdates,
+    notificationPermission:
+        notificationPermission ?? this.notificationPermission,
   );
 }
 
@@ -115,8 +163,14 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
   Future<void> _hydrate() async {
     try {
       final snap = await ref.read(mangaFollowStoreProvider).load();
+      final rawPerm = await ref
+          .read(libraryStoreProvider)
+          .loadFollowNotificationPermission();
       if (!ref.mounted) return;
-      state = state.copyWith(records: snap.records);
+      state = state.copyWith(
+        records: snap.records,
+        notificationPermission: FollowNotificationPermission.fromName(rawPerm),
+      );
     } catch (_) {}
   }
 
@@ -124,6 +178,82 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
 
   void setOnlyUpdates(bool value) {
     state = state.copyWith(onlyUpdates: value);
+  }
+
+  /// Updates user notification authorization and persists it across restarts.
+  /// When transitioning to [FollowNotificationPermission.granted], flushes any
+  /// queued pending alerts automatically (M02).
+  Future<List<FollowNotificationEvent>> setNotificationPermission(
+    FollowNotificationPermission permission,
+  ) async {
+    state = state.copyWith(notificationPermission: permission);
+    await ref
+        .read(libraryStoreProvider)
+        .saveFollowNotificationPermission(permission.name);
+    if (permission == FollowNotificationPermission.granted) {
+      final delivered = await ref
+          .read(mangaFollowServiceProvider)
+          .retryPendingNotifications();
+      await _hydrate();
+      return delivered;
+    }
+    return const [];
+  }
+
+  Future<List<FollowNotificationEvent>> retryPendingNotifications({
+    String? bookId,
+  }) async {
+    final delivered = await ref
+        .read(mangaFollowServiceProvider)
+        .retryPendingNotifications(bookId: bookId);
+    await _hydrate();
+    return delivered;
+  }
+
+  Future<void> markChapterOpened(String bookId, String chapterInternalId) async {
+    await ref
+        .read(mangaFollowServiceProvider)
+        .markChapterOpened(bookId, chapterInternalId);
+    await _hydrate();
+  }
+
+  Future<void> markChapterRead(String bookId, String chapterInternalId) async {
+    await ref
+        .read(mangaFollowServiceProvider)
+        .markChapterRead(bookId, chapterInternalId);
+    await _hydrate();
+  }
+
+  Future<void> markChapterUnread(String bookId, String chapterInternalId) async {
+    await ref
+        .read(mangaFollowServiceProvider)
+        .markChapterUnread(bookId, chapterInternalId);
+    await _hydrate();
+  }
+
+  Future<void> markChapterOpenedByChapter(
+    String bookId,
+    MangaChapter chapter,
+  ) async {
+    final changed = await ref
+        .read(mangaFollowServiceProvider)
+        .markChapterStateByChapter(
+          bookId,
+          chapter,
+          ChapterReadState.reading,
+          allowDowngradeFromRead: false,
+        );
+    if (changed) await _hydrate();
+  }
+
+  Future<void> markChapterReadByChapter(
+    String bookId,
+    MangaChapter chapter,
+  ) async {
+    final changed = await ref
+        .read(mangaFollowServiceProvider)
+        .markChapterStateByChapter(bookId, chapter, ChapterReadState.read);
+    if (changed) await _hydrate();
   }
 
   Future<void> toggleFollow(BookItem book) async {
@@ -245,6 +375,61 @@ class MangaFollowsSheet extends ConsumerWidget {
                   selected: followState.onlyUpdates,
                   onSelected: notifier.setOnlyUpdates,
                 ),
+                ActionChip(
+                  avatar: Icon(
+                    followState.notificationPermission ==
+                            FollowNotificationPermission.granted
+                        ? Icons.notifications_active_rounded
+                        : Icons.notifications_paused_outlined,
+                    size: 16,
+                  ),
+                  label: Text(
+                    '通知权限：${followState.notificationPermission.label}',
+                  ),
+                  onPressed: () async {
+                    final next =
+                        followState.notificationPermission ==
+                            FollowNotificationPermission.granted
+                        ? FollowNotificationPermission.denied
+                        : FollowNotificationPermission.granted;
+                    final flushed = await notifier.setNotificationPermission(
+                      next,
+                    );
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          next == FollowNotificationPermission.granted
+                              ? (flushed.isNotEmpty
+                                    ? '已允许更新通知，并补发 ${flushed.length} 条待发提醒'
+                                    : '已允许更新通知')
+                              : '已拒绝更新通知（待发提醒将保留，重新允许后可补发）',
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                if (followState.totalPendingNotifications > 0)
+                  ActionChip(
+                    avatar: const Icon(Icons.send_rounded, size: 16),
+                    label: Text(
+                      '重发待发通知 (${followState.totalPendingNotifications})',
+                    ),
+                    onPressed: () async {
+                      final delivered = await notifier
+                          .retryPendingNotifications();
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            delivered.isNotEmpty
+                                ? '已补发 ${delivered.length} 条更新提醒'
+                                : '暂无可发提醒（请检查通知权限是否已允许）',
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 if (hasFailures)
                   ActionChip(
                     avatar: const Icon(Icons.replay_rounded, size: 16),
@@ -307,6 +492,19 @@ class MangaFollowsSheet extends ConsumerWidget {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 IconButton(
+                                  tooltip: '章节已读管理',
+                                  onPressed: rec.chapters.isEmpty
+                                      ? null
+                                      : () => _openChapterReadStateSheet(
+                                          context,
+                                          rec.bookId,
+                                        ),
+                                  icon: const Icon(
+                                    Icons.checklist_rtl_rounded,
+                                    size: 19,
+                                  ),
+                                ),
+                                IconButton(
                                   tooltip: rec.notificationsEnabled
                                       ? '关闭更新提醒'
                                       : '开启更新提醒',
@@ -325,8 +523,22 @@ class MangaFollowsSheet extends ConsumerWidget {
                                   tooltip: '刷新目录',
                                   onPressed: followState.isRefreshing
                                       ? null
-                                      : () =>
-                                            notifier.refreshSingle(rec.bookId),
+                                      : () async {
+                                          final res = await notifier
+                                              .refreshSingle(rec.bookId);
+                                          if (!context.mounted) return;
+                                          if (res.notifications.isNotEmpty) {
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  '《${rec.bookTitle}》新增 ${res.notifications.length} 话，已投递提醒',
+                                                ),
+                                              ),
+                                            );
+                                          }
+                                        },
                                   icon: const Icon(
                                     Icons.sync_rounded,
                                     size: 19,
@@ -344,4 +556,80 @@ class MangaFollowsSheet extends ConsumerWidget {
       ),
     );
   }
+}
+
+void _openChapterReadStateSheet(BuildContext context, String bookId) {
+  showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (ctx) => Consumer(
+      builder: (ctx, ref, _) {
+        final rec = ref.watch(mangaFollowProvider).records[bookId];
+        final notifier = ref.read(mangaFollowProvider.notifier);
+        if (rec == null) {
+          return const SizedBox(
+            height: 200,
+            child: Center(child: Text('未找到追更记录')),
+          );
+        }
+        return SizedBox(
+          height: MediaQuery.sizeOf(ctx).height * 0.65,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${rec.bookTitle} · 章节阅读状态',
+                  style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  '共 ${rec.chapters.length} 话 · 未读 ${rec.unreadCount} 话',
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: rec.chapters.length,
+                    itemBuilder: (_, i) {
+                      final ch = rec.chapters[i];
+                      final isRead = ch.readState == ChapterReadState.read;
+                      final statusLabel = switch (ch.readState) {
+                        ChapterReadState.unread => '未读',
+                        ChapterReadState.reading => '阅读中',
+                        ChapterReadState.read => '已读',
+                        ChapterReadState.unknown => '未知',
+                      };
+                      return ListTile(
+                        dense: true,
+                        title: Text(
+                          ch.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text('状态：$statusLabel'),
+                        trailing: TextButton(
+                          onPressed: () => isRead
+                              ? notifier.markChapterUnread(
+                                  bookId,
+                                  ch.internalId,
+                                )
+                              : notifier.markChapterRead(bookId, ch.internalId),
+                          child: Text(isRead ? '标为未读' : '标为已读'),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
 }

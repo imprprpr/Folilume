@@ -559,6 +559,19 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                     ),
                   ),
                   _UsagePill(
+                    label: '离线缓存',
+                    value: StorageUsageBreakdown.formatBytes(
+                      usage.offlineDownloadsBytes,
+                    ),
+                  ),
+                  if (usage.offlineTempBytes > 0)
+                    _UsagePill(
+                      label: '离线临时',
+                      value: StorageUsageBreakdown.formatBytes(
+                        usage.offlineTempBytes,
+                      ),
+                    ),
+                  _UsagePill(
                     label: '缓存/临时',
                     value: StorageUsageBreakdown.formatBytes(
                       usage.rebuildableCacheBytes + usage.tempFilesBytes,

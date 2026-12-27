@@ -104,7 +104,7 @@ Future<void> showImportMenu(
         '',
       );
       if (!context.mounted) return;
-      await _previewAndCommitImport(
+      await showSourceImportPreviewAndCommit(
         ref,
         context,
         content,
@@ -151,7 +151,7 @@ Future<void> showImportMenu(
     );
 
     if (raw != null && raw.trim().isNotEmpty && context.mounted) {
-      await _previewAndCommitImport(
+      await showSourceImportPreviewAndCommit(
         ref,
         context,
         raw,
@@ -161,12 +161,16 @@ Future<void> showImportMenu(
   }
 }
 
-Future<void> _previewAndCommitImport(
+/// Opens the interactive source-pack import preview dialog (supporting search,
+/// conflict filter, explicit field-keep direction, and batched progress/cancel
+/// for large packs, M01 & M04).
+Future<void> showSourceImportPreviewAndCommit(
   WidgetRef ref,
   BuildContext context,
   String rawText, {
   required List<String> existingGroups,
   String? suggestedParentName,
+  int? injectFailureAtBatch,
 }) async {
   List<ImportedSourcePreview> previews;
   try {
@@ -196,12 +200,18 @@ Future<void> _previewAndCommitImport(
     selected.addAll(List.generate(previews.length, (i) => i));
   }
   final actionOverrides = <int, SourceImportAction>{};
+  final fieldPolicies = <int, SourceMergeFieldPolicy>{};
 
   var useUnifiedParent = true;
 
   final confirmed =
       await showInputDialog<
-        (List<int>, String?, Map<int, SourceImportAction>)
+        (
+          List<int>,
+          String?,
+          Map<int, SourceImportAction>,
+          Map<int, SourceMergeFieldPolicy>,
+        )
       >(
         context: context,
         builder: (ctx, dialogRef, fields) {
@@ -380,6 +390,17 @@ Future<void> _previewAndCommitImport(
                             final planItem = plan.items[i];
                             final chosenAction =
                                 actionOverrides[i] ?? planItem.defaultAction;
+                            final chosenPolicy =
+                                fieldPolicies[i] ??
+                                (chosenAction == SourceImportAction.merge
+                                    ? SourceMergeFieldPolicy.preferLocal
+                                    : SourceMergeFieldPolicy.preferIncoming);
+                            final strategyDesc =
+                                (chosenAction ==
+                                        SourceImportAction.updateExisting ||
+                                    chosenAction == SourceImportAction.merge)
+                                ? '${chosenAction.label}（${chosenPolicy.label}）'
+                                : chosenAction.label;
                             return CheckboxListTile(
                               dense: true,
                               value: selected.contains(i),
@@ -399,8 +420,11 @@ Future<void> _previewAndCommitImport(
                               ),
                               subtitle: Text(
                                 planItem.classification ==
-                                        SourceImportClassification.conflict
-                                    ? '${planItem.reason} · 策略：${chosenAction.label}'
+                                            SourceImportClassification
+                                                .conflict ||
+                                        planItem.classification ==
+                                            SourceImportClassification.update
+                                    ? '${planItem.reason} · 策略：$strategyDesc'
                                     : '${item.source.type.label} · ${item.source.displayDomain}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -410,28 +434,54 @@ Future<void> _previewAndCommitImport(
                                           SourceImportClassification.conflict ||
                                       planItem.classification ==
                                           SourceImportClassification.update
-                                  ? PopupMenuButton<SourceImportAction>(
-                                      tooltip: '选择处理策略',
+                                  ? PopupMenuButton<String>(
+                                      tooltip: '选择处理策略与字段方向',
                                       icon: const Icon(
                                         Icons.tune_rounded,
                                         size: 18,
                                       ),
-                                      onSelected: (act) => setModalState(
-                                        () => actionOverrides[i] = act,
-                                      ),
+                                      onSelected: (choice) => setModalState(() {
+                                        switch (choice) {
+                                          case 'update_incoming':
+                                            actionOverrides[i] =
+                                                SourceImportAction
+                                                    .updateExisting;
+                                            fieldPolicies[i] =
+                                                SourceMergeFieldPolicy
+                                                    .preferIncoming;
+                                          case 'merge_local':
+                                            actionOverrides[i] =
+                                                SourceImportAction.merge;
+                                            fieldPolicies[i] =
+                                                SourceMergeFieldPolicy
+                                                    .preferLocal;
+                                          case 'save_new':
+                                            actionOverrides[i] =
+                                                SourceImportAction.saveAsNew;
+                                            fieldPolicies.remove(i);
+                                          case 'skip':
+                                            actionOverrides[i] =
+                                                SourceImportAction.skip;
+                                            fieldPolicies.remove(i);
+                                        }
+                                      }),
                                       itemBuilder: (_) => [
-                                        if (planItem.matchedExisting != null)
+                                        if (planItem.matchedExisting != null) ...[
                                           const PopupMenuItem(
-                                            value: SourceImportAction
-                                                .updateExisting,
-                                            child: Text('更新覆盖（保留永久 ID 与凭据）'),
+                                            value: 'update_incoming',
+                                            child: Text('更新覆盖（优先新包规则）'),
                                           ),
+                                          const PopupMenuItem(
+                                            value: 'merge_local',
+                                            child: Text('合并保留（优先保留本地规则）'),
+                                          ),
+                                        ],
                                         const PopupMenuItem(
-                                          value: SourceImportAction.saveAsNew,
+                                          value: 'save_new',
                                           child: Text('另存为独立新源'),
                                         ),
                                         const PopupMenuItem(
-                                          value: SourceImportAction.skip,
+                                          value: 'skip',
                                           child: Text('跳过'),
                                         ),
                                       ],
@@ -463,6 +513,9 @@ Future<void> _previewAndCommitImport(
                               Map<int, SourceImportAction>.from(
                                 actionOverrides,
                               ),
+                              Map<int, SourceMergeFieldPolicy>.from(
+                                fieldPolicies,
+                              ),
                             ));
                           },
                     child: Text('导入选中 (${selected.length})'),
@@ -479,53 +532,20 @@ Future<void> _previewAndCommitImport(
   final chosenIndices = confirmed.$1;
   final targetParent = confirmed.$2;
   final overrides = confirmed.$3;
+  final policies = confirmed.$4;
 
-  // Use batched executor for large packs (> 40 items) with cooperative cancel
-  // and per-item accounting separating imported vs unverified counts (M4-D/E).
+  // Use batched executor for large packs (> 40 items) with live progress dialog,
+  // interactive cancel & route-exit cancellation, and retry feedback (M04).
   if (chosenIndices.length > 40) {
-    final executor = BulkSourceImportExecutor(
-      store: ref.read(libraryStoreProvider),
-      onSessionInvalidated: (sid) {
-        ref.read(sourceCookieStoreProvider).clearSession(sid);
-        ref.read(mangaSourceEngineProvider).clearSession(sid);
-        ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
-        ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
-      },
-    );
-    final bulkPreview = await executor.preparePreview(
-      previews.map((p) => p.source).toList(growable: false),
-    );
-    final cancelToken = BulkImportCancelToken();
-    final report = await executor.commitBatched(
-      preview: bulkPreview,
+    await runBulkSourceImportWithProgress(
+      ref: ref,
+      context: context,
+      incomingSources: previews.map((p) => p.source).toList(growable: false),
       selectedIndices: chosenIndices,
       decisionOverrides: overrides,
+      fieldPolicies: policies,
       targetParentGroup: targetParent,
-      cancelToken: cancelToken,
-    );
-    await ref.read(bookSourcesProvider.notifier).reload();
-    await ref.read(parentGroupsProvider.notifier).reload();
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '批量导入完成：已导入 ${report.importedCount}（未联网验证 ${report.unverifiedCount}）· 重复 ${report.duplicateSkippedCount} · 失败 ${report.failedCount} · 耗时 ${report.elapsedMs}ms',
-        ),
-        action: report.hasFailures
-            ? SnackBarAction(
-                label: '重试失败项',
-                onPressed: () async {
-                  await executor.retryFailed(
-                    preview: bulkPreview,
-                    previousReport: report,
-                    decisionOverrides: overrides,
-                    targetParentGroup: targetParent,
-                  );
-                  await ref.read(bookSourcesProvider.notifier).reload();
-                },
-              )
-            : null,
-      ),
+      injectFailureAtBatch: injectFailureAtBatch,
     );
     return;
   }
@@ -534,10 +554,14 @@ Future<void> _previewAndCommitImport(
     for (final orig in chosenIndices) previews[orig].source,
   ];
   final mappedOverrides = <int, SourceImportAction>{};
+  final mappedPolicies = <int, SourceMergeFieldPolicy>{};
   for (var k = 0; k < chosenIndices.length; k++) {
     final orig = chosenIndices[k];
     if (overrides.containsKey(orig)) {
       mappedOverrides[k] = overrides[orig]!;
+    }
+    if (policies.containsKey(orig)) {
+      mappedPolicies[k] = policies[orig]!;
     }
   }
 
@@ -547,6 +571,7 @@ Future<void> _previewAndCommitImport(
         chosen,
         targetParentGroup: targetParent,
         decisionOverrides: mappedOverrides,
+        fieldPolicies: mappedPolicies,
       );
   if (!context.mounted || added < 0) return;
   ScaffoldMessenger.of(context).showSnackBar(
@@ -558,4 +583,217 @@ Future<void> _previewAndCommitImport(
       ),
     ),
   );
+}
+
+/// Runs a large batched import inside a cancellable progress dialog that also
+/// cancels automatically if the user navigates back or the host widget unmounts
+/// (M04). Returns the final [BulkSourceImportReport].
+Future<BulkSourceImportReport?> runBulkSourceImportWithProgress({
+  required WidgetRef ref,
+  required BuildContext context,
+  required List<BookSource> incomingSources,
+  required List<int> selectedIndices,
+  Map<int, SourceImportAction> decisionOverrides = const {},
+  Map<int, SourceMergeFieldPolicy> fieldPolicies = const {},
+  String? targetParentGroup,
+  int batchSize = 50,
+  BulkImportCancelToken? cancelToken,
+  int? injectFailureAtBatch,
+}) async {
+  final executor = BulkSourceImportExecutor(
+    store: ref.read(libraryStoreProvider),
+    onSessionInvalidated: (sid) {
+      ref.read(sourceCookieStoreProvider).clearSession(sid);
+      ref.read(mangaSourceEngineProvider).clearSession(sid);
+      ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
+      ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
+    },
+  );
+  final bulkPreview = await executor.preparePreview(incomingSources);
+  if (!context.mounted) return null;
+
+  final token = cancelToken ?? BulkImportCancelToken();
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final report = await showDialog<BulkSourceImportReport>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => _BulkImportProgressDialog(
+      executor: executor,
+      preview: bulkPreview,
+      selectedIndices: selectedIndices,
+      decisionOverrides: decisionOverrides,
+      fieldPolicies: fieldPolicies,
+      targetParentGroup: targetParentGroup,
+      batchSize: batchSize,
+      cancelToken: token,
+      injectFailureAtBatch: injectFailureAtBatch,
+    ),
+  );
+
+  await ref.read(bookSourcesProvider.notifier).reload();
+  await ref.read(parentGroupsProvider.notifier).reload();
+  if (report == null) return null;
+
+  final summaryText = report.wasCancelled
+      ? '批量导入已取消：已保留 ${report.importedCount} 条，未处理 ${report.cancelledCount} 条 · 重复 ${report.duplicateSkippedCount} · 失败 ${report.failedCount}'
+      : '批量导入完成：已导入 ${report.importedCount}（未联网验证 ${report.unverifiedCount}）· 重复 ${report.duplicateSkippedCount} · 失败 ${report.failedCount} · 耗时 ${report.elapsedMs}ms';
+
+  if (context.mounted) {
+    (ScaffoldMessenger.maybeOf(context) ?? messenger)?.showSnackBar(
+      SnackBar(
+        content: Text(summaryText),
+        action: report.hasFailures
+            ? SnackBarAction(
+                label: '重试失败项',
+                onPressed: () async {
+                  final retryReport = await executor.retryFailed(
+                    preview: bulkPreview,
+                    previousReport: report,
+                    decisionOverrides: decisionOverrides,
+                    fieldPolicies: fieldPolicies,
+                    targetParentGroup: targetParentGroup,
+                    batchSize: batchSize,
+                  );
+                  await ref.read(bookSourcesProvider.notifier).reload();
+                  await ref.read(parentGroupsProvider.notifier).reload();
+                  final feedback = retryReport.hasFailures
+                      ? '重试完成：补导 ${retryReport.importedCount} 条 · 仍失败 ${retryReport.failedCount} 条'
+                      : '重试完成：成功补导 ${retryReport.importedCount} 条 · 失败已清零';
+                  messenger?.showSnackBar(SnackBar(content: Text(feedback)));
+                },
+              )
+            : null,
+      ),
+    );
+  }
+  return report;
+}
+
+class _BulkImportProgressDialog extends StatefulWidget {
+  const _BulkImportProgressDialog({
+    required this.executor,
+    required this.preview,
+    required this.selectedIndices,
+    required this.decisionOverrides,
+    required this.fieldPolicies,
+    required this.targetParentGroup,
+    required this.batchSize,
+    required this.cancelToken,
+    this.injectFailureAtBatch,
+  });
+
+  final BulkSourceImportExecutor executor;
+  final BulkSourceImportPreview preview;
+  final List<int> selectedIndices;
+  final Map<int, SourceImportAction> decisionOverrides;
+  final Map<int, SourceMergeFieldPolicy> fieldPolicies;
+  final String? targetParentGroup;
+  final int batchSize;
+  final BulkImportCancelToken cancelToken;
+  final int? injectFailureAtBatch;
+
+  @override
+  State<_BulkImportProgressDialog> createState() =>
+      _BulkImportProgressDialogState();
+}
+
+class _BulkImportProgressDialogState extends State<_BulkImportProgressDialog> {
+  int _batchCompleted = 0;
+  int _committedSoFar = 0;
+  bool _cancelling = false;
+  bool _finished = false;
+
+  int get _totalBatches =>
+      ((widget.selectedIndices.length + widget.batchSize - 1) ~/
+              widget.batchSize)
+          .clamp(1, 100000);
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  Future<void> _run() async {
+    final report = await widget.executor.commitBatched(
+      preview: widget.preview,
+      selectedIndices: widget.selectedIndices,
+      decisionOverrides: widget.decisionOverrides,
+      fieldPolicies: widget.fieldPolicies,
+      targetParentGroup: widget.targetParentGroup,
+      batchSize: widget.batchSize,
+      cancelToken: widget.cancelToken,
+      // ignore: invalid_use_of_visible_for_testing_member
+      injectFailureAtBatch: widget.injectFailureAtBatch,
+      onBatchCommitted: (batchIndex, committed) {
+        if (!mounted) return;
+        setState(() {
+          _batchCompleted = batchIndex + 1;
+          _committedSoFar = committed;
+        });
+      },
+    );
+    _finished = true;
+    if (mounted) {
+      Navigator.of(context).pop(report);
+    }
+  }
+
+  @override
+  void dispose() {
+    // M04: Exiting page / unmounting dialog always triggers cooperative cancel!
+    if (!_finished && !widget.cancelToken.isCancelled) {
+      widget.cancelToken.cancel();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = (_batchCompleted / _totalBatches).clamp(0.0, 1.0);
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !_finished) {
+          widget.cancelToken.cancel();
+          if (mounted) setState(() => _cancelling = true);
+        }
+      },
+      child: AlertDialog(
+        title: Text(_cancelling ? '正在取消导入…' : '正在分批导入书源'),
+        content: SizedBox(
+          width: 380,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              LinearProgressIndicator(value: progress > 0 ? progress : null),
+              const SizedBox(height: 12),
+              Text(
+                '进度：第 $_batchCompleted / $_totalBatches 批 · 已写入 $_committedSoFar / ${widget.selectedIndices.length} 条',
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '取消后已完成的批次将保留，未执行批次立即停止。',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton.tonal(
+            onPressed: _cancelling
+                ? null
+                : () {
+                    widget.cancelToken.cancel();
+                    setState(() => _cancelling = true);
+                  },
+            child: Text(_cancelling ? '正在停止…' : '取消导入'),
+          ),
+        ],
+      ),
+    );
+  }
 }

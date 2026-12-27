@@ -109,6 +109,8 @@ class BulkSourceImportReport {
   final int invalidCount;
   final int failedCount;
   final int cancelledCount;
+
+  bool get wasCancelled => cancelledCount > 0;
   final int verifiedAvailableCount;
   final List<int> failedItemIndices;
   final List<String> errors;
@@ -170,6 +172,7 @@ class BulkSourceImportExecutor {
     Iterable<int>? selectedIndices,
     Map<int, SourceImportAction> decisionOverrides = const {},
     Map<int, String> conflictTargetIds = const {},
+    Map<int, SourceMergeFieldPolicy> fieldPolicies = const {},
     String? targetParentGroup,
     int batchSize = 50,
     BulkImportCancelToken? cancelToken,
@@ -224,6 +227,7 @@ class BulkSourceImportExecutor {
 
       final localOverrides = <int, SourceImportAction>{};
       final localConflictTargets = <int, String>{};
+      final localFieldPolicies = <int, SourceMergeFieldPolicy>{};
       for (var k = 0; k < chunkIndices.length; k++) {
         final origIdx = chunkIndices[k];
         if (decisionOverrides.containsKey(origIdx)) {
@@ -231,6 +235,9 @@ class BulkSourceImportExecutor {
         }
         if (conflictTargetIds.containsKey(origIdx)) {
           localConflictTargets[k] = conflictTargetIds[origIdx]!;
+        }
+        if (fieldPolicies.containsKey(origIdx)) {
+          localFieldPolicies[k] = fieldPolicies[origIdx]!;
         }
       }
 
@@ -246,6 +253,7 @@ class BulkSourceImportExecutor {
         plan: batchPlan,
         overrides: localOverrides,
         conflictTargetIds: localConflictTargets,
+        fieldPolicies: localFieldPolicies,
         targetParentGroup: targetParentGroup,
         aliasMap: currentAliasMap,
       );
@@ -372,6 +380,7 @@ class BulkSourceImportExecutor {
     required BulkSourceImportReport previousReport,
     Map<int, SourceImportAction> decisionOverrides = const {},
     Map<int, String> conflictTargetIds = const {},
+    Map<int, SourceMergeFieldPolicy> fieldPolicies = const {},
     String? targetParentGroup,
     int batchSize = 50,
     BulkImportCancelToken? cancelToken,
@@ -397,6 +406,7 @@ class BulkSourceImportExecutor {
       selectedIndices: previousReport.failedItemIndices,
       decisionOverrides: decisionOverrides,
       conflictTargetIds: conflictTargetIds,
+      fieldPolicies: fieldPolicies,
       targetParentGroup: targetParentGroup,
       batchSize: batchSize,
       cancelToken: cancelToken,

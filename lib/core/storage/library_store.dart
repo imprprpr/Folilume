@@ -165,6 +165,8 @@ class LibraryStore {
   static const _globalSearchPresetConfiguredKey =
       'lumina_global_search_preset_configured_v1';
   static const _offlineModeOnlyKey = 'lumina_offline_mode_only_v1';
+  static const _followNotificationPermissionKey =
+      'lumina_follow_notif_permission_v1';
 
   static const List<int> _coverPalette = [
     0xFF274060,
@@ -452,6 +454,29 @@ class LibraryStore {
       if (RestoreJournal.active) rethrow;
     }
   });
+
+  /// Persisted follow-update notification authorization state (M02).
+  Future<String> loadFollowNotificationPermission() => serial(() async {
+    try {
+      final prefs = await _preferences();
+      return prefs.getString(_followNotificationPermissionKey) ?? 'notRequested';
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+      return 'notRequested';
+    }
+  });
+
+  Future<void> saveFollowNotificationPermission(String value) =>
+      serial(() async {
+        try {
+          final prefs = await _preferences();
+          if (!await prefs.setString(_followNotificationPermissionKey, value)) {
+            throw StateError('通知授权状态写入失败');
+          }
+        } catch (_) {
+          if (RestoreJournal.active) rethrow;
+        }
+      });
 
   /// Stores a user-picked wallpaper safely inside the app vault so it persists
   /// even if the original photo is moved or Android clears FilePicker cache.

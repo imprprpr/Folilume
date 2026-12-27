@@ -120,6 +120,16 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
 
   @override
   OfflineDownloadState build() {
+    final mgr = ref.read(offlineDownloadManagerProvider);
+    void onLiveTask(OfflineDownloadTask task) {
+      if (!ref.mounted) return;
+      final nextTasks = Map<String, OfflineDownloadTask>.from(state.tasks)
+        ..[task.taskKey] = task;
+      state = state.copyWith(tasks: nextTasks);
+    }
+
+    mgr.addTaskListener(onLiveTask);
+    ref.onDispose(() => mgr.removeTaskListener(onLiveTask));
     ready = _hydrate(recover: true);
     return const OfflineDownloadState();
   }
@@ -192,6 +202,75 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     final done = await mgr.runTask(task.taskKey);
     await _hydrate();
     return done;
+  }
+
+  /// Enqueues and downloads multiple selected chapters sequentially while
+  /// emitting live per-page progress updates to listeners (M03).
+  Future<List<OfflineDownloadTask>> downloadChapters({
+    required BookItem book,
+    required List<({MangaChapter chapter, int orderIndex})> chapters,
+    int? totalBookChapters,
+    OfflineAccessPolicy? accessPolicy,
+  }) async {
+    if (chapters.isEmpty) return const [];
+    final mgr = ref.read(offlineDownloadManagerProvider);
+    final followRecord = ref.read(mangaFollowProvider).records[book.id];
+    final queuedKeys = <String>[];
+    for (final entry in chapters) {
+      final cid = OfflineDownloadTask.resolveStableChapterId(
+        bookId: book.id,
+        chapter: entry.chapter,
+        followRecord: followRecord,
+      );
+      final task = await mgr.enqueueChapter(
+        bookId: book.id,
+        bookTitle: book.title,
+        sourceId: book.sourceId ?? '',
+        chapterId: cid,
+        chapterTitle: entry.chapter.title,
+        chapterUrl: entry.chapter.url,
+        orderIndex: entry.orderIndex,
+        totalBookChapters: totalBookChapters,
+        accessPolicy: accessPolicy,
+      );
+      queuedKeys.add(task.taskKey);
+    }
+    await _hydrate();
+    final results = <OfflineDownloadTask>[];
+    for (final key in queuedKeys) {
+      final current = state.tasks[key];
+      if (current != null &&
+          (current.status == OfflineTaskStatus.pausedByUser ||
+              current.status == OfflineTaskStatus.cancelled ||
+              current.status == OfflineTaskStatus.waitingAuth)) {
+        results.add(current);
+        continue;
+      }
+      results.add(await mgr.runTask(key));
+      await _hydrate();
+    }
+    return results;
+  }
+
+  /// Retries a single failed / waiting task and returns the updated task (M03).
+  Future<OfflineDownloadTask> retryFailedTask(String taskKey) async {
+    final mgr = ref.read(offlineDownloadManagerProvider);
+    await mgr.resumeTask(taskKey);
+    await _hydrate();
+    final done = await mgr.runTask(taskKey);
+    await _hydrate();
+    return done;
+  }
+
+  Future<OfflineBookCleanupPreview> previewBookCleanup(String bookId) =>
+      ref.read(offlineDownloadManagerProvider).previewBookCleanup(bookId);
+
+  Future<OfflineDeleteReport> deleteBookDetailed(String bookId) async {
+    final rep = await ref
+        .read(offlineDownloadManagerProvider)
+        .deleteOfflineBookDetailed(bookId);
+    await _hydrate();
+    return rep;
   }
 
   /// Repairs only missing/corrupted pages of a downloaded chapter (H05).
@@ -359,12 +438,36 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                 ),
-                                subtitle: Text(
-                                  t.totalPages == null
-                                      ? '${t.status.label} · 大小待确定${t.lastError != null ? ' · ${t.lastError}' : ''}'
-                                      : '${t.status.label} · ${t.verifiedPages.length}/${t.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(t.verifiedBytes)}${t.lastError != null ? ' · ${t.lastError}' : ''}',
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
+                                subtitle: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      t.totalPages == null
+                                          ? '${t.status.label} · 大小待确定${t.lastError != null ? ' · ${t.lastError}' : ''}'
+                                          : '${t.status.label} · ${t.verifiedPages.length}/${t.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(t.verifiedBytes)}${t.lastError != null ? ' · ${t.lastError}' : ''}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    if (t.status == OfflineTaskStatus.running ||
+                                        (t.totalPages != null &&
+                                            t.totalPages! > 0 &&
+                                            t.status !=
+                                                OfflineTaskStatus.completed))
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 4),
+                                        child: LinearProgressIndicator(
+                                          value:
+                                              (t.totalPages != null &&
+                                                  t.totalPages! > 0)
+                                              ? (t.verifiedPages.length /
+                                                        t.totalPages!)
+                                                    .clamp(0.0, 1.0)
+                                              : null,
+                                          minHeight: 4,
+                                        ),
+                                      ),
+                                  ],
                                 ),
                                 trailing: Row(
                                   mainAxisSize: MainAxisSize.min,
@@ -380,10 +483,41 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                           size: 19,
                                         ),
                                       )
+                                    else if (t.status ==
+                                            OfflineTaskStatus.failed ||
+                                        t.status ==
+                                            OfflineTaskStatus.waitingNetwork ||
+                                        t.status ==
+                                            OfflineTaskStatus.waitingSpace)
+                                      IconButton(
+                                        tooltip: '重试失败项',
+                                        onPressed: () async {
+                                          final done = await notifier
+                                              .retryFailedTask(t.taskKey);
+                                          if (!context.mounted) return;
+                                          ScaffoldMessenger.of(
+                                            context,
+                                          ).showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                done.status ==
+                                                        OfflineTaskStatus
+                                                            .completed
+                                                    ? '《${done.chapterTitle}》重试下载完成'
+                                                    : '重试状态：${done.status.label}${done.lastError != null ? ' · ${done.lastError}' : ''}',
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                        icon: const Icon(
+                                          Icons.replay_rounded,
+                                          size: 19,
+                                        ),
+                                      )
                                     else if (t.status !=
                                         OfflineTaskStatus.completed)
                                       IconButton(
-                                        tooltip: '继续/重试',
+                                        tooltip: '继续',
                                         onPressed: () =>
                                             notifier.resume(t.taskKey),
                                         icon: const Icon(
@@ -409,76 +543,133 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                         ],
                         if (completed.isNotEmpty) ...[
                           Text(
-                            '已下载章节 (${completed.length})',
+                            '已下载章节（按书分组 · ${completed.length} 章）',
                             style: Theme.of(ctx).textTheme.titleSmall
                                 ?.copyWith(fontWeight: FontWeight.w700),
                           ),
                           const SizedBox(height: 6),
-                          for (final m in completed)
-                            Card(
-                              child: ListTile(
-                                title: Text(
-                                  m.chapterTitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                subtitle: Text(
-                                  m.completed &&
-                                          m.integrityState ==
-                                              OfflineIntegrityState.complete
-                                      ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
-                                      : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）',
-                                ),
-                                onTap: byId[m.bookId] == null ||
-                                        (onOpenChapter == null &&
-                                            onOpenBook == null)
-                                    ? null
-                                    : () {
-                                        Navigator.pop(ctx);
-                                        final book = byId[m.bookId]!;
-                                        if (onOpenChapter != null) {
-                                          onOpenChapter!(
-                                            book,
-                                            chapterId: m.chapterId,
-                                            chapterKey: m.chapterKey,
-                                          );
-                                        } else {
-                                          onOpenBook!(book);
-                                        }
-                                      },
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (!m.completed && !dlState.offlineModeOnly)
-                                      IconButton(
-                                        tooltip: '修复损坏页',
-                                        onPressed: () async {
-                                          await notifier.repairChapter(
-                                            bookId: m.bookId,
-                                            chapterId: m.chapterId,
-                                          );
-                                        },
-                                        icon: const Icon(
-                                          Icons.build_circle_outlined,
-                                          size: 19,
+                          for (final entry in _groupByBook(completed).entries) ...[
+                            Builder(
+                              builder: (ctx) {
+                                final bookId = entry.key;
+                                final list = entry.value;
+                                final bookTitle =
+                                    byId[bookId]?.title ??
+                                    list.first.chapterTitle;
+                                final bookBytes = list.fold<int>(
+                                  0,
+                                  (sum, m) => sum + m.totalBytes,
+                                );
+                                return Padding(
+                                  padding: const EdgeInsets.only(
+                                    top: 6,
+                                    bottom: 4,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          '$bookTitle（${list.length} 章 · ${StorageUsageBreakdown.formatBytes(bookBytes)}）',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(ctx)
+                                              .textTheme
+                                              .labelLarge
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                              ),
                                         ),
                                       ),
-                                    IconButton(
-                                      tooltip: '删除此章离线文件',
-                                      onPressed: () => notifier.deleteChapter(
-                                        m.bookId,
-                                        m.chapterId,
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          foregroundColor: scheme.error,
+                                        ),
+                                        onPressed: () =>
+                                            _confirmPerBookCleanup(
+                                              context,
+                                              notifier,
+                                              bookId,
+                                              bookTitle,
+                                            ),
+                                        icon: const Icon(
+                                          Icons.cleaning_services_outlined,
+                                          size: 16,
+                                        ),
+                                        label: const Text('按书清理'),
                                       ),
-                                      icon: Icon(
-                                        Icons.delete_outline_rounded,
-                                        size: 19,
-                                        color: scheme.error,
+                                    ],
+                                  ),
+                                );
+                              },
+                            ),
+                            for (final m in entry.value)
+                              Card(
+                                child: ListTile(
+                                  title: Text(
+                                    m.chapterTitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    m.completed &&
+                                            m.integrityState ==
+                                                OfflineIntegrityState.complete
+                                        ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
+                                        : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）',
+                                  ),
+                                  onTap: byId[m.bookId] == null ||
+                                          (onOpenChapter == null &&
+                                              onOpenBook == null)
+                                      ? null
+                                      : () {
+                                          Navigator.pop(ctx);
+                                          final book = byId[m.bookId]!;
+                                          if (onOpenChapter != null) {
+                                            onOpenChapter!(
+                                              book,
+                                              chapterId: m.chapterId,
+                                              chapterKey: m.chapterKey,
+                                            );
+                                          } else {
+                                            onOpenBook!(book);
+                                          }
+                                        },
+                                  trailing: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (!m.completed &&
+                                          !dlState.offlineModeOnly)
+                                        IconButton(
+                                          tooltip: '修复损坏页',
+                                          onPressed: () async {
+                                            await notifier.repairChapter(
+                                              bookId: m.bookId,
+                                              chapterId: m.chapterId,
+                                            );
+                                          },
+                                          icon: const Icon(
+                                            Icons.build_circle_outlined,
+                                            size: 19,
+                                          ),
+                                        ),
+                                      IconButton(
+                                        tooltip: '删除此章离线文件',
+                                        onPressed: () => notifier.deleteChapter(
+                                          m.bookId,
+                                          m.chapterId,
+                                        ),
+                                        icon: Icon(
+                                          Icons.delete_outline_rounded,
+                                          size: 19,
+                                          color: scheme.error,
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
-                            ),
+                          ],
                         ],
                       ],
                     ),
@@ -488,4 +679,63 @@ class OfflineDownloadsSheet extends ConsumerWidget {
       ),
     );
   }
+}
+
+Map<String, List<OfflineChapterManifest>> _groupByBook(
+  List<OfflineChapterManifest> manifests,
+) {
+  final map = <String, List<OfflineChapterManifest>>{};
+  for (final m in manifests) {
+    map.putIfAbsent(m.bookId, () => <OfflineChapterManifest>[]).add(m);
+  }
+  for (final list in map.values) {
+    list.sort((a, b) => a.orderIndex.compareTo(b.orderIndex));
+  }
+  return map;
+}
+
+Future<void> _confirmPerBookCleanup(
+  BuildContext context,
+  OfflineDownloadNotifier notifier,
+  String bookId,
+  String bookTitle,
+) async {
+  final preview = await notifier.previewBookCleanup(bookId);
+  if (!context.mounted) return;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('按书清理离线缓存'),
+      content: Text(
+        '作品：《$bookTitle》\n'
+        '离线章节：${preview.chapterCount} 章（约 ${StorageUsageBreakdown.formatBytes(preview.estimatedBytes)}）\n'
+        '${preview.tempBytes > 0 ? '本书临时缓存：${StorageUsageBreakdown.formatBytes(preview.tempBytes)}\n' : ''}'
+        '仅清理本书离线缓存，不影响书架记录、书签进度或其他书籍的正在下载任务。',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(ctx).colorScheme.error,
+            foregroundColor: Theme.of(ctx).colorScheme.onError,
+          ),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('确认清理'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+  final report = await notifier.deleteBookDetailed(bookId);
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(
+        '已清理《$bookTitle》离线缓存：实际释放 ${StorageUsageBreakdown.formatBytes(report.reclaimedBytes)}（删除 ${report.deletedFiles} 个文件${report.hasAnomalies ? ' · 跳过 ${report.rejectedPaths.length} 项受保护/在用文件' : ''}）',
+      ),
+    ),
+  );
 }

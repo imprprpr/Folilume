@@ -1357,14 +1357,19 @@ class LibraryBackupService {
             (prefsMap['globalSearchSourceIds'] as List<dynamic>? ?? const [])
                 .map((e) => e.toString())
                 .toList();
-        if (globalIds.isNotEmpty) {
+        // M04: Save configured flag and IDs as an explicit pair so restoring an
+        // explicitly-cleared preset (`configured: true, ids: []`) into a
+        // non-empty library overwrites old IDs instead of keeping stale ones!
+        final hasConfiguredFlag =
+            prefsMap.containsKey('globalSearchPresetConfigured') &&
+            prefsMap['globalSearchPresetConfigured'] is bool;
+        if (hasConfiguredFlag) {
+          final configured = prefsMap['globalSearchPresetConfigured'] as bool;
+          await store.saveGlobalSearchSourceIds(configured ? globalIds : const []);
+          await store.saveGlobalSearchPresetConfigured(configured);
+        } else if (globalIds.isNotEmpty) {
           await store.saveGlobalSearchSourceIds(globalIds);
-        }
-        if (prefsMap.containsKey('globalSearchPresetConfigured') &&
-            prefsMap['globalSearchPresetConfigured'] is bool) {
-          await store.saveGlobalSearchPresetConfigured(
-            prefsMap['globalSearchPresetConfigured'] as bool,
-          );
+          await store.saveGlobalSearchPresetConfigured(true);
         }
       }
 

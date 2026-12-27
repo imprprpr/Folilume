@@ -247,6 +247,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     String? targetParentGroup,
     Map<int, SourceImportAction> decisionOverrides = const {},
     Map<int, String> conflictTargetIds = const {},
+    Map<int, SourceMergeFieldPolicy> fieldPolicies = const {},
   }) => _commit<int>(-1, () async {
     if (incoming.isEmpty) return 0;
     final store = ref.read(libraryStoreProvider);
@@ -264,6 +265,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
       plan: plan,
       overrides: decisionOverrides,
       conflictTargetIds: conflictTargetIds,
+      fieldPolicies: fieldPolicies,
       targetParentGroup: targetParentGroup,
       aliasMap: aliasMap,
     );
@@ -445,9 +447,25 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         }
       });
 
+  Future<void> _stopAndInvalidateSources(
+    Iterable<String> ids, {
+    required String reason,
+  }) async {
+    for (final id in ids) {
+      ref.read(sourceCookieStoreProvider).clearSession(id);
+      await ref.read(mangaSourceEngineProvider).clearSession(id);
+      await ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
+      await ref
+          .read(offlineDownloadManagerProvider)
+          .freezeTasksForSource(id, reason: reason);
+      ref.read(sourceSessionRevisionsProvider.notifier).bump(id);
+    }
+  }
+
   Future<void> removeSource(String id) => _commit<void>(null, () async {
     final next = state.where((s) => s.id != id).toList();
     await _save(next);
+    await _stopAndInvalidateSources([id], reason: '对应书源已删除，已停止关联下载');
   });
 
   /// Batch-delete multiple sources at once.
@@ -456,6 +474,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     final before = state.length;
     final next = state.where((s) => !ids.contains(s.id)).toList();
     await _save(next);
+    await _stopAndInvalidateSources(ids, reason: '对应书源已删除，已停止关联下载');
     return before - next.length;
   });
 
@@ -479,12 +498,22 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
 
   /// Directly deletes a Parent Source Group and ALL child sources under it.
   Future<int> removeParentGroup(String groupName) => _commit<int>(-1, () async {
+    final removedIds = state
+        .where((s) => s.effectiveParentGroup == groupName)
+        .map((s) => s.id)
+        .toList(growable: false);
     final before = state.length;
     final next = state
         .where((s) => s.effectiveParentGroup != groupName)
         .toList();
     await _save(next);
     await ref.read(parentGroupsProvider.notifier).removeGroup(groupName);
+    if (removedIds.isNotEmpty) {
+      await _stopAndInvalidateSources(
+        removedIds,
+        reason: '所属父书源已删除，已停止关联下载',
+      );
+    }
     return before - next.length;
   });
 }

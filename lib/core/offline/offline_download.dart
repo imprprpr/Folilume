@@ -1080,6 +1080,27 @@ typedef OfflinePageListResolver = Future<List<MangaImage>> Function(
 );
 
 @immutable
+class OfflineBookCleanupPreview {
+  const OfflineBookCleanupPreview({
+    required this.bookId,
+    required this.bookTitle,
+    required this.chapterCount,
+    required this.estimatedBytes,
+    this.activeTaskCount = 0,
+    this.tempBytes = 0,
+  });
+
+  final String bookId;
+  final String bookTitle;
+  final int chapterCount;
+  final int estimatedBytes;
+  final int activeTaskCount;
+  final int tempBytes;
+
+  int get totalEstimatedReclaimBytes => estimatedBytes + tempBytes;
+}
+
+@immutable
 class OfflineDeleteReport {
   const OfflineDeleteReport({
     required this.reclaimedBytes,
@@ -1145,7 +1166,26 @@ class OfflineDownloadManager {
   final Map<String, Future<OfflineDownloadTask>> _runningTasks =
       <String, Future<OfflineDownloadTask>>{};
   final Set<String> _cancelledKeys = <String>{};
+  final List<void Function(OfflineDownloadTask task)> _taskListeners =
+      <void Function(OfflineDownloadTask task)>[];
   int _reservedBytes = 0;
+
+  void addTaskListener(void Function(OfflineDownloadTask task) listener) {
+    if (!_taskListeners.contains(listener)) _taskListeners.add(listener);
+  }
+
+  void removeTaskListener(void Function(OfflineDownloadTask task) listener) {
+    _taskListeners.remove(listener);
+  }
+
+  void _emitTaskChanged(OfflineDownloadTask task) {
+    onTaskChanged?.call(task);
+    for (final listener in List<void Function(OfflineDownloadTask)>.from(
+      _taskListeners,
+    )) {
+      listener(task);
+    }
+  }
 
   /// Reconciles persisted queue & manifests against actual files on disk on startup (H05, H08):
   /// - Running tasks become queued with all strictly verified pages retained (zero re-download).
@@ -1429,7 +1469,7 @@ class OfflineDownloadManager {
     final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
       ..[taskKey] = task;
     await queueStore.save(OfflineQueueSnapshot(tasks: next));
-    onTaskChanged?.call(task);
+    _emitTaskChanged(task);
     return task;
   });
 
@@ -2192,18 +2232,149 @@ class OfflineDownloadManager {
     );
   }
 
-  /// Removes all offline chapters belonging to [bookId] without touching the book itself.
-  Future<int> deleteOfflineBook(String bookId) async {
+  /// Previews exact offline chapters, owned bytes, and idle temporary staging
+  /// bytes for [bookId] before per-book cleanup (M03).
+  Future<OfflineBookCleanupPreview> previewBookCleanup(String bookId) async {
+    final vault = await store.vaultDirectory();
     final mSnap = await manifestStore.load();
+    final qSnap = await queueStore.load();
+    final bookManifests = mSnap.manifests.values
+        .where((m) => m.bookId == bookId)
+        .toList(growable: false);
+    final bookTasks = qSnap.tasks.values
+        .where((t) => t.bookId == bookId)
+        .toList(growable: false);
+
+    var ownedBytes = 0;
+    for (final m in bookManifests) {
+      for (final pg in m.pages) {
+        final abs = _resolveStrictOfflinePath(vault, pg.relativePath);
+        if (abs != null) {
+          final f = File(abs);
+          if (await f.exists()) {
+            ownedBytes += await f.length();
+          }
+        }
+      }
+    }
+
+    var activeCount = 0;
+    var tempBytes = 0;
+    for (final t in bookTasks) {
+      if (t.status == OfflineTaskStatus.running ||
+          t.status == OfflineTaskStatus.queued) {
+        activeCount++;
+      }
+      final tmpDir = _tempDirFor(vault, t.taskKey);
+      if (await tmpDir.exists()) {
+        try {
+          await for (final e in tmpDir.list(recursive: true, followLinks: false)) {
+            if (e is File) tempBytes += await e.length();
+          }
+        } catch (_) {}
+      }
+    }
+
+    final title = bookTasks.isNotEmpty
+        ? bookTasks.first.bookTitle
+        : (bookManifests.isNotEmpty ? bookManifests.first.chapterTitle : bookId);
+
+    return OfflineBookCleanupPreview(
+      bookId: bookId,
+      bookTitle: title,
+      chapterCount: bookManifests.length,
+      estimatedBytes: ownedBytes,
+      activeTaskCount: activeCount,
+      tempBytes: tempBytes,
+    );
+  }
+
+  /// Removes all offline chapters and tasks belonging ONLY to [bookId],
+  /// returning exact reclaimed bytes and any B02 anomaly reports, without
+  /// touching original books or any other book's concurrent downloads (M03).
+  Future<OfflineDeleteReport> deleteOfflineBookDetailed(String bookId) async {
+    final vault = await store.vaultDirectory();
+    final mSnap = await manifestStore.load();
+    final qSnap = await queueStore.load();
     final chapterIds = mSnap.manifests.values
         .where((m) => m.bookId == bookId)
         .map((m) => m.chapterId)
-        .toList();
+        .toList(growable: false);
     var reclaimed = 0;
+    var deletedFiles = 0;
+    final rejected = <String>[];
+    final skippedInUse = <String>[];
+    final skippedShared = <String>[];
+
     for (final cid in chapterIds) {
-      reclaimed += await deleteOfflineChapter(bookId, cid);
+      final rep = await deleteOfflineChapterDetailed(bookId, cid);
+      reclaimed += rep.reclaimedBytes;
+      deletedFiles += rep.deletedFiles;
+      rejected.addAll(rep.rejectedPaths);
+      skippedInUse.addAll(rep.skippedInUsePaths);
+      skippedShared.addAll(rep.skippedSharedPaths);
     }
-    return reclaimed;
+
+    // Also cancel & clean any remaining tasks/temp dirs owned exclusively by [bookId].
+    final remainingTasks = qSnap.tasks.values
+        .where((t) => t.bookId == bookId)
+        .toList(growable: false);
+    if (remainingTasks.isNotEmpty) {
+      final freshQ = await queueStore.load();
+      final nextQ = Map<String, OfflineDownloadTask>.from(freshQ.tasks);
+      var qChanged = false;
+      for (final t in remainingTasks) {
+        _cancelledKeys.add(t.taskKey);
+        _activeTokens.remove(t.taskKey)?.cancel(reason: 'book_deleted');
+        if (nextQ.remove(t.taskKey) != null) qChanged = true;
+        final tmp = _tempDirFor(vault, t.taskKey);
+        if (await tmp.exists()) {
+          if (MediaCacheBudget.busy(tmp.path)) {
+            skippedInUse.add(tmp.path);
+          } else {
+            try {
+              await for (final e in tmp.list(
+                recursive: true,
+                followLinks: false,
+              )) {
+                if (e is File) {
+                  reclaimed += await e.length();
+                  deletedFiles++;
+                }
+              }
+              await tmp.delete(recursive: true);
+            } catch (_) {}
+          }
+        }
+      }
+      if (qChanged) {
+        await queueStore.save(OfflineQueueSnapshot(tasks: nextQ));
+      }
+    }
+
+    // Remove empty owned book directory under vault/offline/<bookHash> safely.
+    final bookDir = Directory(p.join(vault.path, 'offline', _dirKey(bookId)));
+    if (await bookDir.exists() && !MediaCacheBudget.busy(bookDir.path)) {
+      try {
+        if (await bookDir.list().isEmpty) {
+          await bookDir.delete();
+        }
+      } catch (_) {}
+    }
+
+    return OfflineDeleteReport(
+      reclaimedBytes: reclaimed,
+      deletedFiles: deletedFiles,
+      rejectedPaths: List<String>.unmodifiable(rejected),
+      skippedInUsePaths: List<String>.unmodifiable(skippedInUse),
+      skippedSharedPaths: List<String>.unmodifiable(skippedShared),
+    );
+  }
+
+  /// Removes all offline chapters belonging to [bookId] without touching the book itself.
+  Future<int> deleteOfflineBook(String bookId) async {
+    final rep = await deleteOfflineBookDetailed(bookId);
+    return rep.reclaimedBytes;
   }
 
   /// Freezes in-flight tasks for [sourceId] when credentials change, logout
@@ -2874,7 +3045,7 @@ class OfflineDownloadManager {
     final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
       ..[task.taskKey] = task;
     await queueStore.save(OfflineQueueSnapshot(tasks: next));
-    onTaskChanged?.call(task);
+    _emitTaskChanged(task);
   });
 
   Directory _tempDirFor(Directory vault, String taskKey) =>

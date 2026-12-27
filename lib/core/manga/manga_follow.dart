@@ -240,6 +240,40 @@ class AmbiguousChapterMatch {
       );
 }
 
+/// User authorization state for follow-update notifications (M02).
+enum FollowNotificationPermission {
+  notRequested('未授权'),
+  granted('已允许'),
+  denied('已拒绝');
+
+  const FollowNotificationPermission(this.label);
+  final String label;
+
+  static FollowNotificationPermission fromName(String? raw) =>
+      FollowNotificationPermission.values.firstWhere(
+        (e) => e.name == raw,
+        orElse: () => FollowNotificationPermission.notRequested,
+      );
+}
+
+/// Persistent delivery status of a followed manga's update notifications (M02).
+enum FollowNotificationDeliveryStatus {
+  idle('空闲'),
+  pending('待发送'),
+  delivered('已发送'),
+  failed('发送失败'),
+  denied('权限未允许');
+
+  const FollowNotificationDeliveryStatus(this.label);
+  final String label;
+
+  static FollowNotificationDeliveryStatus fromName(String? raw) =>
+      FollowNotificationDeliveryStatus.values.firstWhere(
+        (e) => e.name == raw,
+        orElse: () => FollowNotificationDeliveryStatus.idle,
+      );
+}
+
 /// Deduplicated update alert event keyed by `(bookId, chapterInternalId)`.
 @immutable
 class FollowNotificationEvent {
@@ -258,6 +292,27 @@ class FollowNotificationEvent {
   final String chapterInternalId;
   final String chapterTitle;
   final DateTime createdAt;
+
+  Map<String, dynamic> toJson() => {
+    'eventId': eventId,
+    'bookId': bookId,
+    'bookTitle': bookTitle,
+    'chapterInternalId': chapterInternalId,
+    'chapterTitle': chapterTitle,
+    'createdAt': createdAt.toIso8601String(),
+  };
+
+  factory FollowNotificationEvent.fromJson(Map<String, dynamic> json) =>
+      FollowNotificationEvent(
+        eventId: json['eventId'] as String? ?? '',
+        bookId: json['bookId'] as String? ?? '',
+        bookTitle: json['bookTitle'] as String? ?? '',
+        chapterInternalId: json['chapterInternalId'] as String? ?? '',
+        chapterTitle: json['chapterTitle'] as String? ?? '',
+        createdAt:
+            DateTime.tryParse(json['createdAt'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0),
+      );
 }
 
 enum ChapterResolutionStatus { matched, removedBySource, ambiguous, fallback }
@@ -296,6 +351,8 @@ class MangaFollowRecord {
     this.newChapterIds = const [],
     this.ambiguousMatches = const [],
     this.notifiedEventIds = const [],
+    this.pendingNotifications = const [],
+    this.lastNotificationStatus = FollowNotificationDeliveryStatus.idle,
     this.notificationsEnabled = false,
     this.tocPendingVerification = false,
   });
@@ -340,6 +397,12 @@ class MangaFollowRecord {
 
   /// Bounded deduplication set of emitted notification event IDs.
   final List<String> notifiedEventIds;
+
+  /// Update alerts queued awaiting permission grant or delivery retry (M02).
+  final List<FollowNotificationEvent> pendingNotifications;
+
+  /// Latest notification delivery state for this followed manga (M02).
+  final FollowNotificationDeliveryStatus lastNotificationStatus;
 
   /// User-controlled notification toggle (off by default until opted in).
   final bool notificationsEnabled;
@@ -443,6 +506,8 @@ class MangaFollowRecord {
     List<String>? newChapterIds,
     List<AmbiguousChapterMatch>? ambiguousMatches,
     List<String>? notifiedEventIds,
+    List<FollowNotificationEvent>? pendingNotifications,
+    FollowNotificationDeliveryStatus? lastNotificationStatus,
     bool? notificationsEnabled,
     bool? tocPendingVerification,
   }) {
@@ -462,6 +527,9 @@ class MangaFollowRecord {
       newChapterIds: newChapterIds ?? this.newChapterIds,
       ambiguousMatches: ambiguousMatches ?? this.ambiguousMatches,
       notifiedEventIds: notifiedEventIds ?? this.notifiedEventIds,
+      pendingNotifications: pendingNotifications ?? this.pendingNotifications,
+      lastNotificationStatus:
+          lastNotificationStatus ?? this.lastNotificationStatus,
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
       tocPendingVerification:
           tocPendingVerification ?? this.tocPendingVerification,
@@ -488,6 +556,12 @@ class MangaFollowRecord {
     if (ambiguousMatches.isNotEmpty)
       'ambiguousMatches': ambiguousMatches.map((a) => a.toJson()).toList(),
     if (notifiedEventIds.isNotEmpty) 'notifiedEventIds': notifiedEventIds,
+    if (pendingNotifications.isNotEmpty)
+      'pendingNotifications': pendingNotifications
+          .map((n) => n.toJson())
+          .toList(),
+    if (lastNotificationStatus != FollowNotificationDeliveryStatus.idle)
+      'lastNotificationStatus': lastNotificationStatus.name,
     'notificationsEnabled': notificationsEnabled,
     if (tocPendingVerification) 'tocPendingVerification': true,
   };
@@ -527,6 +601,19 @@ class MangaFollowRecord {
     notifiedEventIds: (json['notifiedEventIds'] as List<dynamic>? ?? const [])
         .whereType<String>()
         .toList(growable: false),
+    pendingNotifications:
+        (json['pendingNotifications'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map(
+              (m) => FollowNotificationEvent.fromJson(
+                Map<String, dynamic>.from(m),
+              ),
+            )
+            .where((e) => e.eventId.isNotEmpty)
+            .toList(growable: false),
+    lastNotificationStatus: FollowNotificationDeliveryStatus.fromName(
+      json['lastNotificationStatus'] as String?,
+    ),
     notificationsEnabled: json['notificationsEnabled'] as bool? ?? false,
     tocPendingVerification: json['tocPendingVerification'] as bool? ?? false,
   );
@@ -568,6 +655,7 @@ class MangaChapterDiffEngine {
     DateTime? now,
     TocCompleteness completeness = TocCompleteness.unknown,
     bool hasMorePages = false,
+    bool deferNotifiedRecord = false,
   }) {
     final clock = now ?? DateTime.now();
     // Deduplicate incoming chapters by identity (sourceChapterId -> normalized URL).
@@ -884,26 +972,40 @@ class MangaChapterDiffEngine {
     }
 
     // Build deduplicated notification events ONLY for genuinely new chapters
-    // when user opted in to notifications.
+    // when user opted in to notifications. When [deferNotifiedRecord] is true
+    // (M02 delivery-confirmed mode), event IDs are held in pendingNotifications
+    // and only added to notifiedEventIds AFTER delivery succeeds!
     final alreadyNotified = existing.notifiedEventIds.toSet();
+    final alreadyPending = existing.pendingNotifications
+        .map((e) => e.eventId)
+        .toSet();
     final pendingAlerts = <FollowNotificationEvent>[];
     final nextNotified = List<String>.from(existing.notifiedEventIds);
+    final nextPending = List<FollowNotificationEvent>.from(
+      existing.pendingNotifications,
+    );
     if (existing.notificationsEnabled) {
       for (final cid in newIds) {
         final eventId = '${existing.bookId}:$cid';
-        if (alreadyNotified.add(eventId)) {
+        if (!alreadyNotified.contains(eventId) &&
+            !alreadyPending.contains(eventId)) {
           final ch = normalizedActive.firstWhere((c) => c.internalId == cid);
-          pendingAlerts.add(
-            FollowNotificationEvent(
-              eventId: eventId,
-              bookId: existing.bookId,
-              bookTitle: existing.bookTitle,
-              chapterInternalId: cid,
-              chapterTitle: ch.title,
-              createdAt: clock,
-            ),
+          final ev = FollowNotificationEvent(
+            eventId: eventId,
+            bookId: existing.bookId,
+            bookTitle: existing.bookTitle,
+            chapterInternalId: cid,
+            chapterTitle: ch.title,
+            createdAt: clock,
           );
-          nextNotified.add(eventId);
+          pendingAlerts.add(ev);
+          if (deferNotifiedRecord) {
+            alreadyPending.add(eventId);
+            nextPending.add(ev);
+          } else {
+            alreadyNotified.add(eventId);
+            nextNotified.add(eventId);
+          }
         }
       }
       if (nextNotified.length > maxNotifiedEvents) {
@@ -926,6 +1028,10 @@ class MangaChapterDiffEngine {
       newChapterIds: newIds,
       ambiguousMatches: ambiguities,
       notifiedEventIds: nextNotified,
+      pendingNotifications: nextPending,
+      lastNotificationStatus: deferNotifiedRecord && nextPending.isNotEmpty
+          ? FollowNotificationDeliveryStatus.pending
+          : existing.lastNotificationStatus,
       tocPendingVerification: false,
     );
 
@@ -1103,6 +1209,10 @@ class MangaFollowRefreshSummary {
   final List<FollowNotificationEvent> notifications;
 }
 
+typedef FollowNotificationDeliverer = Future<bool> Function(
+  List<FollowNotificationEvent> events,
+);
+
 /// Manages manga following, background chapter refresh with per-source backoff,
 /// out-of-order generation guards, read states, and notification deduplication.
 class MangaFollowService {
@@ -1114,6 +1224,8 @@ class MangaFollowService {
     SourceRequestScheduler? scheduler,
     DateTime Function()? clock,
     this.onNotificationsEmitted,
+    this.notificationDeliverer,
+    this.notificationPermissionProvider,
   }) : _scheduler = scheduler ?? SourceRequestScheduler(),
        _clock = clock ?? DateTime.now;
 
@@ -1125,6 +1237,11 @@ class MangaFollowService {
   final DateTime Function() _clock;
   final void Function(List<FollowNotificationEvent> events)?
   onNotificationsEmitted;
+  final FollowNotificationDeliverer? notificationDeliverer;
+  final FollowNotificationPermission Function()? notificationPermissionProvider;
+
+  bool get _usesConfirmedDelivery =>
+      notificationDeliverer != null || notificationPermissionProvider != null;
 
   final Map<String, int> _refreshGeneration = <String, int>{};
   final Map<String, DateTime> _sourceBackoffUntil = <String, DateTime>{};
@@ -1273,6 +1390,7 @@ class MangaFollowService {
         now: _clock(),
         completeness: fetched.completeness,
         hasMorePages: fetched.hasMorePages,
+        deferNotifiedRecord: _usesConfirmedDelivery,
       );
       if (diff.suspiciousTruncation) {
         final persisted = await _persistIfCurrent(bookId, gen, diff.record);
@@ -1302,6 +1420,18 @@ class MangaFollowService {
           record: latest,
           succeeded: false,
           staleDiscarded: true,
+        );
+      }
+
+      if (_usesConfirmedDelivery) {
+        final delivered = await _deliverPendingForBook(bookId);
+        final latest =
+            (await followStore.load()).records[bookId] ?? diff.record;
+        return MangaFollowRefreshResult(
+          record: latest,
+          succeeded: true,
+          newChapterCount: diff.newChapterIds.length,
+          notifications: delivered,
         );
       }
       if (diff.pendingNotifications.isNotEmpty) {
@@ -1433,6 +1563,189 @@ class MangaFollowService {
           ..[bookId] = next;
         await followStore.save(MangaFollowSnapshot(records: updated));
       });
+
+  /// Resolves a live [MangaChapter] against the followed book's tracked chapters
+  /// and applies [nextState] (`reading` / `read` / `unread`, M02).
+  Future<bool> markChapterStateByChapter(
+    String bookId,
+    MangaChapter chapter,
+    ChapterReadState nextState, {
+    bool allowDowngradeFromRead = true,
+  }) => store.serial(() async {
+    final snap = await followStore.load();
+    final rec = snap.records[bookId];
+    if (rec == null || rec.chapters.isEmpty) return false;
+    final matched = _findTrackedChapter(rec, chapter);
+    if (matched == null) return false;
+    final next = rec.setChapterReadState(
+      matched.internalId,
+      nextState,
+      allowDowngradeFromRead: allowDowngradeFromRead,
+    );
+    if (identical(next, rec)) return false;
+    final updated = Map<String, MangaFollowRecord>.from(snap.records)
+      ..[bookId] = next;
+    await followStore.save(MangaFollowSnapshot(records: updated));
+    return true;
+  });
+
+  TrackedChapter? _findTrackedChapter(
+    MangaFollowRecord rec,
+    MangaChapter chapter,
+  ) {
+    final sid = chapter.id?.trim() ?? '';
+    if (sid.isNotEmpty) {
+      for (final tc in rec.chapters) {
+        if (tc.internalId == sid || tc.sourceChapterId == sid) return tc;
+      }
+    }
+    final rawKey = chapter.url.trim().isNotEmpty
+        ? TrackedChapter.computeKey(chapter.url.trim())
+        : '';
+    final canonUrl = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+    final canonKey = canonUrl.isNotEmpty
+        ? TrackedChapter.computeKey(canonUrl)
+        : '';
+    for (final tc in rec.chapters) {
+      if ((rawKey.isNotEmpty && tc.matchesChapterKey(rawKey)) ||
+          (canonKey.isNotEmpty && tc.matchesChapterKey(canonKey))) {
+        return tc;
+      }
+    }
+    final title = chapter.title.trim();
+    if (title.isNotEmpty) {
+      final matches = rec.chapters
+          .where((tc) => tc.title.trim() == title)
+          .toList(growable: false);
+      if (matches.length == 1) return matches.single;
+    }
+    return null;
+  }
+
+  /// Retries delivering queued pending notifications for [bookId] (or all
+  /// followed books when [bookId] is null) once permission is granted (M02).
+  Future<List<FollowNotificationEvent>> retryPendingNotifications({
+    String? bookId,
+  }) async {
+    final snap = await followStore.load();
+    final bookIds = bookId != null
+        ? <String>[bookId]
+        : snap.records.values
+              .where((r) => r.following && r.pendingNotifications.isNotEmpty)
+              .map((r) => r.bookId)
+              .toList(growable: false);
+    final delivered = <FollowNotificationEvent>[];
+    for (final bid in bookIds) {
+      delivered.addAll(await _deliverPendingForBook(bid));
+    }
+    return delivered;
+  }
+
+  Future<List<FollowNotificationEvent>> _deliverPendingForBook(
+    String bookId,
+  ) async {
+    final snap = await followStore.load();
+    final rec = snap.records[bookId];
+    if (rec == null ||
+        !rec.notificationsEnabled ||
+        rec.pendingNotifications.isEmpty) {
+      return const [];
+    }
+
+    final alreadyNotified = rec.notifiedEventIds.toSet();
+    final toDeliver = rec.pendingNotifications
+        .where((e) => !alreadyNotified.contains(e.eventId))
+        .toList(growable: false);
+    if (toDeliver.isEmpty) {
+      await store.serial(() async {
+        final cur = await followStore.load();
+        final curRec = cur.records[bookId];
+        if (curRec == null) return;
+        final updated = Map<String, MangaFollowRecord>.from(cur.records)
+          ..[bookId] = curRec.copyWith(pendingNotifications: const []);
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
+      return const [];
+    }
+
+    final permission =
+        notificationPermissionProvider?.call() ??
+        FollowNotificationPermission.granted;
+    if (permission != FollowNotificationPermission.granted) {
+      await store.serial(() async {
+        final cur = await followStore.load();
+        final curRec = cur.records[bookId];
+        if (curRec == null) return;
+        final updated = Map<String, MangaFollowRecord>.from(cur.records)
+          ..[bookId] = curRec.copyWith(
+            lastNotificationStatus:
+                permission == FollowNotificationPermission.denied
+                ? FollowNotificationDeliveryStatus.denied
+                : FollowNotificationDeliveryStatus.pending,
+          );
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
+      return const [];
+    }
+
+    var deliveredOk = false;
+    try {
+      if (notificationDeliverer != null) {
+        deliveredOk = await notificationDeliverer!(toDeliver);
+      } else {
+        onNotificationsEmitted?.call(toDeliver);
+        deliveredOk = true;
+      }
+    } catch (_) {
+      deliveredOk = false;
+    }
+
+    if (!deliveredOk) {
+      await store.serial(() async {
+        final cur = await followStore.load();
+        final curRec = cur.records[bookId];
+        if (curRec == null) return;
+        final updated = Map<String, MangaFollowRecord>.from(cur.records)
+          ..[bookId] = curRec.copyWith(
+            lastNotificationStatus: FollowNotificationDeliveryStatus.failed,
+          );
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
+      return const [];
+    }
+
+    if (notificationDeliverer != null) {
+      onNotificationsEmitted?.call(toDeliver);
+    }
+
+    final deliveredIds = toDeliver.map((e) => e.eventId).toSet();
+    await store.serial(() async {
+      final cur = await followStore.load();
+      final curRec = cur.records[bookId];
+      if (curRec == null) return;
+      final nextNotified = List<String>.from(curRec.notifiedEventIds);
+      for (final id in deliveredIds) {
+        if (!nextNotified.contains(id)) nextNotified.add(id);
+      }
+      if (nextNotified.length > MangaChapterDiffEngine.maxNotifiedEvents) {
+        nextNotified.removeRange(
+          0,
+          nextNotified.length - MangaChapterDiffEngine.maxNotifiedEvents,
+        );
+      }
+      final remainingPending = curRec.pendingNotifications
+          .where((e) => !deliveredIds.contains(e.eventId))
+          .toList(growable: false);
+      final updated = Map<String, MangaFollowRecord>.from(cur.records)
+        ..[bookId] = curRec.copyWith(
+          notifiedEventIds: nextNotified,
+          pendingNotifications: remainingPending,
+          lastNotificationStatus: FollowNotificationDeliveryStatus.delivered,
+        );
+      await followStore.save(MangaFollowSnapshot(records: updated));
+    });
+    return toDeliver;
+  }
 
   /// Resolves an ambiguous chapter match explicitly chosen by the user (M2-D).
   Future<void> resolveAmbiguity({

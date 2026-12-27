@@ -74,6 +74,9 @@ class _OnlineMangaReaderScreenState
   String? _chapterToast;
   Timer? _toastTimer;
   bool _boundaryJumpPending = false;
+  final Set<int> _visitedPagesInChapter = <int>{};
+  bool _suppressAutoReadOnJump = false;
+  bool _chapterMarkedReadInSession = false;
   late PageController _pageController;
   ComicLayoutMode? _layout;
   double _imageOffset = 0;
@@ -577,6 +580,11 @@ class _OnlineMangaReaderScreenState
         final safePage = desiredPage.clamp(0, offlineImages.length - 1).toInt();
         _layout = null;
         _imageOffset = fraction;
+        _visitedPagesInChapter
+          ..clear()
+          ..add(safePage);
+        _suppressAutoReadOnJump = false;
+        _chapterMarkedReadInSession = false;
         setState(() {
           _chapterIndex = safeIndex;
           _activeOfflineManifest = offlineManifest;
@@ -587,6 +595,11 @@ class _OnlineMangaReaderScreenState
           _error = null;
         });
         _saveProgress(safePage);
+        // M02: Opening a chapter marks `reading` (never downgrades `read`).
+        ref
+            .read(mangaFollowProvider.notifier)
+            .markChapterOpenedByChapter(widget.book.id, chapter)
+            .ignore();
         return;
       }
     }
@@ -648,6 +661,11 @@ class _OnlineMangaReaderScreenState
       final safePage = desiredPage.clamp(0, bundle.images.length - 1).toInt();
       _layout = null;
       _imageOffset = fraction;
+      _visitedPagesInChapter
+        ..clear()
+        ..add(safePage);
+      _suppressAutoReadOnJump = false;
+      _chapterMarkedReadInSession = false;
       setState(() {
         _images = bundle.images;
         _pageIndex = safePage;
@@ -655,6 +673,11 @@ class _OnlineMangaReaderScreenState
         _error = null;
       });
       _saveProgress(safePage);
+      // M02: Opening a chapter marks `reading` (never downgrades `read`).
+      ref
+          .read(mangaFollowProvider.notifier)
+          .markChapterOpenedByChapter(widget.book.id, chapter)
+          .ignore();
       _prefetchAround(safePage);
     } on RequestCancelledException {
       return;
@@ -772,15 +795,47 @@ class _OnlineMangaReaderScreenState
     );
   }
 
-  void _jumpToPage(int index, {required bool isDouble}) {
+  /// Records an organic page turn by the user (M02). Fast-forward slider jumps,
+  /// prefetching, chapter skipping, `startAtLastPage`, and offline downloads
+  /// NEVER mark a chapter as `read`.
+  void _recordOrganicPageProgress(int pageIndex, {required bool isDouble}) {
+    if (_images.isEmpty || _chapters.isEmpty) return;
+    if (_suppressAutoReadOnJump) {
+      _suppressAutoReadOnJump = false;
+      return;
+    }
+    _visitedPagesInChapter.add(pageIndex);
+    if (_chapterMarkedReadInSession) return;
+    final lastThreshold = isDouble
+        ? (_images.length - 2).clamp(0, _images.length - 1)
+        : (_images.length - 1);
+    final reachedEnd = pageIndex >= lastThreshold;
+    final organicallyRead =
+        _images.length <= 2 || _visitedPagesInChapter.length >= 2;
+    if (reachedEnd && organicallyRead) {
+      _chapterMarkedReadInSession = true;
+      final ch = _chapters[_chapterIndex.clamp(0, _chapters.length - 1)];
+      ref
+          .read(mangaFollowProvider.notifier)
+          .markChapterReadByChapter(widget.book.id, ch)
+          .ignore();
+    }
+  }
+
+  void _jumpToPage(int index, {required bool isDouble, bool isFastJump = true}) {
     if (_images.isEmpty) return;
     final clamped = index.clamp(0, _images.length - 1).toInt();
     _imageOffset = 0;
+    if (isFastJump) {
+      _suppressAutoReadOnJump = true;
+    }
     setState(() => _pageIndex = clamped);
     _saveProgress(clamped);
     if (_pageController.hasClients) {
       final targetSlot = isDouble ? clamped ~/ 2 : clamped;
       _pageController.jumpToPage(targetSlot);
+    } else if (!isFastJump) {
+      _recordOrganicPageProgress(clamped, isDouble: isDouble);
     }
   }
 
@@ -806,14 +861,39 @@ class _OnlineMangaReaderScreenState
             curve: LuminaMotion.emphasizedDecelerate,
           );
         } else {
-          _jumpToPage(_pageIndex + (isDouble ? 2 : 1), isDouble: isDouble);
+          _jumpToPage(
+            _pageIndex + (isDouble ? 2 : 1),
+            isDouble: isDouble,
+            isFastJump: false,
+          );
         }
       } else if (_chapterIndex < _chapters.length - 1) {
+        // User actively turned past the final page of this chapter -> mark read (M02).
+        if (!_chapterMarkedReadInSession && _chapters.isNotEmpty) {
+          _chapterMarkedReadInSession = true;
+          ref
+              .read(mangaFollowProvider.notifier)
+              .markChapterReadByChapter(
+                widget.book.id,
+                _chapters[_chapterIndex],
+              )
+              .ignore();
+        }
         HapticFeedback.mediumImpact();
         final nextChap = _chapters[_chapterIndex + 1];
         _showChapterToast('已切换下一章 · ${nextChap.title}');
         _loadChapter(_chapterIndex + 1);
       } else {
+        if (!_chapterMarkedReadInSession && _chapters.isNotEmpty) {
+          _chapterMarkedReadInSession = true;
+          ref
+              .read(mangaFollowProvider.notifier)
+              .markChapterReadByChapter(
+                widget.book.id,
+                _chapters[_chapterIndex],
+              )
+              .ignore();
+        }
         _showChapterToast('已经是最后一章');
       }
     } else if (direction < 0) {
@@ -915,6 +995,11 @@ class _OnlineMangaReaderScreenState
   void _openChapterList() {
     setState(() => _showChrome = false);
     bool reversed = false;
+    bool multiDownloadMode = false;
+    final selectedForDownload = <int>{};
+    final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
+    final canBatchDownload = !_usingOfflineChapters && !offlineOnly;
+
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -936,7 +1021,9 @@ class _OnlineMangaReaderScreenState
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              '章节目录（${_chapters.length}）',
+                              multiDownloadMode
+                                  ? '选择离线章节（已选 ${selectedForDownload.length}）'
+                                  : '章节目录（${_chapters.length}）',
                               style: Theme.of(ctx).textTheme.titleLarge
                                   ?.copyWith(fontWeight: FontWeight.w700),
                             ),
@@ -951,6 +1038,27 @@ class _OnlineMangaReaderScreenState
                           ],
                         ),
                       ),
+                      if (canBatchDownload) ...[
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          onPressed: () => setSheetState(() {
+                            multiDownloadMode = !multiDownloadMode;
+                            if (!multiDownloadMode) {
+                              selectedForDownload.clear();
+                            }
+                          }),
+                          icon: Icon(
+                            multiDownloadMode
+                                ? Icons.close_rounded
+                                : Icons.checklist_rounded,
+                            size: 16,
+                          ),
+                          label: Text(multiDownloadMode ? '取消多选' : '批量下载'),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
                       FilledButton.tonalIcon(
                         style: FilledButton.styleFrom(
                           visualDensity: VisualDensity.compact,
@@ -968,6 +1076,73 @@ class _OnlineMangaReaderScreenState
                     ],
                   ),
                 ),
+                if (multiDownloadMode)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Row(
+                      children: [
+                        TextButton(
+                          onPressed: () => setSheetState(() {
+                            if (selectedForDownload.length ==
+                                _chapters.length) {
+                              selectedForDownload.clear();
+                            } else {
+                              selectedForDownload
+                                ..clear()
+                                ..addAll(
+                                  List.generate(_chapters.length, (i) => i),
+                                );
+                            }
+                          }),
+                          child: Text(
+                            selectedForDownload.length == _chapters.length
+                                ? '清空全选'
+                                : '全选 (${_chapters.length})',
+                          ),
+                        ),
+                        const Spacer(),
+                        FilledButton.icon(
+                          onPressed: selectedForDownload.isEmpty
+                              ? null
+                              : () async {
+                                  final ordered = selectedForDownload.toList()
+                                    ..sort();
+                                  final targets = [
+                                    for (final idx in ordered)
+                                      (
+                                        chapter: _chapters[idx],
+                                        orderIndex: idx,
+                                      ),
+                                  ];
+                                  Navigator.pop(ctx);
+                                  final results = await ref
+                                      .read(offlineDownloadProvider.notifier)
+                                      .downloadChapters(
+                                        book: widget.book,
+                                        chapters: targets,
+                                        totalBookChapters: _chapters.length,
+                                      );
+                                  if (!mounted) return;
+                                  final ok = results
+                                      .where(
+                                        (t) =>
+                                            t.status ==
+                                            OfflineTaskStatus.completed,
+                                      )
+                                      .length;
+                                  _showChapterToast(
+                                    '批量离线完成：成功 $ok / ${targets.length} 章',
+                                  );
+                                },
+                          icon: const Icon(
+                            Icons.download_for_offline_rounded,
+                            size: 17,
+                          ),
+                          label: Text('下载选中 (${selectedForDownload.length})'),
+                        ),
+                      ],
+                    ),
+                  ),
                 const Divider(height: 1),
                 Expanded(
                   child: ListView.builder(
@@ -980,7 +1155,36 @@ class _OnlineMangaReaderScreenState
                       final index = reversed
                           ? (_chapters.length - 1 - viewIdx)
                           : viewIdx;
+                      final ch = _chapters[index];
                       final selected = index == _chapterIndex;
+                      final chKey = ReaderSession.key(
+                        ch.url.isEmpty ? ch.title : ch.url,
+                      );
+                      final isOfflineCached =
+                          _offlineByChapterKey.containsKey(chKey) ||
+                          (ch.id != null &&
+                              _offlineByChapterKey.containsKey(ch.id));
+                      if (multiDownloadMode) {
+                        return CheckboxListTile(
+                          dense: true,
+                          value: selectedForDownload.contains(index),
+                          onChanged: (v) => setSheetState(() {
+                            if (v == true) {
+                              selectedForDownload.add(index);
+                            } else {
+                              selectedForDownload.remove(index);
+                            }
+                          }),
+                          title: Text(
+                            ch.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: isOfflineCached
+                              ? const Text('已离线缓存')
+                              : null,
+                        );
+                      }
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
                         child: ListTile(
@@ -1006,7 +1210,7 @@ class _OnlineMangaReaderScreenState
                                       ),
                                 ),
                           title: Text(
-                            _chapters[index].title,
+                            ch.title,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -1018,6 +1222,13 @@ class _OnlineMangaReaderScreenState
                                   : sheetScheme.onSurface,
                             ),
                           ),
+                          trailing: isOfflineCached
+                              ? Icon(
+                                  Icons.offline_pin_rounded,
+                                  size: 16,
+                                  color: sheetScheme.primary,
+                                )
+                              : null,
                           onTap: () {
                             Navigator.pop(ctx);
                             _loadChapter(index);
@@ -1831,6 +2042,7 @@ class _OnlineMangaReaderScreenState
         _imageOffset = fraction;
         if (index != _pageIndex) setState(() => _pageIndex = index);
         _saveProgress(index);
+        _recordOrganicPageProgress(index, isDouble: false);
       },
       layout: layout,
       rtl: rtl,
@@ -1841,6 +2053,7 @@ class _OnlineMangaReaderScreenState
         _imageOffset = 0;
         setState(() => _pageIndex = index);
         _saveProgress(index);
+        _recordOrganicPageProgress(index, isDouble: isDouble);
         _prefetchAround(isDouble ? index + 1 : index);
       },
       imageBuilder: (index, fit) {

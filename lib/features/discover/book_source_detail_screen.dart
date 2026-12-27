@@ -13,6 +13,7 @@ import '../../core/sources/source_diagnostics.dart';
 import '../../core/sources/user_agent_resolver.dart';
 import '../settings/settings_provider.dart';
 import 'discover_providers.dart';
+import 'source_manager.dart';
 
 /// Per-source Material 3 Expressive configuration page (master toggle card,
 /// User-Agent, domain/URL, Basic Auth, Cookies management, rate-limit, open in browser).
@@ -640,32 +641,32 @@ class _BookSourceDetailScreenState
         title: Text(source.name),
         actions: [
           IconButton(
+            tooltip: '迁移 / 重绑书源',
+            onPressed: () async {
+              final rep = await showSourceRebindDialog(context, ref, source);
+              if (context.mounted &&
+                  rep != null &&
+                  !ref.read(bookSourcesProvider).any((s) => s.id == source.id)) {
+                Navigator.pop(context);
+              }
+            },
+            icon: const Icon(Icons.swap_horiz_rounded),
+          ),
+          IconButton(
             tooltip: '删除此书源',
             onPressed: () async {
-              final ok = await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: const Text('删除书源'),
-                  content: Text('确定要删除书源「${source.name}」吗？'),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(ctx, false),
-                      child: const Text('取消'),
-                    ),
-                    FilledButton(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Theme.of(ctx).colorScheme.error,
-                        foregroundColor: Theme.of(ctx).colorScheme.onError,
-                      ),
-                      onPressed: () => Navigator.pop(ctx, true),
-                      child: const Text('删除'),
-                    ),
-                  ],
-                ),
+              final outcome = await showSingleSourceDeleteDialog(
+                context,
+                ref,
+                source,
               );
-              if (context.mounted && ok == true) {
-                await notifier.removeSource(source.id);
-                if (context.mounted) Navigator.pop(context);
+              if (context.mounted &&
+                  (outcome == SingleSourceDeleteOutcome.deleted ||
+                      (outcome == SingleSourceDeleteOutcome.rebound &&
+                          !ref
+                              .read(bookSourcesProvider)
+                              .any((s) => s.id == source.id)))) {
+                Navigator.pop(context);
               }
             },
             icon: const Icon(Icons.delete_outline_rounded),
@@ -758,6 +759,32 @@ class _BookSourceDetailScreenState
                     ),
                     trailing: const Icon(Icons.chevron_right_rounded, size: 20),
                     onTap: () => _editParentGroup(source),
+                  ),
+                  ListTile(
+                    leading: Icon(
+                      Icons.swap_horiz_rounded,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    title: const Text('迁移 / 重绑书源'),
+                    subtitle: Text(
+                      '将该书源关联的作品、追更与预设无损迁移到新书源',
+                      style: TextStyle(color: scheme.onSurfaceVariant),
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded, size: 20),
+                    onTap: () async {
+                      final rep = await showSourceRebindDialog(
+                        context,
+                        ref,
+                        source,
+                      );
+                      if (context.mounted &&
+                          rep != null &&
+                          !ref
+                              .read(bookSourcesProvider)
+                              .any((s) => s.id == source.id)) {
+                        Navigator.pop(context);
+                      }
+                    },
                   ),
                   ListTile(
                     leading: Icon(

@@ -11,6 +11,226 @@ import 'discover_providers.dart';
 import 'source_transfer.dart';
 import 'source_editor.dart';
 
+enum SingleSourceDeleteOutcome { cancelled, disabled, rebound, deleted }
+
+String formatSourceImpactNotice(SourceImpactReport impact) {
+  final parts = <String>[];
+  if (impact.affectedBooks.isNotEmpty) {
+    parts.add('关联书架作品 ${impact.affectedBooks.length} 本');
+  }
+  if (impact.inGlobalSearchPreset) {
+    parts.add('已被全局搜索预设引用');
+  }
+  if (impact.affectedFollowCount > 0) {
+    parts.add('关联追更 ${impact.affectedFollowCount} 本');
+  }
+  if (impact.offlineChapterCount > 0) {
+    parts.add(
+      '离线章节 ${impact.offlineChapterCount} 章（${StorageUsageBreakdown.formatBytes(impact.offlineBytes)}）',
+    );
+  }
+  if (parts.isEmpty) {
+    return '\n\n影响范围：当前无关联书架作品、追更或离线章节。\n删除书源不会删除书架书目、书签、进度或离线成品。';
+  }
+  return '\n\n影响范围：${parts.join(' · ')}。\n删除书源不会删除书架书目、书签、进度或离线成品。';
+}
+
+/// Shared UI entry point for rebinding books/follows/presets/offline metadata
+/// from [fromSource] to another target source (M01). Cancelling performs 0 writes.
+Future<SourceRebindReport?> showSourceRebindDialog(
+  BuildContext context,
+  WidgetRef ref,
+  BookSource fromSource,
+) async {
+  final allSources = ref.read(bookSourcesProvider);
+  final candidates = allSources
+      .where((s) => s.id != fromSource.id)
+      .toList(growable: false);
+  if (candidates.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('暂无其他目标书源可供重绑，请先导入或新增目标书源')),
+    );
+    return null;
+  }
+  final impact = await ref
+      .read(bookSourcesProvider.notifier)
+      .computeDeleteImpact({fromSource.id});
+  if (!context.mounted) return null;
+
+  var selectedTargetId = candidates.first.id;
+  var rewriteDomain = true;
+  var removeOld = false;
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setModalState) => AlertDialog(
+        title: Text('迁移 / 重绑书源「${fromSource.name}」'),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '将关联的书架作品、全局搜索预设、追更与公开离线引用迁移到新书源（原阅读进度、书签和受限账号离线文件均安全保留）。${formatSourceImpactNotice(impact)}',
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: selectedTargetId,
+                  decoration: const InputDecoration(
+                    labelText: '目标书源',
+                    isDense: true,
+                  ),
+                  items: [
+                    for (final c in candidates)
+                      DropdownMenuItem(
+                        value: c.id,
+                        child: Text(
+                          '${c.name} (${c.displayDomain})',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setModalState(() => selectedTargetId = v);
+                  },
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('同时重写关联书目域名'),
+                  subtitle: const Text('原 URL 会记入别名表，便于旧书签与去重命中原书'),
+                  value: rewriteDomain,
+                  onChanged: (v) => setModalState(() => rewriteDomain = v),
+                ),
+                SwitchListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('迁移后删除旧书源'),
+                  value: removeOld,
+                  onChanged: (v) => setModalState(() => removeOld = v),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认重绑'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  if (confirmed != true || !context.mounted) return null;
+  final target = candidates.firstWhere((s) => s.id == selectedTargetId);
+  final report = await ref
+      .read(bookSourcesProvider.notifier)
+      .rebindSource(
+        fromSourceId: fromSource.id,
+        toSource: target,
+        rewriteBookUrlDomain: rewriteDomain,
+        removeOldSource: removeOld,
+      );
+  if (!context.mounted) return report;
+  if (report != null) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已将「${fromSource.name}」重绑至「${target.name}」：迁移书目 ${report.migratedBookCount} 本${report.presetUpdated ? ' · 全局搜索预设已同步' : ''}',
+        ),
+      ),
+    );
+  }
+  return report;
+}
+
+/// Unified single-source delete dialog showing full [SourceImpactReport] and
+/// offering Cancel / Disable / Rebind / Delete (preserving all user records, M01).
+Future<SingleSourceDeleteOutcome> showSingleSourceDeleteDialog(
+  BuildContext context,
+  WidgetRef ref,
+  BookSource source,
+) async {
+  final impact = await ref
+      .read(bookSourcesProvider.notifier)
+      .computeDeleteImpact({source.id});
+  if (!context.mounted) return SingleSourceDeleteOutcome.cancelled;
+  final hasOtherSources = ref
+      .read(bookSourcesProvider)
+      .any((s) => s.id != source.id);
+
+  final choice = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('删除或处理书源'),
+      content: Text(
+        '确定处理书源「${source.name}」吗？${formatSourceImpactNotice(impact)}',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, 'cancel'),
+          child: const Text('取消'),
+        ),
+        if (source.enabled)
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'disable'),
+            child: const Text('仅停用'),
+          ),
+        if (hasOtherSources)
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'rebind'),
+            child: const Text('迁移/重绑'),
+          ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(ctx).colorScheme.error,
+            foregroundColor: Theme.of(ctx).colorScheme.onError,
+          ),
+          onPressed: () => Navigator.pop(ctx, 'delete'),
+          child: const Text('删除（保留记录）'),
+        ),
+      ],
+    ),
+  );
+
+  if (!context.mounted || choice == null || choice == 'cancel') {
+    return SingleSourceDeleteOutcome.cancelled;
+  }
+  if (choice == 'disable') {
+    await ref.read(bookSourcesProvider.notifier).toggleEnabled(source.id, false);
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已停用书源「${source.name}」并停止关联请求')),
+      );
+    }
+    return SingleSourceDeleteOutcome.disabled;
+  }
+  if (choice == 'rebind') {
+    final rep = await showSourceRebindDialog(context, ref, source);
+    return rep != null
+        ? SingleSourceDeleteOutcome.rebound
+        : SingleSourceDeleteOutcome.cancelled;
+  }
+  await ref.read(bookSourcesProvider.notifier).removeSource(source.id);
+  if (context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已删除书源「${source.name}」（书架、进度、书签与离线成品均已保留）')),
+    );
+  }
+  return SingleSourceDeleteOutcome.deleted;
+}
+
 /// Parent-Source grouped manager with clean single-row controls, custom naming,
 /// batch multi-select deletion, direct Parent Source deletion, and batch import/export.
 class BookSourceManagerSheet extends ConsumerStatefulWidget {
@@ -112,25 +332,8 @@ class _BookSourceManagerSheetState
     }
   }
 
-  String _buildImpactNotice(SourceImpactReport impact) {
-    final parts = <String>[];
-    if (impact.affectedBooks.isNotEmpty) {
-      parts.add('关联书架作品 ${impact.affectedBooks.length} 本');
-    }
-    if (impact.inGlobalSearchPreset) {
-      parts.add('已被全局搜索预设引用');
-    }
-    if (impact.affectedFollowCount > 0) {
-      parts.add('关联追更 ${impact.affectedFollowCount} 本');
-    }
-    if (impact.offlineChapterCount > 0) {
-      parts.add(
-        '离线章节 ${impact.offlineChapterCount} 章（${StorageUsageBreakdown.formatBytes(impact.offlineBytes)}）',
-      );
-    }
-    if (parts.isEmpty) return '';
-    return '\n\n影响范围：${parts.join(' · ')}。\n删除书源不会删除书架书目、书签、进度或离线成品。';
-  }
+  String _buildImpactNotice(SourceImpactReport impact) =>
+      formatSourceImpactNotice(impact);
 
   Future<void> _confirmDeleteParentGroup(
     String groupName,
@@ -614,9 +817,37 @@ class _BookSourceManagerSheetState
                                                 onChanged: (v) => notifier
                                                     .toggleEnabled(s.id, v),
                                               ),
-                                              const Icon(
-                                                Icons.chevron_right_rounded,
-                                                size: 18,
+                                              PopupMenuButton<String>(
+                                                tooltip: '书源操作',
+                                                icon: const Icon(
+                                                  Icons.more_vert_rounded,
+                                                  size: 18,
+                                                ),
+                                                onSelected: (act) {
+                                                  if (act == 'rebind') {
+                                                    showSourceRebindDialog(
+                                                      context,
+                                                      ref,
+                                                      s,
+                                                    );
+                                                  } else if (act == 'delete') {
+                                                    showSingleSourceDeleteDialog(
+                                                      context,
+                                                      ref,
+                                                      s,
+                                                    );
+                                                  }
+                                                },
+                                                itemBuilder: (_) => const [
+                                                  PopupMenuItem(
+                                                    value: 'rebind',
+                                                    child: Text('迁移 / 重绑书源'),
+                                                  ),
+                                                  PopupMenuItem(
+                                                    value: 'delete',
+                                                    child: Text('删除此书源…'),
+                                                  ),
+                                                ],
                                               ),
                                             ],
                                           ),

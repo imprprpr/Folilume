@@ -510,6 +510,17 @@ class SourceImportPlan {
   int get invalidCount => countOf(SourceImportClassification.invalid);
 }
 
+/// Field-keep direction when updating or merging an incoming source into an
+/// existing local source (M01). Credential isolation (B01) is enforced
+/// identically under both policies.
+enum SourceMergeFieldPolicy {
+  preferIncoming('优先新包规则'),
+  preferLocal('优先保留本地规则');
+
+  const SourceMergeFieldPolicy(this.label);
+  final String label;
+}
+
 @immutable
 class SourceImportApplyResult {
   const SourceImportApplyResult({
@@ -857,6 +868,7 @@ class SourceImportPlanner {
     required SourceImportPlan plan,
     Map<int, SourceImportAction> overrides = const {},
     Map<int, String> conflictTargetIds = const {},
+    Map<int, SourceMergeFieldPolicy> fieldPolicies = const {},
     String? targetParentGroup,
     SourceIdentityMap aliasMap = const SourceIdentityMap(),
     bool clearCredentialsExplicitly = false,
@@ -956,10 +968,16 @@ class SourceImportPlanner {
           continue;
         }
         final local = list[slot];
+        final fieldPolicy =
+            fieldPolicies[item.index] ??
+            (action == SourceImportAction.merge
+                ? SourceMergeFieldPolicy.preferLocal
+                : SourceMergeFieldPolicy.preferIncoming);
         final merged = _mergeIntoLocal(
           local: local,
           incoming: incoming,
           clearCredentialsExplicitly: clearCredentialsExplicitly,
+          fieldPolicy: fieldPolicy,
         );
         if (incoming.id.trim().isNotEmpty && incoming.id.trim() != local.id) {
           nextAliases = nextAliases.withAlias(incoming.id.trim(), local.id);
@@ -992,11 +1010,17 @@ class SourceImportPlanner {
     required BookSource local,
     required BookSource incoming,
     required bool clearCredentialsExplicitly,
+    SourceMergeFieldPolicy fieldPolicy = SourceMergeFieldPolicy.preferIncoming,
   }) {
     String pickNonEmpty(String next, String fallback) =>
         next.trim().isNotEmpty ? next : fallback;
 
-    final updatedBaseUrl = pickNonEmpty(incoming.baseUrl, local.baseUrl);
+    String pickField(String incomingVal, String localVal) =>
+        fieldPolicy == SourceMergeFieldPolicy.preferLocal
+        ? pickNonEmpty(localVal, incomingVal)
+        : pickNonEmpty(incomingVal, localVal);
+
+    final updatedBaseUrl = pickField(incoming.baseUrl, local.baseUrl);
     // B01: Strictly enforce credential isolation across origin/scheme/port/account boundaries.
     final sameOrigin = SourceIdentity.hasSameOriginHost(
       local.baseUrl,
@@ -1026,46 +1050,51 @@ class SourceImportPlanner {
         incoming.id.trim(),
     }.toList(growable: false);
 
-    final updatedSearch = pickNonEmpty(
+    final updatedSearch = pickField(
       incoming.searchUrlTemplate,
       local.searchUrlTemplate,
     );
-    final updatedRule = pickNonEmpty(incoming.ruleJson, local.ruleJson);
+    final updatedRule = pickField(incoming.ruleJson, local.ruleJson);
+    final updatedType =
+        fieldPolicy == SourceMergeFieldPolicy.preferLocal
+        ? local.type
+        : incoming.type;
+    final updatedListPath = pickField(incoming.listPath, local.listPath);
+    final updatedTitleKey = pickField(incoming.titleKey, local.titleKey);
+    final updatedAuthorKey = pickField(incoming.authorKey, local.authorKey);
+    final updatedDownloadUrlKey = pickField(
+      incoming.downloadUrlKey,
+      local.downloadUrlKey,
+    );
 
     return local.copyWith(
-      name: pickNonEmpty(incoming.name, local.name),
-      description: pickNonEmpty(incoming.description, local.description),
-      type: incoming.type,
+      name: pickField(incoming.name, local.name),
+      description: pickField(incoming.description, local.description),
+      type: updatedType,
       baseUrl: updatedBaseUrl,
       searchUrlTemplate: updatedSearch,
-      parentGroup: pickNonEmpty(incoming.parentGroup, local.parentGroup),
-      listPath: pickNonEmpty(incoming.listPath, local.listPath),
-      titleKey: pickNonEmpty(incoming.titleKey, local.titleKey),
-      authorKey: pickNonEmpty(incoming.authorKey, local.authorKey),
-      coverKey: pickNonEmpty(incoming.coverKey, local.coverKey),
-      downloadUrlKey: pickNonEmpty(
-        incoming.downloadUrlKey,
-        local.downloadUrlKey,
-      ),
-      formatKey: pickNonEmpty(incoming.formatKey, local.formatKey),
-      userAgent: pickNonEmpty(incoming.userAgent, local.userAgent),
+      parentGroup: pickField(incoming.parentGroup, local.parentGroup),
+      listPath: updatedListPath,
+      titleKey: updatedTitleKey,
+      authorKey: updatedAuthorKey,
+      coverKey: pickField(incoming.coverKey, local.coverKey),
+      downloadUrlKey: updatedDownloadUrlKey,
+      formatKey: pickField(incoming.formatKey, local.formatKey),
+      userAgent: pickField(incoming.userAgent, local.userAgent),
       cookieHeader: nextCookie,
       authUsername: nextUser,
       authPassword: nextPass,
       ruleJson: updatedRule,
       legacyIds: mergedLegacy,
       matchKey: SourceIdentity.computeMatchKeyFor(
-        type: incoming.type,
+        type: updatedType,
         baseUrl: updatedBaseUrl,
         searchUrlTemplate: updatedSearch,
         ruleJson: updatedRule,
-        listPath: pickNonEmpty(incoming.listPath, local.listPath),
-        titleKey: pickNonEmpty(incoming.titleKey, local.titleKey),
-        authorKey: pickNonEmpty(incoming.authorKey, local.authorKey),
-        downloadUrlKey: pickNonEmpty(
-          incoming.downloadUrlKey,
-          local.downloadUrlKey,
-        ),
+        listPath: updatedListPath,
+        titleKey: updatedTitleKey,
+        authorKey: updatedAuthorKey,
+        downloadUrlKey: updatedDownloadUrlKey,
       ),
       configVersion: local.configVersion + 1,
     );
