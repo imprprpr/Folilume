@@ -33,17 +33,13 @@ class BookCoverArt extends ConsumerWidget {
     final scheme = Theme.of(context).colorScheme;
     final localCover = book.coverPath;
     final remoteCover = book.remoteCoverUrl;
-    final offlineOnly = ref.watch(
-      offlineDownloadProvider.select((s) => s.offlineModeOnly),
+    final blocksNetwork = ref.watch(
+      offlineDownloadProvider.select((s) => s.blocksNetwork),
     );
-    final offlineHydrated = ref.watch(
-      offlineDownloadProvider.select((s) => s.hydrated),
-    );
-    // H09: In explicit offline mode (or while persisted offlineModeOnly is still
-    // hydrating on cold start), NEVER issue remote cover image requests!
+    // H09: In explicit offline mode, while preference hydration is pending, or
+    // if preference read failed/timed out, NEVER issue remote cover requests!
     final needsRemote =
-        !offlineOnly &&
-        offlineHydrated &&
+        !blocksNetwork &&
         (localCover == null || localCover.isEmpty) &&
         remoteCover != null &&
         remoteCover.trim().isNotEmpty;

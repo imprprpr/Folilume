@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -11,6 +13,15 @@ import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
 import 'manga_follow_provider.dart';
 
+/// Timeout bound for reading the persisted explicit offline preference (H09).
+/// Overridable in tests so timeout fail-closed behavior runs deterministically.
+final offlinePrefReadTimeoutProvider = Provider<Duration>(
+  (ref) => const Duration(seconds: 5),
+);
+
+/// Loading status of the independent offline-mode preference (H09).
+enum OfflineModePrefStatus { loading, loaded, failed }
+
 final offlineDownloadManagerProvider = Provider<OfflineDownloadManager>((ref) {
   final store = ref.read(libraryStoreProvider);
   final mgr = OfflineDownloadManager(
@@ -18,6 +29,8 @@ final offlineDownloadManagerProvider = Provider<OfflineDownloadManager>((ref) {
     scheduler: ref.read(sourceRequestSchedulerProvider),
     cookieStore: ref.read(sourceCookieStoreProvider),
     globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+    ensureNetworkAllowed: () =>
+        ref.read(offlineDownloadProvider.notifier).ensureNetworkAllowed(),
     // H08: Production disk-free space budget probe wired directly into manager!
     availableSpaceProvider: () async {
       if (!store.usesSeparatedProgress) return null;
@@ -33,6 +46,11 @@ final offlineDownloadManagerProvider = Provider<OfflineDownloadManager>((ref) {
       );
     },
     pageListResolver: (task, token) async {
+      if (!await ref
+          .read(offlineDownloadProvider.notifier)
+          .ensureNetworkAllowed()) {
+        throw OfflineModeBlockedException();
+      }
       final list = ref.read(bookSourcesProvider);
       final source = list.cast<BookSource?>().firstWhere(
         (s) =>
@@ -83,13 +101,22 @@ class OfflineDownloadState {
     this.tasks = const <String, OfflineDownloadTask>{},
     this.manifests = const <String, OfflineChapterManifest>{},
     this.offlineModeOnly = false,
+    this.offlineModePrefStatus = OfflineModePrefStatus.loading,
     this.hydrated = false,
   });
 
   final Map<String, OfflineDownloadTask> tasks;
   final Map<String, OfflineChapterManifest> manifests;
   final bool offlineModeOnly;
+  final OfflineModePrefStatus offlineModePrefStatus;
   final bool hydrated;
+
+  /// Fail-closed network gate (H09): blocks ALL outbound requests whenever
+  /// explicit offline mode is true, preference hydration is still pending,
+  /// or preference loading failed/timed out!
+  bool get blocksNetwork =>
+      offlineModeOnly ||
+      offlineModePrefStatus != OfflineModePrefStatus.loaded;
 
   int get completedChapterCount => manifests.values
       .where(
@@ -106,17 +133,22 @@ class OfflineDownloadState {
     Map<String, OfflineDownloadTask>? tasks,
     Map<String, OfflineChapterManifest>? manifests,
     bool? offlineModeOnly,
+    OfflineModePrefStatus? offlineModePrefStatus,
     bool? hydrated,
   }) => OfflineDownloadState(
     tasks: tasks ?? this.tasks,
     manifests: manifests ?? this.manifests,
     offlineModeOnly: offlineModeOnly ?? this.offlineModeOnly,
+    offlineModePrefStatus:
+        offlineModePrefStatus ?? this.offlineModePrefStatus,
     hydrated: hydrated ?? this.hydrated,
   );
 }
 
 class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
+  late final Future<void> prefReady;
   late final Future<void> ready;
+  bool _userExplicitlyToggledOffline = false;
 
   @override
   OfflineDownloadState build() {
@@ -130,38 +162,85 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
 
     mgr.addTaskListener(onLiveTask);
     ref.onDispose(() => mgr.removeTaskListener(onLiveTask));
+    prefReady = _loadOfflinePref();
     ready = _hydrate(recover: true);
     return const OfflineDownloadState();
   }
 
-  Future<void> _hydrate({bool recover = false}) async {
-    final mgr = ref.read(offlineDownloadManagerProvider);
+  /// Loads explicit offline-mode preference independently BEFORE touching
+  /// queue or manifest indexes. Fails closed (blocks network) on timeout/error
+  /// and never lets index corruption flip saved `true` to `false` (H09).
+  Future<void> _loadOfflinePref() async {
     final store = ref.read(libraryStoreProvider);
+    final timeout = ref.read(offlinePrefReadTimeoutProvider);
     try {
-      final persistedOfflineMode = await store.loadOfflineModeOnly();
-      if (!store.usesSeparatedProgress) {
-        if (!ref.mounted) return;
-        state = state.copyWith(
-          offlineModeOnly: persistedOfflineMode,
-          hydrated: true,
-        );
-        return;
-      }
-      if (recover) {
-        await mgr.recoverOnStartup();
-      }
-      final q = await mgr.queueStore.load();
-      final m = await mgr.manifestStore.load();
-      if (!ref.mounted) return;
+      final persisted = await store
+          .loadOfflineModeOnly(throwOnError: true)
+          .timeout(timeout);
+      if (!ref.mounted || _userExplicitlyToggledOffline) return;
       state = state.copyWith(
-        tasks: q.tasks,
-        manifests: m.manifests,
-        offlineModeOnly: persistedOfflineMode,
-        hydrated: true,
+        offlineModeOnly: persisted,
+        offlineModePrefStatus: OfflineModePrefStatus.loaded,
       );
     } catch (_) {
-      if (ref.mounted) state = state.copyWith(hydrated: true);
+      if (!ref.mounted || _userExplicitlyToggledOffline) return;
+      // Fail closed: keep network blocked on preference timeout/read failure!
+      state = state.copyWith(
+        offlineModeOnly: true,
+        offlineModePrefStatus: OfflineModePrefStatus.failed,
+      );
     }
+  }
+
+  /// Waits for independent offline preference hydration and returns true ONLY
+  /// when preference loaded cleanly as `offlineModeOnly == false` (H09).
+  Future<bool> ensureNetworkAllowed() async {
+    await prefReady;
+    if (!ref.mounted) return false;
+    return !state.blocksNetwork;
+  }
+
+  Future<void> _hydrate({bool recover = false}) async {
+    await prefReady;
+    if (!ref.mounted) return;
+    final mgr = ref.read(offlineDownloadManagerProvider);
+    final store = ref.read(libraryStoreProvider);
+    if (!store.usesSeparatedProgress) {
+      if (!ref.mounted) return;
+      state = state.copyWith(hydrated: true);
+      return;
+    }
+
+    if (recover) {
+      try {
+        await mgr.recoverOnStartup();
+      } catch (_) {
+        // Queue or manifest corruption MUST NOT clear offlineModeOnly or
+        // prevent loading the other healthy index (H09).
+      }
+      if (!ref.mounted) return;
+    }
+
+    var nextTasks = state.tasks;
+    var nextManifests = state.manifests;
+    try {
+      final q = await mgr.queueStore.load();
+      if (!ref.mounted) return;
+      nextTasks = q.tasks;
+    } catch (_) {}
+    if (!ref.mounted) return;
+    try {
+      final m = await mgr.manifestStore.load();
+      if (!ref.mounted) return;
+      nextManifests = m.manifests;
+    } catch (_) {}
+
+    if (!ref.mounted) return;
+    state = state.copyWith(
+      tasks: nextTasks,
+      manifests: nextManifests,
+      hydrated: true,
+    );
   }
 
   Future<void> reload() => _hydrate();
@@ -169,7 +248,12 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
   /// Persists explicit offline-only mode to disk so cold starts honor zero-network
   /// guarantees immediately (H09).
   Future<void> setOfflineModeOnly(bool enabled) async {
-    state = state.copyWith(offlineModeOnly: enabled, hydrated: true);
+    _userExplicitlyToggledOffline = true;
+    state = state.copyWith(
+      offlineModeOnly: enabled,
+      offlineModePrefStatus: OfflineModePrefStatus.loaded,
+      hydrated: true,
+    );
     await ref.read(libraryStoreProvider).saveOfflineModeOnly(enabled);
   }
 
@@ -192,6 +276,29 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
       followRecord: followRecord,
       explicitChapterId: chapterId,
     );
+    if (!await ensureNetworkAllowed()) {
+      return OfflineDownloadTask(
+        taskKey: OfflineDownloadTask.computeTaskKey(
+          bookId: book.id,
+          sourceId: book.sourceId ?? '',
+          chapterId: cid,
+          contentVersion: contentVersion,
+        ),
+        bookId: book.id,
+        bookTitle: book.title,
+        sourceId: book.sourceId ?? '',
+        chapterId: cid,
+        chapterTitle: chapter.title,
+        chapterUrl: chapter.url,
+        chapterKey: chapterKey ?? '',
+        contentVersion: contentVersion,
+        orderIndex: orderIndex,
+        totalBookChapters: totalBookChapters,
+        status: OfflineTaskStatus.waitingNetwork,
+        lastError: '当前处于离线模式，已禁止发起离线下载',
+        updatedAt: DateTime.now(),
+      );
+    }
     final task = await mgr.enqueueChapter(
       bookId: book.id,
       bookTitle: book.title,
@@ -213,7 +320,7 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
   }
 
   /// Enqueues and downloads multiple selected chapters sequentially while
-  /// emitting live per-page progress updates to listeners (M03).
+  /// emitting live per-page progress updates to listeners (M03, H09).
   Future<List<OfflineDownloadTask>> downloadChapters({
     required BookItem book,
     required List<({MangaChapter chapter, int orderIndex})> chapters,
@@ -221,6 +328,7 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     OfflineAccessPolicy? accessPolicy,
   }) async {
     if (chapters.isEmpty) return const [];
+    if (!await ensureNetworkAllowed()) return const [];
     final mgr = ref.read(offlineDownloadManagerProvider);
     final followRecord = ref.read(mangaFollowProvider).records[book.id];
     final queuedKeys = <String>[];
@@ -246,6 +354,7 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     await _hydrate();
     final results = <OfflineDownloadTask>[];
     for (final key in queuedKeys) {
+      if (!await ensureNetworkAllowed()) break;
       final current = state.tasks[key];
       if (current != null &&
           (current.status == OfflineTaskStatus.pausedByUser ||
@@ -260,9 +369,19 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     return results;
   }
 
-  /// Retries a single failed / waiting task and returns the updated task (M03).
+  /// Retries a single failed / waiting task and returns the updated task (M03, H09).
   Future<OfflineDownloadTask> retryFailedTask(String taskKey) async {
     final mgr = ref.read(offlineDownloadManagerProvider);
+    if (!await ensureNetworkAllowed()) {
+      final existing = state.tasks[taskKey] ?? (await mgr.queueStore.load()).tasks[taskKey];
+      if (existing != null) {
+        return existing.copyWith(
+          lastError: '当前处于离线模式，已禁止重试网络下载',
+          updatedAt: DateTime.now(),
+        );
+      }
+      throw OfflineModeBlockedException('当前处于离线模式，已禁止重试网络下载');
+    }
     await mgr.resumeTask(taskKey);
     await _hydrate();
     final done = await mgr.runTask(taskKey);
@@ -281,29 +400,53 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     return rep;
   }
 
-  /// Repairs only missing/corrupted pages of a downloaded chapter (H05).
-  /// Strictly blocked when explicit offline mode is active (0 network requests!).
+  /// Repairs only missing/corrupted pages of a downloaded chapter (H05, H06, H09).
+  /// Strictly blocked when explicit offline mode is active or authorization fails
+  /// (0 parser calls, 0 HTTP requests!).
   Future<OfflineRepairReport> repairChapter({
     required String bookId,
     required String chapterId,
+    String? authScopeKey,
   }) async {
-    await ready;
-    if (state.offlineModeOnly) {
-      throw StateError('当前处于离线模式，已禁止发起修复请求');
+    if (!await ensureNetworkAllowed()) {
+      throw OfflineModeBlockedException('当前处于离线模式，已禁止发起修复请求');
     }
     final report = await ref
         .read(offlineDownloadManagerProvider)
-        .repairChapter(bookId: bookId, chapterId: chapterId);
+        .repairChapter(
+          bookId: bookId,
+          chapterId: chapterId,
+          authScopeKey: authScopeKey,
+        );
     await _hydrate();
     return report;
   }
 
-  /// Resumes only queued tasks allowed to run (never user-paused or frozen, H08).
+  /// Confirms legacy manifest authorization explicitly (H06).
+  Future<OfflineChapterManifest> confirmLegacyManifestAccess({
+    required String bookId,
+    required String chapterId,
+    required bool confirmPublic,
+  }) async {
+    final updated = await ref
+        .read(offlineDownloadManagerProvider)
+        .confirmLegacyManifestAccess(
+          bookId: bookId,
+          chapterId: chapterId,
+          confirmPublic: confirmPublic,
+        );
+    await _hydrate();
+    return updated;
+  }
+
+  /// Resumes only queued tasks allowed to run (never user-paused or frozen, H08, H09).
   Future<List<OfflineDownloadTask>> resumePendingQueue() async {
+    if (!await ensureNetworkAllowed()) return const [];
     await ready;
+    if (state.blocksNetwork) return const [];
     final res = await ref
         .read(offlineDownloadManagerProvider)
-        .runPendingQueue(offlineModeOnly: state.offlineModeOnly);
+        .runPendingQueue(offlineModeOnly: state.blocksNetwork);
     await _hydrate();
     return res;
   }
@@ -314,6 +457,9 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
   }
 
   Future<void> resume(String taskKey) async {
+    if (!await ensureNetworkAllowed()) {
+      throw OfflineModeBlockedException('当前处于离线模式，已禁止继续网络下载');
+    }
     final mgr = ref.read(offlineDownloadManagerProvider);
     await mgr.resumeTask(taskKey);
     await _hydrate();
@@ -500,22 +646,31 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                       IconButton(
                                         tooltip: '重试失败项',
                                         onPressed: () async {
-                                          final done = await notifier
-                                              .retryFailedTask(t.taskKey);
-                                          if (!context.mounted) return;
-                                          ScaffoldMessenger.of(
-                                            context,
-                                          ).showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                done.status ==
-                                                        OfflineTaskStatus
-                                                            .completed
-                                                    ? '《${done.chapterTitle}》重试下载完成'
-                                                    : '重试状态：${done.status.label}${done.lastError != null ? ' · ${done.lastError}' : ''}',
+                                          try {
+                                            final done = await notifier
+                                                .retryFailedTask(t.taskKey);
+                                            if (!context.mounted) return;
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  done.status ==
+                                                          OfflineTaskStatus
+                                                              .completed
+                                                      ? '《${done.chapterTitle}》重试下载完成'
+                                                      : '重试状态：${done.status.label}${done.lastError != null ? ' · ${done.lastError}' : ''}',
+                                                ),
                                               ),
-                                            ),
-                                          );
+                                            );
+                                          } catch (e) {
+                                            if (!context.mounted) return;
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(content: Text('$e')),
+                                            );
+                                          }
                                         },
                                         icon: const Icon(
                                           Icons.replay_rounded,
@@ -526,8 +681,18 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                         OfflineTaskStatus.completed)
                                       IconButton(
                                         tooltip: '继续',
-                                        onPressed: () =>
-                                            notifier.resume(t.taskKey),
+                                        onPressed: () async {
+                                          try {
+                                            await notifier.resume(t.taskKey);
+                                          } catch (e) {
+                                            if (!context.mounted) return;
+                                            ScaffoldMessenger.of(
+                                              context,
+                                            ).showSnackBar(
+                                              SnackBar(content: Text('$e')),
+                                            );
+                                          }
+                                        },
                                         icon: const Icon(
                                           Icons.play_arrow_rounded,
                                           size: 19,
@@ -612,70 +777,108 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                               },
                             ),
                             for (final m in entry.value)
-                              Card(
-                                child: ListTile(
-                                  title: Text(
-                                    m.chapterTitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  subtitle: Text(
-                                    m.completed &&
-                                            m.integrityState ==
-                                                OfflineIntegrityState.complete
-                                        ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
-                                        : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）',
-                                  ),
-                                  onTap: byId[m.bookId] == null ||
-                                          (onOpenChapter == null &&
-                                              onOpenBook == null)
-                                      ? null
-                                      : () {
-                                          Navigator.pop(ctx);
-                                          final book = byId[m.bookId]!;
-                                          if (onOpenChapter != null) {
-                                            onOpenChapter!(
-                                              book,
-                                              chapterId: m.chapterId,
-                                              chapterKey: m.chapterKey,
-                                            );
-                                          } else {
-                                            onOpenBook!(book);
-                                          }
-                                        },
-                                  trailing: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (!m.completed &&
-                                          !dlState.offlineModeOnly)
-                                        IconButton(
-                                          tooltip: '修复损坏页',
-                                          onPressed: () async {
-                                            await notifier.repairChapter(
-                                              bookId: m.bookId,
-                                              chapterId: m.chapterId,
-                                            );
-                                          },
-                                          icon: const Icon(
-                                            Icons.build_circle_outlined,
-                                            size: 19,
-                                          ),
-                                        ),
-                                      IconButton(
-                                        tooltip: '删除此章离线文件',
-                                        onPressed: () => notifier.deleteChapter(
-                                          m.bookId,
-                                          m.chapterId,
-                                        ),
-                                        icon: Icon(
-                                          Icons.delete_outline_rounded,
-                                          size: 19,
-                                          color: scheme.error,
-                                        ),
+                              Builder(
+                                builder: (ctx) {
+                                  final access = ref
+                                      .read(offlineReaderResolverProvider)
+                                      .checkReadAccess(m);
+                                  return Card(
+                                    child: ListTile(
+                                      title: Text(
+                                        m.chapterTitle,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
                                       ),
-                                    ],
-                                  ),
-                                ),
+                                      subtitle: Text(
+                                        !access.isAllowed
+                                            ? '${m.totalPages} 页 · ${access.reason}'
+                                            : (m.completed &&
+                                                    m.integrityState ==
+                                                        OfflineIntegrityState
+                                                            .complete
+                                                ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
+                                                : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）'),
+                                      ),
+                                      onTap: byId[m.bookId] == null ||
+                                              (onOpenChapter == null &&
+                                                  onOpenBook == null)
+                                          ? null
+                                          : () {
+                                              Navigator.pop(ctx);
+                                              final book = byId[m.bookId]!;
+                                              if (onOpenChapter != null) {
+                                                onOpenChapter!(
+                                                  book,
+                                                  chapterId: m.chapterId,
+                                                  chapterKey: m.chapterKey,
+                                                );
+                                              } else {
+                                                onOpenBook!(book);
+                                              }
+                                            },
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (!m.completed &&
+                                              !dlState.blocksNetwork)
+                                            IconButton(
+                                              tooltip: '修复损坏页',
+                                              onPressed: () async {
+                                                try {
+                                                  final rep = await notifier
+                                                      .repairChapter(
+                                                        bookId: m.bookId,
+                                                        chapterId: m.chapterId,
+                                                        authScopeKey:
+                                                            m.authScopeKey,
+                                                      );
+                                                  if (!context.mounted) return;
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    SnackBar(
+                                                      content: Text(
+                                                        rep.repairedPages
+                                                                .isNotEmpty
+                                                            ? '已修复 ${rep.repairedPages.length} 页'
+                                                            : '修复未完成：${rep.failedPages.values.join('；')}',
+                                                      ),
+                                                    ),
+                                                  );
+                                                } catch (e) {
+                                                  if (!context.mounted) return;
+                                                  ScaffoldMessenger.of(
+                                                    context,
+                                                  ).showSnackBar(
+                                                    SnackBar(
+                                                      content: Text('$e'),
+                                                    ),
+                                                  );
+                                                }
+                                              },
+                                              icon: const Icon(
+                                                Icons.build_circle_outlined,
+                                                size: 19,
+                                              ),
+                                            ),
+                                          IconButton(
+                                            tooltip: '删除此章离线文件',
+                                            onPressed: () =>
+                                                notifier.deleteChapter(
+                                                  m.bookId,
+                                                  m.chapterId,
+                                                ),
+                                            icon: Icon(
+                                              Icons.delete_outline_rounded,
+                                              size: 19,
+                                              color: scheme.error,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
                               ),
                           ],
                         ],

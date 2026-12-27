@@ -434,15 +434,18 @@ class LibraryStore {
   );
 
   /// Persisted explicit offline-only mode flag (H09).
-  Future<bool> loadOfflineModeOnly() => serial(() async {
-    try {
-      final prefs = await _preferences();
-      return prefs.getBool(_offlineModeOnlyKey) ?? false;
-    } catch (_) {
-      if (RestoreJournal.active) rethrow;
-      return false;
-    }
-  });
+  /// When [throwOnError] is true, preference-read failures propagate so callers
+  /// fail closed (blocks network) instead of silently flipping `true` to `false`.
+  Future<bool> loadOfflineModeOnly({bool throwOnError = false}) =>
+      serial(() async {
+        try {
+          final prefs = await _preferences();
+          return prefs.getBool(_offlineModeOnlyKey) ?? false;
+        } catch (_) {
+          if (throwOnError || RestoreJournal.active) rethrow;
+          return false;
+        }
+      });
 
   Future<void> saveOfflineModeOnly(bool enabled) => serial(() async {
     try {

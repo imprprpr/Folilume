@@ -83,6 +83,12 @@ class SourceCookieStore {
   final DateTime Function() _clock;
   final Map<String, List<StoredCookie>> _runtimeBySource =
       <String, List<StoredCookie>>{};
+  final Map<String, int> _sessionEpochBySource = <String, int>{};
+
+  /// Monotonically increasing epoch per source incremented on [clearSession]
+  /// so late-arriving HTTP responses from an older account/session cannot
+  /// write stale cookies back into the new session (B01).
+  int sessionEpoch(String sourceId) => _sessionEpochBySource[sourceId] ?? 0;
 
   /// Splits a combined HTTP `set-cookie` header string (where `package:http`
   /// joins multiple `Set-Cookie` headers with `, `) without breaking `Expires`
@@ -133,7 +139,7 @@ class SourceCookieStore {
           domain: host,
           hostOnly: true,
           path: '/',
-          secure: false,
+          secure: baseUri?.scheme.toLowerCase() == 'https',
           origin: CookieOrigin.manual,
         ),
       );
@@ -149,10 +155,14 @@ class SourceCookieStore {
     Uri responseUri,
     Iterable<String> setCookieHeaders, {
     CookieOrigin origin = CookieOrigin.server,
+    int? expectedEpoch,
   }) {
     final now = _clock();
     final host = responseUri.host.trim().toLowerCase();
     if (sourceId.isEmpty || host.isEmpty) return;
+    if (expectedEpoch != null && sessionEpoch(sourceId) != expectedEpoch) {
+      return;
+    }
 
     for (final raw in setCookieHeaders) {
       final parsed = _parseSetCookie(
@@ -169,9 +179,17 @@ class SourceCookieStore {
 
   /// Stores a script-written cookie (`Set-Cookie` format or `k=v; k2=v2`) for
   /// [sourceId] scoped to [uri].
-  void setScriptCookie(String sourceId, Uri uri, String rawCookie) {
+  void setScriptCookie(
+    String sourceId,
+    Uri uri,
+    String rawCookie, {
+    int? expectedEpoch,
+  }) {
     final trimmed = rawCookie.trim();
     if (sourceId.isEmpty || trimmed.isEmpty) return;
+    if (expectedEpoch != null && sessionEpoch(sourceId) != expectedEpoch) {
+      return;
+    }
     final now = _clock();
 
     // Detect if rawCookie carries cookie attributes (Set-Cookie style)
@@ -260,9 +278,13 @@ class SourceCookieStore {
   }
 
   /// Clears runtime (`server` & `script`) cookies and logout tombstones for
-  /// [sourceId]. Does not mutate `BookSource.cookieHeader`.
+  /// [sourceId] and bumps its session epoch so late responses cannot restore
+  /// stale cookies. Does not mutate `BookSource.cookieHeader`.
   void clearSession(String sourceId) {
-    _runtimeBySource.remove(sourceId);
+    final trimmed = sourceId.trim();
+    if (trimmed.isEmpty) return;
+    _sessionEpochBySource[trimmed] = sessionEpoch(trimmed) + 1;
+    _runtimeBySource.remove(trimmed);
   }
 
   /// Whether [sourceId] currently has any active runtime session cookies.

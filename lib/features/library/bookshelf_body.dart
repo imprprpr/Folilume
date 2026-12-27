@@ -542,7 +542,7 @@ class BookshelfBody extends ConsumerWidget {
                                 ActionChip(
                                   visualDensity: VisualDensity.compact,
                                   avatar: Icon(
-                                    offlineState.offlineModeOnly
+                                    offlineState.blocksNetwork
                                         ? Icons.airplanemode_active_rounded
                                         : Icons.download_for_offline_outlined,
                                     size: 15,

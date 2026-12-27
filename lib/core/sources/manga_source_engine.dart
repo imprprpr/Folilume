@@ -14,9 +14,13 @@ import 'user_agent_resolver.dart';
 /// MethodChannel: `lumina_read/source_engine`
 /// 原生实现见 android/app/src/main/kotlin/.../engine/MangaWebEngine.kt
 class MangaSourceEngine {
-  const MangaSourceEngine({this.globalUserAgentProvider});
+  const MangaSourceEngine({
+    this.globalUserAgentProvider,
+    this.ensureNetworkAllowed,
+  });
 
   final String Function()? globalUserAgentProvider;
+  final Future<bool> Function()? ensureNetworkAllowed;
 
   static const MethodChannel _channel =
       MethodChannel('lumina_read/source_engine');
@@ -279,6 +283,9 @@ class MangaSourceEngine {
     required RequestPriority priority,
     required int defaultTimeoutMs,
   }) async {
+    if (ensureNetworkAllowed != null && !(await ensureNetworkAllowed!())) {
+      throw OfflineModeBlockedException('当前处于离线模式，已阻止原生书源网络请求');
+    }
     _ensureAvailable();
     token?.throwIfCancelled();
     token?.throwIfTimedOut();

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../models/book_source.dart';
 import 'source_cookie_store.dart';
+import 'source_identity.dart';
 import 'user_agent_resolver.dart';
 
 /// Unified resolved image fetch descriptor used across remote covers,
@@ -49,13 +50,12 @@ class ImageRequestHeaders {
   }) {
     final trimmedUrl = imageUrl.trim();
     final imageUri = Uri.tryParse(trimmedUrl);
-    final baseUri = source != null ? Uri.tryParse(source.baseUrl.trim()) : null;
     final sameOriginHost =
+        source != null &&
         imageUri != null &&
-        baseUri != null &&
+        imageUri.hasScheme &&
         imageUri.host.isNotEmpty &&
-        baseUri.host.isNotEmpty &&
-        imageUri.host.toLowerCase() == baseUri.host.toLowerCase();
+        SourceIdentity.hasSameOriginHost(source.baseUrl, trimmedUrl);
 
     final headers = <String, String>{};
 
@@ -63,14 +63,11 @@ class ImageRequestHeaders {
     //    non-credential headers from the stored snapshot.
     if (source == null && legacySnapshotHeaders != null) {
       final snapshotReferer = _findHeader(legacySnapshotHeaders, 'referer');
-      final snapshotHost = snapshotReferer != null
-          ? Uri.tryParse(snapshotReferer)?.host.toLowerCase()
-          : null;
       final snapshotSameHost =
           imageUri != null &&
-          snapshotHost != null &&
-          snapshotHost.isNotEmpty &&
-          imageUri.host.toLowerCase() == snapshotHost;
+          imageUri.hasScheme &&
+          snapshotReferer != null &&
+          SourceIdentity.hasSameOriginHost(snapshotReferer, trimmedUrl);
 
       for (final entry in legacySnapshotHeaders.entries) {
         final k = entry.key.trim();

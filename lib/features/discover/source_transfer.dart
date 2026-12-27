@@ -11,6 +11,7 @@ import '../../core/sources/bulk_source_import.dart';
 import '../../core/sources/source_identity.dart';
 import '../../core/sources/source_import_export.dart';
 import '../library/library_providers.dart';
+import '../manga/offline_download_provider.dart';
 import 'discover_providers.dart';
 
 Future<void> exportSourcesToClipboard(
@@ -602,11 +603,16 @@ Future<BulkSourceImportReport?> runBulkSourceImportWithProgress({
 }) async {
   final executor = BulkSourceImportExecutor(
     store: ref.read(libraryStoreProvider),
-    onSessionInvalidated: (sid) {
+    onSessionInvalidated: (sid) async {
       ref.read(sourceCookieStoreProvider).clearSession(sid);
-      ref.read(mangaSourceEngineProvider).clearSession(sid);
-      ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
-      ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
+      await ref.read(mangaSourceEngineProvider).clearSession(sid);
+      await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
+      await ref
+          .read(offlineDownloadManagerProvider)
+          .freezeTasksForSource(sid, reason: '批量导入变更了书源站点或凭据，已冻结未完成下载');
+      if (context.mounted) {
+        ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
+      }
     },
   );
   final bulkPreview = await executor.preparePreview(incomingSources);
@@ -632,6 +638,7 @@ Future<BulkSourceImportReport?> runBulkSourceImportWithProgress({
 
   await ref.read(bookSourcesProvider.notifier).reload();
   await ref.read(parentGroupsProvider.notifier).reload();
+  await ref.read(offlineDownloadProvider.notifier).reload();
   if (report == null) return null;
 
   final summaryText = report.wasCancelled

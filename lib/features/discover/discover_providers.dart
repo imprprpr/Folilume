@@ -55,6 +55,8 @@ final sourceSessionRevisionsProvider =
 final mangaSourceEngineProvider = Provider<MangaSourceEngine>(
   (ref) => MangaSourceEngine(
     globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+    ensureNetworkAllowed: () =>
+        ref.read(offlineDownloadProvider.notifier).ensureNetworkAllowed(),
   ),
 );
 
@@ -64,6 +66,8 @@ final bookSourceServiceProvider = Provider<BookSourceService>(
     mangaEngine: ref.read(mangaSourceEngineProvider),
     cookieStore: ref.read(sourceCookieStoreProvider),
     scheduler: ref.read(sourceRequestSchedulerProvider),
+    ensureNetworkAllowed: () =>
+        ref.read(offlineDownloadProvider.notifier).ensureNetworkAllowed(),
   ),
 );
 
@@ -311,16 +315,35 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
       await _save(applied.sources);
     }
     for (final sid in applied.sessionInvalidatedSourceIds) {
-      ref.read(sourceCookieStoreProvider).clearSession(sid);
-      await ref.read(mangaSourceEngineProvider).clearSession(sid);
-      await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
-      await ref
-          .read(offlineDownloadManagerProvider)
-          .freezeTasksForSource(sid, reason: '书源凭据或作用域已变更，已暂停未完成下载');
-      ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
+      await _invalidateSourceRuntime(
+        sid,
+        freezeDownloads: true,
+        freezeReason: '书源凭据或作用域已变更，已暂停未完成下载',
+      );
     }
     return changedCount;
   });
+
+  Future<void> _invalidateSourceRuntime(
+    String sourceId, {
+    required bool freezeDownloads,
+    required String freezeReason,
+  }) async {
+    ref.read(sourceCookieStoreProvider).clearSession(sourceId);
+    await ref.read(mangaSourceEngineProvider).clearSession(sourceId);
+    await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sourceId');
+    if (freezeDownloads) {
+      await ref
+          .read(offlineDownloadManagerProvider)
+          .freezeTasksForSource(sourceId, reason: freezeReason);
+      if (ref.mounted) {
+        await ref.read(offlineDownloadProvider.notifier).reload();
+      }
+    }
+    if (ref.mounted) {
+      ref.read(sourceSessionRevisionsProvider.notifier).bump(sourceId);
+    }
+  }
 
   Future<SourceImpactReport> computeDeleteImpact(Set<String> sourceIds) => ref
       .read(sourceMigrationServiceProvider)
@@ -364,43 +387,14 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
       var credentialChanged = false;
 
       if (previous != null) {
-        originChanged = !SourceIdentity.hasSameOriginHost(
-          previous.baseUrl,
-          updated.baseUrl,
+        final transition = SourceIdentity.sanitizeCredentialTransition(
+          previous: previous,
+          next: updated,
         );
-        accountChanged =
-            previous.authUsername.trim().isNotEmpty &&
-            updated.authUsername.trim().isNotEmpty &&
-            previous.authUsername.trim() != updated.authUsername.trim();
-        credentialChanged =
-            previous.cookieHeader != updated.cookieHeader ||
-            previous.authUsername != updated.authUsername ||
-            previous.authPassword != updated.authPassword;
-
-        // B01: When editing host/scheme/port, never silently carry old origin's
-        // Cookie or Basic Auth onto the new origin unless user explicitly
-        // entered brand-new credentials for the new origin.
-        if (originChanged) {
-          effective = effective.copyWith(
-            cookieHeader: updated.cookieHeader == previous.cookieHeader
-                ? ''
-                : updated.cookieHeader,
-            authUsername: updated.authUsername == previous.authUsername
-                ? ''
-                : updated.authUsername,
-            authPassword: updated.authPassword == previous.authPassword
-                ? ''
-                : updated.authPassword,
-          );
-        } else if (accountChanged &&
-            updated.cookieHeader == previous.cookieHeader) {
-          effective = effective.copyWith(
-            cookieHeader: '',
-            authPassword: updated.authPassword == previous.authPassword
-                ? ''
-                : updated.authPassword,
-          );
-        }
+        effective = transition.source;
+        originChanged = transition.originChanged;
+        accountChanged = transition.accountChanged;
+        credentialChanged = transition.credentialChanged;
       }
 
       await ref
@@ -412,23 +406,19 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
           originChanged ||
           accountChanged ||
           credentialChanged ||
-          previous.userAgent != effective.userAgent) {
-        ref.read(sourceCookieStoreProvider).clearSession(effective.id);
-        await ref.read(mangaSourceEngineProvider).clearSession(effective.id);
-        await ref
-            .read(mangaSourceEngineProvider)
-            .cancelGroup('source_${effective.id}');
-        if (originChanged || accountChanged || credentialChanged || !effective.enabled) {
-          await ref
-              .read(offlineDownloadManagerProvider)
-              .freezeTasksForSource(
-                effective.id,
-                reason: !effective.enabled
-                    ? '对应书源已停用，下载任务已暂停'
-                    : '书源站点或账号已变更，下载任务已冻结',
-              );
-        }
-        ref.read(sourceSessionRevisionsProvider.notifier).bump(effective.id);
+          previous.userAgent != effective.userAgent ||
+          (previous.enabled && !effective.enabled)) {
+        await _invalidateSourceRuntime(
+          effective.id,
+          freezeDownloads:
+              originChanged ||
+              accountChanged ||
+              credentialChanged ||
+              !effective.enabled,
+          freezeReason: !effective.enabled
+              ? '对应书源已停用，下载任务已暂停'
+              : '书源站点或凭据已变更，下载任务已冻结',
+        );
       }
     },
   );

@@ -131,6 +131,17 @@ class _OnlineMangaReaderScreenState
     if (_savingImage || _images.isEmpty) return;
     final idx = _pageIndex.clamp(0, _images.length - 1);
     final img = _images[idx];
+    if (!img.url.startsWith('offline://') &&
+        ref.read(offlineDownloadProvider).blocksNetwork) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('当前处于离线模式，已禁止下载远程图片'),
+        ),
+      );
+      return;
+    }
     final chapterName =
         (_chapters.isNotEmpty && _chapterIndex < _chapters.length)
         ? _chapters[_chapterIndex].title
@@ -168,6 +179,18 @@ class _OnlineMangaReaderScreenState
         _chapters.isEmpty ||
         _chapterIndex < 0 ||
         _chapterIndex >= _chapters.length) {
+      return;
+    }
+    if (!await ref
+        .read(offlineDownloadProvider.notifier)
+        .ensureNetworkAllowed()) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('当前处于离线模式，已禁止发起离线下载'),
+        ),
+      );
       return;
     }
     final chapter = _chapters[_chapterIndex];
@@ -216,13 +239,11 @@ class _OnlineMangaReaderScreenState
   Future<void> _loadChapters() async {
     final store = ref.read(libraryStoreProvider);
     final resolver = ref.read(offlineReaderResolverProvider);
-    // H09: Await persisted offlineModeOnly hydration BEFORE deciding whether to
-    // touch remote sources so cold start in offline mode emits 0 network calls!
-    if (!ref.read(offlineDownloadProvider).hydrated) {
-      await ref.read(offlineDownloadProvider.notifier).ready;
-      if (!mounted) return;
-    }
-    final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
+    // H09: Always await independent offline preference hydration FIRST (fail-closed)
+    // BEFORE deciding whether to touch remote sources -> 0 outbound calls on cold start!
+    await ref.read(offlineDownloadProvider.notifier).prefReady;
+    if (!mounted) return;
+    final offlineOnly = ref.read(offlineDownloadProvider).blocksNetwork;
     List<OfflineChapterManifest> offlineChapters = const [];
     final deniedByKey = <String, OfflineAuthDecision>{};
     if (store.usesSeparatedProgress) {
@@ -412,8 +433,13 @@ class _OnlineMangaReaderScreenState
       return;
     }
     _source = source;
+    final startSessionRev =
+        ref.read(sourceSessionRevisionsProvider)[source.id] ?? 0;
     _chaptersToken?.cancel(reason: 'reload_chapters');
-    final token = RequestToken(timeout: const Duration(seconds: 30));
+    final token = RequestToken(
+      timeout: const Duration(seconds: 30),
+      groupId: 'source_${source.id}',
+    );
     _chaptersToken = token;
 
     try {
@@ -449,7 +475,12 @@ class _OnlineMangaReaderScreenState
         ),
         priority: RequestPriority.interactive,
       );
-      if (!mounted || token.isCancelled) return;
+      if (!mounted ||
+          token.isCancelled ||
+          (ref.read(sourceSessionRevisionsProvider)[source.id] ?? 0) !=
+              startSessionRev) {
+        return;
+      }
       if (chapters.isEmpty) {
         setState(() {
           _loadingChapters = false;
@@ -605,6 +636,13 @@ class _OnlineMangaReaderScreenState
       }
     }
     _activeOfflineManifest = null;
+    if (ref.read(offlineDownloadProvider).blocksNetwork) {
+      setState(() {
+        _loadingPages = false;
+        _error = deniedOffline?.reason ?? '当前处于离线模式，本章尚未离线下载';
+      });
+      return;
+    }
     final source = _source;
     if (source == null) {
       setState(() {
@@ -614,8 +652,13 @@ class _OnlineMangaReaderScreenState
       return;
     }
     final gen = ++_chapterLoadGeneration;
+    final startSessionRev =
+        ref.read(sourceSessionRevisionsProvider)[source.id] ?? 0;
     _pagesToken?.cancel(reason: 'chapter_switched');
-    final token = RequestToken(timeout: const Duration(seconds: 30));
+    final token = RequestToken(
+      timeout: const Duration(seconds: 30),
+      groupId: 'source_${source.id}',
+    );
     _pagesToken = token;
 
     setState(() {
@@ -644,7 +687,11 @@ class _OnlineMangaReaderScreenState
         token: token,
         priority: RequestPriority.interactive,
       );
-      if (!mounted || gen != _chapterLoadGeneration || token.isCancelled) {
+      if (!mounted ||
+          gen != _chapterLoadGeneration ||
+          token.isCancelled ||
+          (ref.read(sourceSessionRevisionsProvider)[source.id] ?? 0) !=
+              startSessionRev) {
         return;
       }
       if (bundle.images.isEmpty) {
@@ -738,6 +785,7 @@ class _OnlineMangaReaderScreenState
   /// image headers and scoped cache key so swiping hits cache immediately.
   void _prefetchAround(int index) {
     if (!mounted || _images.isEmpty) return;
+    if (ref.read(offlineDownloadProvider).blocksNetwork) return;
     for (int offset = 1; offset <= 3; offset++) {
       final nextIdx = index + offset;
       if (nextIdx >= _images.length) break;
@@ -1008,7 +1056,7 @@ class _OnlineMangaReaderScreenState
     bool reversed = false;
     bool multiDownloadMode = false;
     final selectedForDownload = <int>{};
-    final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
+    final offlineOnly = ref.read(offlineDownloadProvider).blocksNetwork;
     final canBatchDownload = !_usingOfflineChapters && !offlineOnly;
 
     showModalBottomSheet<void>(
@@ -1327,9 +1375,21 @@ class _OnlineMangaReaderScreenState
 
   @override
   Widget build(BuildContext context) {
+    final watchedSourceId = _source?.id ?? widget.book.sourceId;
+    ref.listen<int?>(
+      sourceSessionRevisionsProvider.select(
+        (revisions) => revisions[watchedSourceId],
+      ),
+      (prev, next) {
+        if (prev != null && next != null && prev != next) {
+          _chaptersToken?.cancel(reason: 'session_invalidated');
+          _pagesToken?.cancel(reason: 'session_invalidated');
+        }
+      },
+    );
     ref.watch(
       sourceSessionRevisionsProvider.select(
-        (revisions) => revisions[_source?.id ?? widget.book.sourceId],
+        (revisions) => revisions[watchedSourceId],
       ),
     );
     final (
@@ -1980,7 +2040,7 @@ class _OnlineMangaReaderScreenState
   Future<void> _repairActiveOfflineChapter() async {
     final manifest = _activeOfflineManifest;
     if (manifest == null) return;
-    final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
+    final offlineOnly = ref.read(offlineDownloadProvider).blocksNetwork;
     if (offlineOnly) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1994,7 +2054,11 @@ class _OnlineMangaReaderScreenState
     try {
       final report = await ref
           .read(offlineDownloadProvider.notifier)
-          .repairChapter(bookId: manifest.bookId, chapterId: manifest.chapterId);
+          .repairChapter(
+            bookId: manifest.bookId,
+            chapterId: manifest.chapterId,
+            authScopeKey: manifest.authScopeKey,
+          );
       if (!mounted) return;
       final resolver = ref.read(offlineReaderResolverProvider);
       final refreshed = await resolver.loadOfflineChapters(
@@ -2043,7 +2107,7 @@ class _OnlineMangaReaderScreenState
     required bool isDouble,
   }) {
     final offlineOnly = ref.watch(
-      offlineDownloadProvider.select((s) => s.offlineModeOnly),
+      offlineDownloadProvider.select((s) => s.blocksNetwork),
     );
     return ComicViewport(
       physicalPage: _pageIndex,

@@ -10,6 +10,7 @@ import 'image_request_headers.dart';
 import 'manga_source_engine.dart';
 import 'request_scheduler.dart';
 import 'source_cookie_store.dart';
+import 'source_identity.dart';
 import 'user_agent_resolver.dart';
 
 /// Raw HTTP snapshot returned by [BookSourceService.fetchRawForDiagnostics]
@@ -61,20 +62,24 @@ class BookSourceService {
     MangaSourceEngine? mangaEngine,
     SourceCookieStore? cookieStore,
     SourceRequestScheduler? scheduler,
+    Future<bool> Function()? ensureNetworkAllowed,
   }) : _client = client ?? http.Client(),
        _globalUserAgentProvider = globalUserAgentProvider,
        _cookieStore = cookieStore ?? SourceCookieStore(),
        _scheduler = scheduler ?? SourceRequestScheduler(),
+       _ensureNetworkAllowed = ensureNetworkAllowed,
        _mangaEngine =
            mangaEngine ??
            MangaSourceEngine(
              globalUserAgentProvider: globalUserAgentProvider,
+             ensureNetworkAllowed: ensureNetworkAllowed,
            );
 
   final http.Client _client;
   final String Function()? _globalUserAgentProvider;
   final SourceCookieStore _cookieStore;
   final SourceRequestScheduler _scheduler;
+  final Future<bool> Function()? _ensureNetworkAllowed;
   final MangaSourceEngine _mangaEngine;
 
   SourceCookieStore get cookieStore => _cookieStore;
@@ -142,11 +147,8 @@ class BookSourceService {
   }
 
   static bool _isSameOriginHost(String baseUrl, Uri targetUri) {
-    final baseUri = Uri.tryParse(baseUrl.trim());
-    if (baseUri == null || baseUri.host.isEmpty || targetUri.host.isEmpty) {
-      return false;
-    }
-    return baseUri.host.toLowerCase() == targetUri.host.toLowerCase();
+    if (!targetUri.hasScheme || targetUri.host.isEmpty) return false;
+    return SourceIdentity.hasSameOriginHost(baseUrl, targetUri.toString());
   }
 
   static bool _isRetryableStatus(int code) =>
@@ -202,6 +204,9 @@ class BookSourceService {
     RequestToken? token,
     bool allowRetry = true,
   }) async {
+    if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+      throw OfflineModeBlockedException();
+    }
     final effectiveToken = token ?? RequestToken(timeout: timeout);
 
     for (var attempt = 0; ; attempt++) {
@@ -299,6 +304,9 @@ class BookSourceService {
           ),
         );
 
+      final startEpoch = source != null
+          ? _cookieStore.sessionEpoch(source.id)
+          : null;
       final streamed = await _client.send(request).timeout(hopTimeout);
       final response = await http.Response.fromStream(
         streamed,
@@ -312,6 +320,7 @@ class BookSourceService {
             source.id,
             currentUri,
             SourceCookieStore.splitSetCookieHeader(rawSetCookie),
+            expectedEpoch: startEpoch,
           );
         }
       }
@@ -377,6 +386,9 @@ class BookSourceService {
     RequestToken? token,
     Duration timeout = const Duration(seconds: 10),
   }) async {
+    if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+      throw OfflineModeBlockedException();
+    }
     final effectiveToken = token ?? RequestToken(timeout: timeout);
     effectiveToken.throwIfCancelled();
     effectiveToken.throwIfTimedOut();

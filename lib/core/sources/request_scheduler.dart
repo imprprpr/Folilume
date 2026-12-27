@@ -17,6 +17,14 @@ class RequestCancelledException implements Exception {
   String toString() => 'RequestCancelledException($taskId: $reason)';
 }
 
+/// Thrown when an outbound network or native engine call is blocked by
+/// explicit offline mode or while offline preference hydration is pending/failed (H09).
+class OfflineModeBlockedException extends StateError {
+  OfflineModeBlockedException([
+    super.message = '当前处于离线模式，已禁止发起外网请求',
+  ]);
+}
+
 /// Priority lane for scheduling network and engine tasks (N6).
 enum RequestPriority {
   /// User-facing interactive loads (reading chapters/pages, single-source open).

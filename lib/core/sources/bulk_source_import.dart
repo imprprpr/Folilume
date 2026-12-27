@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../models/book_source.dart';
@@ -141,7 +143,7 @@ class BulkSourceImportExecutor {
   });
 
   final LibraryStore store;
-  final void Function(String sourceId)? onSessionInvalidated;
+  final FutureOr<void> Function(String sourceId)? onSessionInvalidated;
 
   Future<BulkSourceImportPreview> preparePreview(
     List<BookSource> incoming,
@@ -319,7 +321,7 @@ class BulkSourceImportExecutor {
           currentAliasMap = applied.aliasMap;
           for (final sid in applied.sessionInvalidatedSourceIds) {
             invalidatedSessions.add(sid);
-            onSessionInvalidated?.call(sid);
+            await onSessionInvalidated?.call(sid);
           }
         }
 

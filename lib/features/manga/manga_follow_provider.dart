@@ -8,6 +8,7 @@ import '../../core/models/manga.dart';
 import '../../core/sources/request_scheduler.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
+import 'offline_download_provider.dart';
 
 final mangaFollowStoreProvider = Provider<MangaFollowStore>(
   (ref) => MangaFollowStore(ref.read(libraryStoreProvider)),
@@ -58,6 +59,11 @@ final mangaFollowServiceProvider = Provider<MangaFollowService>((ref) {
         ref.read(mangaFollowProvider).notificationPermission,
     notificationDeliverer: ref.read(followNotificationDelivererProvider),
     tocFetcher: (record, token) async {
+      if (!await ref
+          .read(offlineDownloadProvider.notifier)
+          .ensureNetworkAllowed()) {
+        throw OfflineModeBlockedException();
+      }
       final sources = ref.read(bookSourcesProvider);
       final source = sources.cast<BookSource?>().firstWhere(
         (s) =>
@@ -291,6 +297,24 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
   }
 
   Future<MangaFollowRefreshResult> refreshSingle(String bookId) async {
+    if (!await ref
+        .read(offlineDownloadProvider.notifier)
+        .ensureNetworkAllowed()) {
+      final existing =
+          state.records[bookId] ??
+          MangaFollowRecord(
+            bookId: bookId,
+            bookTitle: '',
+            sourceId: '',
+            remoteBookUrl: '',
+            following: false,
+          );
+      return MangaFollowRefreshResult(
+        record: existing,
+        succeeded: false,
+        errorMessage: '当前处于离线模式，已禁止联网刷新目录',
+      );
+    }
     state = state.copyWith(isRefreshing: true);
     try {
       final res = await ref
@@ -306,6 +330,17 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
   Future<MangaFollowRefreshSummary> refreshAll({
     bool failedOnly = false,
   }) async {
+    if (!await ref
+        .read(offlineDownloadProvider.notifier)
+        .ensureNetworkAllowed()) {
+      return const MangaFollowRefreshSummary(
+        totalChecked: 0,
+        succeededCount: 0,
+        failedCount: 0,
+        totalNewChapters: 0,
+        notifications: [],
+      );
+    }
     state = state.copyWith(isRefreshing: true);
     try {
       final summary = await ref

@@ -308,6 +308,84 @@ class SourceIdentity {
         _effectivePort(a) == _effectivePort(b);
   }
 
+  /// Evaluates and sanitizes credential ownership when a [BookSource] transitions
+  /// from [previous] to [next] (B01).
+  ///
+  /// Each credential (`cookieHeader`, `authUsername`, `authPassword`) is checked
+  /// independently so changing origin (host/scheme/port) or account subject NEVER
+  /// lets a stale password, Cookie, or Basic Auth credential follow the new subject —
+  /// even when another credential (e.g. Cookie) was modified simultaneously.
+  static ({
+    BookSource source,
+    bool originChanged,
+    bool accountChanged,
+    bool credentialChanged,
+  })
+  sanitizeCredentialTransition({
+    required BookSource previous,
+    required BookSource next,
+    bool clearCredentialsExplicitly = false,
+  }) {
+    final originChanged = !hasSameOriginHost(previous.baseUrl, next.baseUrl);
+    final prevUser = previous.authUsername.trim();
+    final nextUser = next.authUsername.trim();
+    final prevCookie = previous.cookieHeader.trim();
+    final nextCookie = next.cookieHeader.trim();
+    final prevPass = previous.authPassword;
+    final nextPass = next.authPassword;
+
+    final userSwitched =
+        prevUser.isNotEmpty && nextUser.isNotEmpty && prevUser != nextUser;
+    final userAddedOverSession =
+        prevUser.isEmpty &&
+        nextUser.isNotEmpty &&
+        (prevCookie.isNotEmpty || prevPass.isNotEmpty);
+    final userCleared = prevUser.isNotEmpty && nextUser.isEmpty;
+    final accountChanged = userSwitched || userAddedOverSession || userCleared;
+
+    final rawCredentialChanged =
+        prevCookie != nextCookie ||
+        prevUser != nextUser ||
+        prevPass != nextPass;
+
+    var effective = next;
+    if (clearCredentialsExplicitly) {
+      effective = next.copyWith(
+        cookieHeader: '',
+        authUsername: '',
+        authPassword: '',
+      );
+    } else if (originChanged) {
+      // Every credential independently checked: never carry over unchanged old values.
+      effective = next.copyWith(
+        cookieHeader: nextCookie == prevCookie ? '' : next.cookieHeader,
+        authUsername: nextUser == prevUser ? '' : next.authUsername,
+        authPassword: nextPass == prevPass ? '' : next.authPassword,
+      );
+    } else if (accountChanged) {
+      // Same origin, different subject (A->B, cookie-only->B, or logout):
+      // independently strip ANY credential that still matches the old subject,
+      // regardless of whether another credential was changed simultaneously.
+      effective = next.copyWith(
+        cookieHeader: nextCookie == prevCookie ? '' : next.cookieHeader,
+        authPassword: nextPass == prevPass ? '' : next.authPassword,
+      );
+    }
+
+    final finalCredentialChanged =
+        rawCredentialChanged ||
+        effective.cookieHeader != previous.cookieHeader ||
+        effective.authUsername != previous.authUsername ||
+        effective.authPassword != previous.authPassword;
+
+    return (
+      source: effective,
+      originChanged: originChanged,
+      accountChanged: accountChanged,
+      credentialChanged: finalCredentialChanged,
+    );
+  }
+
   /// Returns true ONLY when [local] and [incoming] share the exact same HTTP
   /// origin (`scheme + host + effectivePort`) AND do not switch accounts (B01).
   static bool isSameCredentialScope(BookSource local, BookSource incoming) {
@@ -1021,27 +1099,52 @@ class SourceImportPlanner {
         : pickNonEmpty(incomingVal, localVal);
 
     final updatedBaseUrl = pickField(incoming.baseUrl, local.baseUrl);
-    // B01: Strictly enforce credential isolation across origin/scheme/port/account boundaries.
+    // B01: Strictly enforce per-credential isolation across origin/scheme/port
+    // and account transitions. Each credential is checked independently.
     final sameOrigin = SourceIdentity.hasSameOriginHost(
       local.baseUrl,
       updatedBaseUrl,
     );
-    final accountChanged =
-        incoming.authUsername.trim().isNotEmpty &&
-        local.authUsername.trim().isNotEmpty &&
-        incoming.authUsername.trim() != local.authUsername.trim();
-    final dropOldCreds =
-        clearCredentialsExplicitly || !sameOrigin || accountChanged;
+    final localUser = local.authUsername.trim();
+    final incomingUser = incoming.authUsername.trim();
+    final localCookie = local.cookieHeader.trim();
+    final incomingCookie = incoming.cookieHeader.trim();
+    final userSwitched =
+        incomingUser.isNotEmpty &&
+        localUser.isNotEmpty &&
+        incomingUser != localUser;
+    final userAddedOverSession =
+        localUser.isEmpty &&
+        incomingUser.isNotEmpty &&
+        (localCookie.isNotEmpty || local.authPassword.trim().isNotEmpty);
+    final accountChanged = userSwitched || userAddedOverSession;
 
-    final nextCookie = dropOldCreds
-        ? incoming.cookieHeader
-        : pickNonEmpty(incoming.cookieHeader, local.cookieHeader);
-    final nextUser = dropOldCreds
-        ? incoming.authUsername
-        : pickNonEmpty(incoming.authUsername, local.authUsername);
-    final nextPass = dropOldCreds
-        ? incoming.authPassword
-        : pickNonEmpty(incoming.authPassword, local.authPassword);
+    late final String nextCookie;
+    late final String nextUser;
+    late final String nextPass;
+    if (clearCredentialsExplicitly) {
+      nextCookie = '';
+      nextUser = '';
+      nextPass = '';
+    } else if (!sameOrigin) {
+      // Never inherit local credentials across host/scheme/port changes.
+      nextCookie = incomingCookie == localCookie ? '' : incoming.cookieHeader;
+      nextUser = incomingUser == localUser ? '' : incoming.authUsername;
+      nextPass = incoming.authPassword == local.authPassword
+          ? ''
+          : incoming.authPassword;
+    } else if (accountChanged) {
+      // Never inherit local password or cookie onto a different username.
+      nextUser = incoming.authUsername;
+      nextCookie = incomingCookie == localCookie ? '' : incoming.cookieHeader;
+      nextPass = incoming.authPassword == local.authPassword
+          ? ''
+          : incoming.authPassword;
+    } else {
+      nextCookie = pickField(incoming.cookieHeader, local.cookieHeader);
+      nextUser = pickField(incoming.authUsername, local.authUsername);
+      nextPass = pickField(incoming.authPassword, local.authPassword);
+    }
 
     final mergedLegacy = <String>{
       ...local.legacyIds,
