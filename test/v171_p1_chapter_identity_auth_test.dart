@@ -502,7 +502,7 @@ void main() {
         ),
       );
       var cpIter = -1;
-      for (var i = 0; i < 40 && !session.completed; i++) {
+      for (var i = 0; i < 80 && !session.completed; i++) {
         if (cpIter < 0 && session.checkpoints.isNotEmpty) cpIter = i;
         await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)),

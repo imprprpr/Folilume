@@ -139,6 +139,14 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     final store = ref.read(libraryStoreProvider);
     try {
       final persistedOfflineMode = await store.loadOfflineModeOnly();
+      if (!store.usesSeparatedProgress) {
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          offlineModeOnly: persistedOfflineMode,
+          hydrated: true,
+        );
+        return;
+      }
       if (recover) {
         await mgr.recoverOnStartup();
       }

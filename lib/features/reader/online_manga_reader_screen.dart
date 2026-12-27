@@ -218,12 +218,11 @@ class _OnlineMangaReaderScreenState
     final resolver = ref.read(offlineReaderResolverProvider);
     // H09: Await persisted offlineModeOnly hydration BEFORE deciding whether to
     // touch remote sources so cold start in offline mode emits 0 network calls!
-    await ref.read(offlineDownloadProvider.notifier).ready;
-    if (!mounted) return;
-    final offlineOnly =
-        ref.read(offlineDownloadProvider).offlineModeOnly ||
-        (store.usesSeparatedProgress && await store.loadOfflineModeOnly());
-    if (!mounted) return;
+    if (!ref.read(offlineDownloadProvider).hydrated) {
+      await ref.read(offlineDownloadProvider.notifier).ready;
+      if (!mounted) return;
+    }
+    final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
     List<OfflineChapterManifest> offlineChapters = const [];
     final deniedByKey = <String, OfflineAuthDecision>{};
     if (store.usesSeparatedProgress) {
@@ -596,10 +595,12 @@ class _OnlineMangaReaderScreenState
         });
         _saveProgress(safePage);
         // M02: Opening a chapter marks `reading` (never downgrades `read`).
-        ref
-            .read(mangaFollowProvider.notifier)
-            .markChapterOpenedByChapter(widget.book.id, chapter)
-            .ignore();
+        if (_followRecord != null && _followRecord!.following) {
+          ref
+              .read(mangaFollowProvider.notifier)
+              .markChapterOpenedByChapter(widget.book.id, chapter)
+              .ignore();
+        }
         return;
       }
     }
@@ -674,10 +675,12 @@ class _OnlineMangaReaderScreenState
       });
       _saveProgress(safePage);
       // M02: Opening a chapter marks `reading` (never downgrades `read`).
-      ref
-          .read(mangaFollowProvider.notifier)
-          .markChapterOpenedByChapter(widget.book.id, chapter)
-          .ignore();
+      if (_followRecord != null && _followRecord!.following) {
+        ref
+            .read(mangaFollowProvider.notifier)
+            .markChapterOpenedByChapter(widget.book.id, chapter)
+            .ignore();
+      }
       _prefetchAround(safePage);
     } on RequestCancelledException {
       return;
@@ -814,11 +817,13 @@ class _OnlineMangaReaderScreenState
         _images.length <= 2 || _visitedPagesInChapter.length >= 2;
     if (reachedEnd && organicallyRead) {
       _chapterMarkedReadInSession = true;
-      final ch = _chapters[_chapterIndex.clamp(0, _chapters.length - 1)];
-      ref
-          .read(mangaFollowProvider.notifier)
-          .markChapterReadByChapter(widget.book.id, ch)
-          .ignore();
+      if (_followRecord != null && _followRecord!.following) {
+        final ch = _chapters[_chapterIndex.clamp(0, _chapters.length - 1)];
+        ref
+            .read(mangaFollowProvider.notifier)
+            .markChapterReadByChapter(widget.book.id, ch)
+            .ignore();
+      }
     }
   }
 
@@ -869,7 +874,10 @@ class _OnlineMangaReaderScreenState
         }
       } else if (_chapterIndex < _chapters.length - 1) {
         // User actively turned past the final page of this chapter -> mark read (M02).
-        if (!_chapterMarkedReadInSession && _chapters.isNotEmpty) {
+        if (!_chapterMarkedReadInSession &&
+            _chapters.isNotEmpty &&
+            _followRecord != null &&
+            _followRecord!.following) {
           _chapterMarkedReadInSession = true;
           ref
               .read(mangaFollowProvider.notifier)
@@ -884,7 +892,10 @@ class _OnlineMangaReaderScreenState
         _showChapterToast('已切换下一章 · ${nextChap.title}');
         _loadChapter(_chapterIndex + 1);
       } else {
-        if (!_chapterMarkedReadInSession && _chapters.isNotEmpty) {
+        if (!_chapterMarkedReadInSession &&
+            _chapters.isNotEmpty &&
+            _followRecord != null &&
+            _followRecord!.following) {
           _chapterMarkedReadInSession = true;
           ref
               .read(mangaFollowProvider.notifier)

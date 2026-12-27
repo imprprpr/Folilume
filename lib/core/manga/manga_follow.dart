@@ -1565,8 +1565,9 @@ class MangaFollowService {
       });
 
   /// Resolves a live [MangaChapter] against the followed book's tracked chapters
-  /// and applies [nextState] (`reading` / `read` / `unread`, M02).
-  Future<bool> markChapterStateByChapter(
+  /// and applies [nextState] (`reading` / `read` / `unread`, M02). Returns the
+  /// updated [MangaFollowRecord] if state changed, or `null` if unchanged.
+  Future<MangaFollowRecord?> markChapterStateByChapter(
     String bookId,
     MangaChapter chapter,
     ChapterReadState nextState, {
@@ -1574,19 +1575,24 @@ class MangaFollowService {
   }) => store.serial(() async {
     final snap = await followStore.load();
     final rec = snap.records[bookId];
-    if (rec == null || rec.chapters.isEmpty) return false;
+    if (rec == null || rec.chapters.isEmpty) return null;
     final matched = _findTrackedChapter(rec, chapter);
-    if (matched == null) return false;
+    if (matched == null) return null;
+    if (!allowDowngradeFromRead &&
+        matched.readState == ChapterReadState.read &&
+        nextState != ChapterReadState.read) {
+      return null;
+    }
+    if (matched.readState == nextState) return null;
     final next = rec.setChapterReadState(
       matched.internalId,
       nextState,
       allowDowngradeFromRead: allowDowngradeFromRead,
     );
-    if (identical(next, rec)) return false;
     final updated = Map<String, MangaFollowRecord>.from(snap.records)
       ..[bookId] = next;
     await followStore.save(MangaFollowSnapshot(records: updated));
-    return true;
+    return next;
   });
 
   TrackedChapter? _findTrackedChapter(

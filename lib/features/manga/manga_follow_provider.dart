@@ -161,11 +161,17 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
   }
 
   Future<void> _hydrate() async {
+    final store = ref.read(libraryStoreProvider);
     try {
+      final rawPerm = await store.loadFollowNotificationPermission();
+      if (!store.usesSeparatedProgress) {
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          notificationPermission: FollowNotificationPermission.fromName(rawPerm),
+        );
+        return;
+      }
       final snap = await ref.read(mangaFollowStoreProvider).load();
-      final rawPerm = await ref
-          .read(libraryStoreProvider)
-          .loadFollowNotificationPermission();
       if (!ref.mounted) return;
       state = state.copyWith(
         records: snap.records,
@@ -235,7 +241,7 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
     String bookId,
     MangaChapter chapter,
   ) async {
-    final changed = await ref
+    final updated = await ref
         .read(mangaFollowServiceProvider)
         .markChapterStateByChapter(
           bookId,
@@ -243,17 +249,27 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
           ChapterReadState.reading,
           allowDowngradeFromRead: false,
         );
-    if (changed) await _hydrate();
+    if (updated != null && ref.mounted) {
+      state = state.copyWith(
+        records: Map<String, MangaFollowRecord>.from(state.records)
+          ..[bookId] = updated,
+      );
+    }
   }
 
   Future<void> markChapterReadByChapter(
     String bookId,
     MangaChapter chapter,
   ) async {
-    final changed = await ref
+    final updated = await ref
         .read(mangaFollowServiceProvider)
         .markChapterStateByChapter(bookId, chapter, ChapterReadState.read);
-    if (changed) await _hydrate();
+    if (updated != null && ref.mounted) {
+      state = state.copyWith(
+        records: Map<String, MangaFollowRecord>.from(state.records)
+          ..[bookId] = updated,
+      );
+    }
   }
 
   Future<void> toggleFollow(BookItem book) async {
