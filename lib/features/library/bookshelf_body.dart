@@ -7,6 +7,7 @@ import '../../core/models/book.dart';
 import '../../core/motion/lumina_motion.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/paper_theme.dart';
+import '../manga/manga_follow_provider.dart';
 import 'library_providers.dart';
 
 import 'bookshelf_cards.dart';
@@ -491,6 +492,49 @@ class BookshelfBody extends ConsumerWidget {
                       ),
 
                     // Single clean filter row (Collections + compact Format dropdown)
+                    if (isComicTab) ...[
+                      const SizedBox(height: 10),
+                      Builder(
+                        builder: (ctx) {
+                          final followState = ref.watch(mangaFollowProvider);
+                          final followedCount = followState.records.values
+                              .where((r) => r.following)
+                              .length;
+                          final updates = followState.totalNewUpdates;
+                          return SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                ActionChip(
+                                  visualDensity: VisualDensity.compact,
+                                  avatar: Icon(
+                                    updates > 0
+                                        ? Icons.notifications_active_rounded
+                                        : Icons.rss_feed_rounded,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    updates > 0
+                                        ? '追更 ($followedCount · +$updates)'
+                                        : '追更 ($followedCount)',
+                                  ),
+                                  onPressed: () {
+                                    showModalBottomSheet<void>(
+                                      context: context,
+                                      isScrollControlled: true,
+                                      showDragHandle: true,
+                                      builder: (_) => MangaFollowsSheet(
+                                        onOpenBook: onOpenBook,
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                     if (!isComicTab) ...[
                       const SizedBox(height: 12),
                       Row(
@@ -847,11 +891,24 @@ class BookshelfBody extends ConsumerWidget {
                   delegate: SliverChildBuilderDelegate((context, index) {
                     final book = books[index];
                     final isSelected = activeSelectedIds.contains(book.id);
+                    final isFollowed =
+                        book.isOnlineManga &&
+                        (ref.watch(
+                          mangaFollowProvider.select(
+                            (s) => s.records[book.id]?.following ?? false,
+                          ),
+                        ));
                     return BookGridCard(
                       book: book,
                       allCollections: library.collections,
                       selectionMode: isSelectionMode,
                       selected: isSelected,
+                      isFollowed: isFollowed,
+                      onToggleFollow: book.isOnlineManga
+                          ? () => ref
+                                .read(mangaFollowProvider.notifier)
+                                .toggleFollow(book)
+                          : null,
                       onEnterSelection: onEnterSelection == null
                           ? null
                           : () => onEnterSelection!(book.id),

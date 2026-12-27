@@ -187,6 +187,8 @@ class BookGridCard extends StatelessWidget {
     this.selectionMode = false,
     this.selected = false,
     this.onEnterSelection,
+    this.isFollowed = false,
+    this.onToggleFollow,
   });
 
   final BookItem book;
@@ -198,6 +200,8 @@ class BookGridCard extends StatelessWidget {
   final bool selectionMode;
   final bool selected;
   final VoidCallback? onEnterSelection;
+  final bool isFollowed;
+  final VoidCallback? onToggleFollow;
 
   @override
   Widget build(BuildContext context) {
@@ -408,6 +412,22 @@ class BookGridCard extends StatelessWidget {
                   onToggleFavorite();
                 },
               ),
+              if (book.isOnlineManga && onToggleFollow != null)
+                ListTile(
+                  leading: Icon(
+                    isFollowed
+                        ? Icons.bookmark_remove_rounded
+                        : Icons.notifications_active_outlined,
+                  ),
+                  title: Text(isFollowed ? '取消关注追更' : '关注追更'),
+                  subtitle: Text(
+                    isFollowed ? '取消关注不会删除书目、书签或离线章节' : '追踪目录新增章节与未读状态',
+                  ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    onToggleFollow!();
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.folder_copy_outlined),
                 title: const Text('整理到收藏夹…'),

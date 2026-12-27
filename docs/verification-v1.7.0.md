@@ -78,3 +78,12 @@
   - `flutter test --no-pub -r expanded test/v170_source_identity_test.dart test/legacy_source_import_test.dart` → **8 passed / 0 failed**（退出码 `0`）
   - 覆盖：M1-A 反序双导入稳定永久 ID（`src_<16hex>`）与同书不重复、同名异源冲突禁止自动合并；M1-B 更新保留永久 ID/现有凭据、字段差异预览、另存/跳过；M1-C 域名重绑保留原 `bookId`/收藏/书签/`ReadingLocation`/预设、跨域清旧会话并标记 `requiresReauth`、新入口重加命中原书；M1-D 在写入别名表、书目与预设之间注入故障并冷重启，`RestoreJournal` 完整回滚至一致旧状态；删除影响预览、仅停用与删除保记录及旧 `.lrbak` 备份恢复。
 - **缺口**：M2 关注记录与 M3 离线清单的重绑联动钩子在批次 2、3 注册接入。
+
+### 批次 2 / M2（漫画关注、追更与目录差异）
+- **状态**：已完成
+- **变更文件**：`lib/core/models/manga.dart`、`lib/core/manga/manga_follow.dart`、`lib/features/manga/manga_follow_provider.dart`、`lib/features/library/bookshelf_body.dart`、`lib/features/library/bookshelf_cards.dart`、`lib/features/discover/discover_providers.dart`、`test/v170_chapter_diff_test.dart`
+- **执行命令与结果**：
+  - `flutter analyze --no-pub` → `No issues found!`（退出码 `0`）
+  - `flutter test --no-pub -r compact test/v170_chapter_diff_test.dart test/v170_source_identity_test.dart test/bookshelf_batch_selection_test.dart test/widget_test.dart` → **34 passed / 0 failed**（退出码 `0`）
+  - 覆盖：M2-A..M2-F 全部目录回放、已读状态机、取消关注保书目、并发慢响应乱序拒绝、单源退避隔离与漫画页追更入口。
+- **缺口**：系统后台定时推送受 Android Doze / OEM 限制，采用应用内主动/手动刷新 + 用户自愿开关与去重事件表，不承诺精确到点后台唤醒。
