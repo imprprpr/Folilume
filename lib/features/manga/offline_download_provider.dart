@@ -9,6 +9,7 @@ import '../../core/sources/request_scheduler.dart';
 import '../../core/storage/storage_manager_service.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
+import 'manga_follow_provider.dart';
 
 final offlineDownloadManagerProvider = Provider<OfflineDownloadManager>((ref) {
   final mgr = OfflineDownloadManager(
@@ -55,7 +56,18 @@ final offlineDownloadManagerProvider = Provider<OfflineDownloadManager>((ref) {
 });
 
 final offlineReaderResolverProvider = Provider<OfflineReaderResolver>(
-  (ref) => OfflineReaderResolver(ref.read(libraryStoreProvider)),
+  (ref) => OfflineReaderResolver(
+    ref.read(libraryStoreProvider),
+    sourceLookup: (sourceId) {
+      final list = ref.read(bookSourcesProvider);
+      return list.cast<BookSource?>().firstWhere(
+        (s) =>
+            s != null && (s.id == sourceId || s.legacyIds.contains(sourceId)),
+        orElse: () => null,
+      );
+    },
+    cookieStore: ref.read(sourceCookieStoreProvider),
+  ),
 );
 
 @immutable
@@ -122,11 +134,18 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     required int orderIndex,
     String? chapterId,
     String? chapterKey,
+    int contentVersion = 1,
+    bool forceContentRefresh = false,
+    OfflineAccessPolicy? accessPolicy,
   }) async {
     final mgr = ref.read(offlineDownloadManagerProvider);
-    final cid = (chapterId != null && chapterId.isNotEmpty)
-        ? chapterId
-        : (chapter.id?.isNotEmpty == true ? chapter.id! : 'ch_$orderIndex');
+    final followRecord = ref.read(mangaFollowProvider).records[book.id];
+    final cid = OfflineDownloadTask.resolveStableChapterId(
+      bookId: book.id,
+      chapter: chapter,
+      followRecord: followRecord,
+      explicitChapterId: chapterId,
+    );
     final task = await mgr.enqueueChapter(
       bookId: book.id,
       bookTitle: book.title,
@@ -135,7 +154,10 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
       chapterTitle: chapter.title,
       chapterUrl: chapter.url,
       chapterKey: chapterKey,
+      contentVersion: contentVersion,
       orderIndex: orderIndex,
+      forceContentRefresh: forceContentRefresh,
+      accessPolicy: accessPolicy,
     );
     await _hydrate();
     final done = await mgr.runTask(task.taskKey);

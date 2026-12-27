@@ -312,6 +312,9 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
       ref.read(sourceCookieStoreProvider).clearSession(sid);
       await ref.read(mangaSourceEngineProvider).clearSession(sid);
       await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
+      await ref
+          .read(offlineDownloadManagerProvider)
+          .freezeTasksForSource(sid, reason: '书源凭据或作用域已变更，已暂停未完成下载');
       ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
     }
     return changedCount;
@@ -413,6 +416,16 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         await ref
             .read(mangaSourceEngineProvider)
             .cancelGroup('source_${effective.id}');
+        if (originChanged || accountChanged || credentialChanged || !effective.enabled) {
+          await ref
+              .read(offlineDownloadManagerProvider)
+              .freezeTasksForSource(
+                effective.id,
+                reason: !effective.enabled
+                    ? '对应书源已停用，下载任务已暂停'
+                    : '书源站点或账号已变更，下载任务已冻结',
+              );
+        }
         ref.read(sourceSessionRevisionsProvider.notifier).bump(effective.id);
       }
     },
@@ -424,6 +437,12 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
             .map((s) => s.id == id ? s.copyWith(enabled: enabled) : s)
             .toList();
         await _save(next);
+        if (!enabled) {
+          await ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
+          await ref
+              .read(offlineDownloadManagerProvider)
+              .freezeTasksForSource(id, reason: '对应书源已停用，下载任务已暂停');
+        }
       });
 
   Future<void> removeSource(String id) => _commit<void>(null, () async {

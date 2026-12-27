@@ -31,6 +31,37 @@ enum ChapterReadState {
       .firstWhere((s) => s.id == id, orElse: () => ChapterReadState.unknown);
 }
 
+/// Completeness proof attached to a fetched manga TOC snapshot (H10).
+enum TocCompleteness {
+  /// Caller/parser did not provide an explicit pagination completeness proof.
+  unknown('unknown'),
+
+  /// Caller proved all TOC pages succeeded (complete snapshot).
+  confirmedComplete('confirmed_complete'),
+
+  /// Caller knows pagination stopped early or more pages remain.
+  partial('partial');
+
+  const TocCompleteness(this.id);
+  final String id;
+}
+
+/// Structured result for a TOC fetch carrying completeness evidence (H10).
+@immutable
+class MangaTocFetchResult {
+  const MangaTocFetchResult({
+    required this.chapters,
+    this.completeness = TocCompleteness.unknown,
+    this.hasMorePages = false,
+    this.errorMessage,
+  });
+
+  final List<MangaChapter> chapters;
+  final TocCompleteness completeness;
+  final bool hasMorePages;
+  final String? errorMessage;
+}
+
 /// Thrown when a paginated TOC only partially succeeded so callers never
 /// overwrite the last known complete snapshot (M2-E).
 class PartialTocException implements Exception {
@@ -89,11 +120,23 @@ class TrackedChapter {
   bool matchesChapterKey(String savedKey) {
     if (savedKey.isEmpty) return false;
     if (internalId == savedKey) return true;
+    if (sourceChapterId != null &&
+        sourceChapterId!.isNotEmpty &&
+        sourceChapterId == savedKey) {
+      return true;
+    }
     if (legacyKeys.contains(savedKey)) return true;
-    if (url.isNotEmpty && computeKey(url) == savedKey) return true;
+    if (url.isNotEmpty) {
+      if (computeKey(url) == savedKey) return true;
+      final canon = SourceIdentity.normalizeCanonicalUrl(url);
+      if (canon.isNotEmpty && computeKey(canon) == savedKey) return true;
+    }
     if (title.isNotEmpty && computeKey(title) == savedKey) return true;
     for (final alias in urlAliases) {
-      if (alias.isNotEmpty && computeKey(alias) == savedKey) return true;
+      if (alias.isEmpty) continue;
+      if (computeKey(alias) == savedKey) return true;
+      final canon = SourceIdentity.normalizeCanonicalUrl(alias);
+      if (canon.isNotEmpty && computeKey(canon) == savedKey) return true;
     }
     return false;
   }
@@ -254,6 +297,7 @@ class MangaFollowRecord {
     this.ambiguousMatches = const [],
     this.notifiedEventIds = const [],
     this.notificationsEnabled = false,
+    this.tocPendingVerification = false,
   });
 
   factory MangaFollowRecord.initial({
@@ -299,6 +343,10 @@ class MangaFollowRecord {
 
   /// User-controlled notification toggle (off by default until opted in).
   final bool notificationsEnabled;
+
+  /// True when the last TOC refresh returned a suspiciously truncated/partial
+  /// non-empty snapshot and awaits a complete TOC to confirm (H10).
+  final bool tocPendingVerification;
 
   int get newCount => newChapterIds.length;
 
@@ -396,6 +444,7 @@ class MangaFollowRecord {
     List<AmbiguousChapterMatch>? ambiguousMatches,
     List<String>? notifiedEventIds,
     bool? notificationsEnabled,
+    bool? tocPendingVerification,
   }) {
     return MangaFollowRecord(
       bookId: bookId ?? this.bookId,
@@ -414,6 +463,8 @@ class MangaFollowRecord {
       ambiguousMatches: ambiguousMatches ?? this.ambiguousMatches,
       notifiedEventIds: notifiedEventIds ?? this.notifiedEventIds,
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
+      tocPendingVerification:
+          tocPendingVerification ?? this.tocPendingVerification,
     );
   }
 
@@ -438,6 +489,7 @@ class MangaFollowRecord {
       'ambiguousMatches': ambiguousMatches.map((a) => a.toJson()).toList(),
     if (notifiedEventIds.isNotEmpty) 'notifiedEventIds': notifiedEventIds,
     'notificationsEnabled': notificationsEnabled,
+    if (tocPendingVerification) 'tocPendingVerification': true,
   };
 
   factory MangaFollowRecord.fromJson(
@@ -476,6 +528,7 @@ class MangaFollowRecord {
         .whereType<String>()
         .toList(growable: false),
     notificationsEnabled: json['notificationsEnabled'] as bool? ?? false,
+    tocPendingVerification: json['tocPendingVerification'] as bool? ?? false,
   );
 }
 
@@ -488,6 +541,7 @@ class MangaChapterDiffOutcome {
     required this.removedChapterIds,
     required this.ambiguousMatches,
     required this.pendingNotifications,
+    this.suspiciousTruncation = false,
   });
 
   final MangaFollowRecord record;
@@ -496,9 +550,13 @@ class MangaChapterDiffOutcome {
   final List<String> removedChapterIds;
   final List<AmbiguousChapterMatch> ambiguousMatches;
   final List<FollowNotificationEvent> pendingNotifications;
+
+  /// True when a non-empty TOC snapshot looked truncated or explicitly partial
+  /// and was rejected to protect previous chapters and read states (H10).
+  final bool suspiciousTruncation;
 }
 
-/// Pure, deterministic chapter identity matching & TOC diff engine (M2-A..M2-F).
+/// Pure, deterministic chapter identity matching & TOC diff engine (M2-A..M2-F, H10).
 class MangaChapterDiffEngine {
   MangaChapterDiffEngine._();
 
@@ -508,6 +566,8 @@ class MangaChapterDiffEngine {
     required MangaFollowRecord existing,
     required List<MangaChapter> incoming,
     DateTime? now,
+    TocCompleteness completeness = TocCompleteness.unknown,
+    bool hasMorePages = false,
   }) {
     final clock = now ?? DateTime.now();
     // Deduplicate incoming chapters by identity (sourceChapterId -> normalized URL).
@@ -527,6 +587,25 @@ class MangaChapterDiffEngine {
     final nextVersion = existing.snapshotVersion + 1;
     final isBaseline =
         existing.snapshotVersion == 0 && existing.chapters.isEmpty;
+
+    // H10: Explicit partial pagination result MUST NOT overwrite a prior snapshot.
+    if (!isBaseline &&
+        (completeness == TocCompleteness.partial || hasMorePages)) {
+      final held = existing.copyWith(
+        lastAttemptAt: clock,
+        lastError: '目录分页未完整返回（当前仅获取 ${deduped.length} 章），已保留上次完整目录等待复核',
+        tocPendingVerification: true,
+      );
+      return MangaChapterDiffOutcome(
+        record: held,
+        isInitialBaseline: false,
+        newChapterIds: const [],
+        removedChapterIds: const [],
+        ambiguousMatches: existing.ambiguousMatches,
+        pendingNotifications: const [],
+        suspiciousTruncation: true,
+      );
+    }
 
     if (isBaseline) {
       final baselineChapters = <TrackedChapter>[];
@@ -774,6 +853,36 @@ class MangaChapterDiffEngine {
       }
     }
 
+    // H10: Unverified sudden mass-truncation guard!
+    // When a TOC without explicit [TocCompleteness.confirmedComplete] proof
+    // suddenly drops >= 40% (and >= 3) of previously tracked chapters and shrinks
+    // overall count (e.g. C01..C12 -> C01..C03 due to silent pagination cutoff),
+    // hold the last verified snapshot instead of marking chapters removed!
+    final prevCount = existing.chapters.length;
+    final suspiciousUnverifiedDrop =
+        completeness == TocCompleteness.unknown &&
+        prevCount >= 4 &&
+        newlyRemovedIds.length >= 3 &&
+        deduped.length < prevCount &&
+        (newlyRemovedIds.length / prevCount) >= 0.40;
+    if (suspiciousUnverifiedDrop) {
+      final held = existing.copyWith(
+        lastAttemptAt: clock,
+        lastError:
+            '目录疑似残缺（返回 ${deduped.length} 章，较上次减少 ${newlyRemovedIds.length} 章且无完整分页确认），已保留上次完整目录等待复核',
+        tocPendingVerification: true,
+      );
+      return MangaChapterDiffOutcome(
+        record: held,
+        isInitialBaseline: false,
+        newChapterIds: const [],
+        removedChapterIds: const [],
+        ambiguousMatches: existing.ambiguousMatches,
+        pendingNotifications: const [],
+        suspiciousTruncation: true,
+      );
+    }
+
     // Build deduplicated notification events ONLY for genuinely new chapters
     // when user opted in to notifications.
     final alreadyNotified = existing.notifiedEventIds.toSet();
@@ -817,6 +926,7 @@ class MangaChapterDiffEngine {
       newChapterIds: newIds,
       ambiguousMatches: ambiguities,
       notifiedEventIds: nextNotified,
+      tocPendingVerification: false,
     );
 
     return MangaChapterDiffOutcome(
@@ -842,9 +952,19 @@ class MangaChapterDiffEngine {
     final keys = <String>{
       ...prev.legacyKeys,
       if (prev.url.trim().isNotEmpty) TrackedChapter.computeKey(prev.url),
+      if (prev.url.trim().isNotEmpty &&
+          SourceIdentity.normalizeCanonicalUrl(prev.url).isNotEmpty)
+        TrackedChapter.computeKey(
+          SourceIdentity.normalizeCanonicalUrl(prev.url),
+        ),
       if (prev.title.trim().isNotEmpty) TrackedChapter.computeKey(prev.title),
       if (incoming.url.trim().isNotEmpty)
         TrackedChapter.computeKey(incoming.url),
+      if (incoming.url.trim().isNotEmpty &&
+          SourceIdentity.normalizeCanonicalUrl(incoming.url).isNotEmpty)
+        TrackedChapter.computeKey(
+          SourceIdentity.normalizeCanonicalUrl(incoming.url),
+        ),
       if (incoming.title.trim().isNotEmpty)
         TrackedChapter.computeKey(incoming.title),
     }.toList(growable: false);
@@ -938,6 +1058,11 @@ typedef FollowTocFetcher = Future<List<MangaChapter>> Function(
   RequestToken token,
 );
 
+typedef FollowTocDetailedFetcher = Future<MangaTocFetchResult> Function(
+  MangaFollowRecord record,
+  RequestToken token,
+);
+
 @immutable
 class MangaFollowRefreshResult {
   const MangaFollowRefreshResult({
@@ -945,6 +1070,7 @@ class MangaFollowRefreshResult {
     required this.succeeded,
     this.staleDiscarded = false,
     this.cancelled = false,
+    this.suspiciousTruncation = false,
     this.newChapterCount = 0,
     this.notifications = const [],
     this.errorMessage,
@@ -954,6 +1080,7 @@ class MangaFollowRefreshResult {
   final bool succeeded;
   final bool staleDiscarded;
   final bool cancelled;
+  final bool suspiciousTruncation;
   final int newChapterCount;
   final List<FollowNotificationEvent> notifications;
   final String? errorMessage;
@@ -983,6 +1110,7 @@ class MangaFollowService {
     required this.store,
     required this.followStore,
     required this.tocFetcher,
+    this.detailedTocFetcher,
     SourceRequestScheduler? scheduler,
     DateTime Function()? clock,
     this.onNotificationsEmitted,
@@ -992,6 +1120,7 @@ class MangaFollowService {
   final LibraryStore store;
   final MangaFollowStore followStore;
   final FollowTocFetcher tocFetcher;
+  final FollowTocDetailedFetcher? detailedTocFetcher;
   final SourceRequestScheduler _scheduler;
   final DateTime Function() _clock;
   final void Function(List<FollowNotificationEvent> events)?
@@ -1079,12 +1208,22 @@ class MangaFollowService {
     final reqToken =
         token ?? RequestToken(timeout: const Duration(seconds: 25));
     try {
-      final chapters = await _scheduler.run<List<MangaChapter>>(
+      final fetched = await _scheduler.run<MangaTocFetchResult>(
         sourceId: current.sourceId.isEmpty ? '_follow' : current.sourceId,
         priority: RequestPriority.background,
         token: reqToken,
-        action: () => tocFetcher(current, reqToken),
+        action: () async {
+          if (detailedTocFetcher != null) {
+            return detailedTocFetcher!(current, reqToken);
+          }
+          final list = await tocFetcher(current, reqToken);
+          return MangaTocFetchResult(
+            chapters: list,
+            completeness: TocCompleteness.unknown,
+          );
+        },
       );
+      final chapters = fetched.chapters;
 
       if (gen != _refreshGeneration[bookId]) {
         final latest = (await followStore.load()).records[bookId] ?? current;
@@ -1132,7 +1271,27 @@ class MangaFollowService {
         existing: base,
         incoming: chapters,
         now: _clock(),
+        completeness: fetched.completeness,
+        hasMorePages: fetched.hasMorePages,
       );
+      if (diff.suspiciousTruncation) {
+        final persisted = await _persistIfCurrent(bookId, gen, diff.record);
+        if (!persisted) {
+          final latest =
+              (await followStore.load()).records[bookId] ?? diff.record;
+          return MangaFollowRefreshResult(
+            record: latest,
+            succeeded: false,
+            staleDiscarded: true,
+          );
+        }
+        return MangaFollowRefreshResult(
+          record: diff.record,
+          succeeded: false,
+          suspiciousTruncation: true,
+          errorMessage: fetched.errorMessage ?? diff.record.lastError,
+        );
+      }
       _sourceBackoffUntil.remove(current.sourceId);
 
       final persisted = await _persistIfCurrent(bookId, gen, diff.record);
@@ -1408,5 +1567,397 @@ class MangaFollowService {
       chapters: mergedChapters,
       newChapterIds: mergedNew,
     );
+  }
+}
+
+/// Resolution status returned by [ChapterIdentityResolver] for reader/bookmark/offline
+/// entry points (H11).
+enum ReaderChapterResolutionKind {
+  matched,
+  removedBySource,
+  ambiguous,
+  fallback,
+}
+
+@immutable
+class ReaderChapterResolution {
+  const ReaderChapterResolution({
+    required this.kind,
+    this.chapterIndex,
+    this.matchedTrackedChapter,
+    this.removedTrackedChapter,
+    this.ambiguousMatch,
+    this.resolvedChapterKey,
+    this.preservesSavedPosition = false,
+    this.legacyKeyUpdates = const <String, String>{},
+  });
+
+  final ReaderChapterResolutionKind kind;
+  final int? chapterIndex;
+  final TrackedChapter? matchedTrackedChapter;
+  final TrackedChapter? removedTrackedChapter;
+  final AmbiguousChapterMatch? ambiguousMatch;
+  final String? resolvedChapterKey;
+
+  /// True when the resolved chapter is proven to be the same logical chapter as
+  /// the saved position so physical page index and scroll fraction MUST be kept
+  /// (never reset to 0 merely because index shifted or URL/title changed).
+  final bool preservesSavedPosition;
+
+  /// Old-key -> current-key mappings to persist back into `BookItem.legacyChapterKeys`.
+  final Map<String, String> legacyKeyUpdates;
+}
+
+/// Shared chapter identity resolver unifying `MangaFollowRecord`, `BookItem.legacyChapterKeys`,
+/// bookmarks, `ReaderSession`, and offline downloads (H11).
+class ChapterIdentityResolver {
+  ChapterIdentityResolver._();
+
+  static String chapterKeyFor(MangaChapter chapter) => TrackedChapter.computeKey(
+    chapter.url.trim().isEmpty ? chapter.title : chapter.url,
+  );
+
+  static String canonicalUrlKeyFor(MangaChapter chapter) {
+    final canon = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+    return canon.isEmpty ? '' : TrackedChapter.computeKey(canon);
+  }
+
+  /// Locates [tracked] inside [liveChapters] by sourceChapterId -> canonical URL/aliases
+  /// -> unique title (never guessing across duplicate titles).
+  static ({int? index, List<MangaChapter> duplicateTitleCandidates})
+  locateTrackedInLive(
+    TrackedChapter tracked,
+    List<MangaChapter> liveChapters, {
+    int? trackedSameTitleCount,
+  }) {
+    final sid = tracked.sourceChapterId?.trim() ?? '';
+    if (sid.isNotEmpty) {
+      for (var i = 0; i < liveChapters.length; i++) {
+        if ((liveChapters[i].id?.trim() ?? '') == sid) {
+          return (index: i, duplicateTitleCandidates: const []);
+        }
+      }
+    }
+
+    final trackedUrls = <String>{
+      if (tracked.url.trim().isNotEmpty)
+        SourceIdentity.normalizeCanonicalUrl(tracked.url),
+      for (final a in tracked.urlAliases)
+        if (a.trim().isNotEmpty) SourceIdentity.normalizeCanonicalUrl(a),
+    }..removeWhere((e) => e.isEmpty);
+    if (trackedUrls.isNotEmpty) {
+      for (var i = 0; i < liveChapters.length; i++) {
+        final cu = SourceIdentity.normalizeCanonicalUrl(liveChapters[i].url);
+        if (cu.isNotEmpty && trackedUrls.contains(cu)) {
+          return (index: i, duplicateTitleCandidates: const []);
+        }
+      }
+    }
+
+    final tTitle = tracked.title.trim();
+    if (tTitle.isNotEmpty) {
+      final matchingIndices = <int>[];
+      for (var i = 0; i < liveChapters.length; i++) {
+        if (liveChapters[i].title.trim() == tTitle) {
+          matchingIndices.add(i);
+        }
+      }
+      if (matchingIndices.length == 1 && (trackedSameTitleCount ?? 1) == 1) {
+        final incHasConflictingId =
+            (liveChapters[matchingIndices.single].id?.trim().isNotEmpty ??
+                false) &&
+            sid.isNotEmpty &&
+            liveChapters[matchingIndices.single].id!.trim() != sid;
+        if (!incHasConflictingId) {
+          return (
+            index: matchingIndices.single,
+            duplicateTitleCandidates: const [],
+          );
+        }
+      } else if (matchingIndices.length > 1) {
+        return (
+          index: null,
+          duplicateTitleCandidates: [
+            for (final idx in matchingIndices) liveChapters[idx],
+          ],
+        );
+      }
+    }
+
+    return (index: null, duplicateTitleCandidates: const []);
+  }
+
+  static ReaderChapterResolution resolve({
+    required List<MangaChapter> liveChapters,
+    MangaFollowRecord? followRecord,
+    required String? savedChapterKey,
+    required int fallbackIndex,
+    Map<String, String> bookLegacyChapterKeys = const <String, String>{},
+    String? explicitChapterId,
+    String? explicitChapterKey,
+    bool isBookmarkTarget = false,
+  }) {
+    if (liveChapters.isEmpty) {
+      return const ReaderChapterResolution(
+        kind: ReaderChapterResolutionKind.fallback,
+      );
+    }
+
+    final liveRawKeys = [for (final c in liveChapters) chapterKeyFor(c)];
+    final liveCanonKeys = [for (final c in liveChapters) canonicalUrlKeyFor(c)];
+    final savedKey = savedChapterKey?.trim() ?? '';
+
+    // 0. Explicit target chapter (e.g., opened from OfflineDownloadsSheet, H09).
+    final expId = explicitChapterId?.trim() ?? '';
+    final expKey = explicitChapterKey?.trim() ?? '';
+    if (expId.isNotEmpty || expKey.isNotEmpty) {
+      for (var i = 0; i < liveChapters.length; i++) {
+        final c = liveChapters[i];
+        final idHit = expId.isNotEmpty && (c.id?.trim() ?? '') == expId;
+        final keyHit =
+            expKey.isNotEmpty &&
+            (liveRawKeys[i] == expKey || liveCanonKeys[i] == expKey);
+        if (idHit || keyHit) {
+          final sameAsSaved =
+              savedKey.isNotEmpty &&
+              (liveRawKeys[i] == savedKey ||
+                  liveCanonKeys[i] == savedKey ||
+                  bookLegacyChapterKeys[savedKey] == liveRawKeys[i]);
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.matched,
+            chapterIndex: i,
+            resolvedChapterKey: liveRawKeys[i],
+            preservesSavedPosition: sameAsSaved,
+          );
+        }
+      }
+      if (followRecord != null) {
+        for (final tc in followRecord.chapters) {
+          if ((expId.isNotEmpty &&
+                  (tc.internalId == expId || tc.sourceChapterId == expId)) ||
+              (expKey.isNotEmpty && tc.matchesChapterKey(expKey))) {
+            final loc = locateTrackedInLive(tc, liveChapters);
+            if (loc.index != null) {
+              final idx = loc.index!;
+              final sameAsSaved =
+                  savedKey.isNotEmpty && tc.matchesChapterKey(savedKey);
+              return ReaderChapterResolution(
+                kind: ReaderChapterResolutionKind.matched,
+                chapterIndex: idx,
+                matchedTrackedChapter: tc,
+                resolvedChapterKey: liveRawKeys[idx],
+                preservesSavedPosition: sameAsSaved,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 1. Ambiguous match guard FIRST (H11 / M2-D): never silently pick one of
+    // duplicate-title chapters whose URLs changed!
+    if (savedKey.isNotEmpty && followRecord != null) {
+      for (final ambig in followRecord.ambiguousMatches) {
+        final ambigMatch =
+            ambig.existingChapterId == savedKey ||
+            (ambig.existingUrl.isNotEmpty &&
+                TrackedChapter.computeKey(ambig.existingUrl) == savedKey) ||
+            (ambig.existingTitle.isNotEmpty &&
+                TrackedChapter.computeKey(ambig.existingTitle) == savedKey) ||
+            followRecord.chapters.any(
+              (tc) =>
+                  tc.internalId == ambig.existingChapterId &&
+                  tc.matchesChapterKey(savedKey),
+            );
+        if (ambigMatch) {
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.ambiguous,
+            ambiguousMatch: ambig,
+            preservesSavedPosition: false,
+          );
+        }
+      }
+    }
+
+    // 2. Direct exact / canonical URL / book.legacyChapterKeys match in live TOC.
+    if (savedKey.isNotEmpty) {
+      final mapped = bookLegacyChapterKeys[savedKey]?.trim() ?? '';
+      final candidates = <String>[
+        savedKey,
+        if (mapped.isNotEmpty && mapped != savedKey) mapped,
+      ];
+      for (final cand in candidates) {
+        final exactIdx = liveRawKeys.indexOf(cand);
+        if (exactIdx >= 0) {
+          final tc = _findTrackedForLive(followRecord, liveChapters[exactIdx]);
+          final newKey = liveRawKeys[exactIdx];
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.matched,
+            chapterIndex: exactIdx,
+            matchedTrackedChapter: tc,
+            resolvedChapterKey: newKey,
+            preservesSavedPosition: true,
+            legacyKeyUpdates: _buildLegacyUpdates(
+              savedKey: savedKey,
+              newKey: newKey,
+              tracked: tc,
+            ),
+          );
+        }
+        final canonIdx = liveCanonKeys.indexOf(cand);
+        if (canonIdx >= 0) {
+          final tc = _findTrackedForLive(followRecord, liveChapters[canonIdx]);
+          final newKey = liveRawKeys[canonIdx];
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.matched,
+            chapterIndex: canonIdx,
+            matchedTrackedChapter: tc,
+            resolvedChapterKey: newKey,
+            preservesSavedPosition: true,
+            legacyKeyUpdates: _buildLegacyUpdates(
+              savedKey: savedKey,
+              newKey: newKey,
+              tracked: tc,
+            ),
+          );
+        }
+      }
+    }
+
+    // 3. Unified follow-record lookup (handles rename + re-URL + prepend + reverse + removal!).
+    if (savedKey.isNotEmpty && followRecord != null) {
+      final titleCounts = <String, int>{};
+      for (final c in followRecord.chapters) {
+        final t = c.title.trim();
+        titleCounts[t] = (titleCounts[t] ?? 0) + 1;
+      }
+      for (final tc in followRecord.chapters) {
+        if (!tc.matchesChapterKey(savedKey)) continue;
+        final loc = locateTrackedInLive(
+          tc,
+          liveChapters,
+          trackedSameTitleCount: titleCounts[tc.title.trim()] ?? 1,
+        );
+        if (loc.index != null) {
+          final idx = loc.index!;
+          final newKey = liveRawKeys[idx];
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.matched,
+            chapterIndex: idx,
+            matchedTrackedChapter: tc,
+            resolvedChapterKey: newKey,
+            preservesSavedPosition: true,
+            legacyKeyUpdates: _buildLegacyUpdates(
+              savedKey: savedKey,
+              newKey: newKey,
+              tracked: tc,
+            ),
+          );
+        }
+        if (loc.duplicateTitleCandidates.isNotEmpty) {
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.ambiguous,
+            ambiguousMatch: AmbiguousChapterMatch(
+              existingChapterId: tc.internalId,
+              existingTitle: tc.title,
+              existingUrl: tc.url,
+              candidates: loc.duplicateTitleCandidates,
+            ),
+            preservesSavedPosition: false,
+          );
+        }
+        return ReaderChapterResolution(
+          kind: ReaderChapterResolutionKind.removedBySource,
+          removedTrackedChapter: tc,
+          preservesSavedPosition: false,
+        );
+      }
+
+      for (final rc in followRecord.removedChapters) {
+        if (!rc.matchesChapterKey(savedKey)) continue;
+        final loc = locateTrackedInLive(rc, liveChapters);
+        if (loc.index != null) {
+          final idx = loc.index!;
+          final newKey = liveRawKeys[idx];
+          return ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.matched,
+            chapterIndex: idx,
+            matchedTrackedChapter: rc,
+            resolvedChapterKey: newKey,
+            preservesSavedPosition: true,
+            legacyKeyUpdates: _buildLegacyUpdates(
+              savedKey: savedKey,
+              newKey: newKey,
+              tracked: rc,
+            ),
+          );
+        }
+        return ReaderChapterResolution(
+          kind: ReaderChapterResolutionKind.removedBySource,
+          removedTrackedChapter: rc,
+          preservesSavedPosition: false,
+        );
+      }
+    }
+
+    // 4. Unmatched explicit chapter key: NEVER silently jump to an adjacent
+    // chapter (e.g. C10) and overwrite the user's saved position!
+    if (savedKey.isNotEmpty) {
+      return const ReaderChapterResolution(
+        kind: ReaderChapterResolutionKind.removedBySource,
+        preservesSavedPosition: false,
+      );
+    }
+
+    // 5. No saved chapter key (first open or pre-key legacy record).
+    final safeIdx = fallbackIndex.clamp(0, liveChapters.length - 1);
+    final tc = _findTrackedForLive(followRecord, liveChapters[safeIdx]);
+    return ReaderChapterResolution(
+      kind: ReaderChapterResolutionKind.fallback,
+      chapterIndex: safeIdx,
+      matchedTrackedChapter: tc,
+      resolvedChapterKey: liveRawKeys[safeIdx],
+      preservesSavedPosition:
+          fallbackIndex >= 0 && fallbackIndex < liveChapters.length,
+    );
+  }
+
+  static TrackedChapter? _findTrackedForLive(
+    MangaFollowRecord? record,
+    MangaChapter live,
+  ) {
+    if (record == null) return null;
+    final sid = live.id?.trim() ?? '';
+    final cu = SourceIdentity.normalizeCanonicalUrl(live.url);
+    for (final tc in record.chapters) {
+      if (sid.isNotEmpty && tc.sourceChapterId == sid) return tc;
+      if (cu.isNotEmpty &&
+          SourceIdentity.normalizeCanonicalUrl(tc.url) == cu) {
+        return tc;
+      }
+    }
+    return null;
+  }
+
+  static Map<String, String> _buildLegacyUpdates({
+    required String savedKey,
+    required String newKey,
+    TrackedChapter? tracked,
+  }) {
+    final out = <String, String>{};
+    if (savedKey.isNotEmpty && savedKey != newKey) {
+      out[savedKey] = newKey;
+    }
+    if (tracked != null) {
+      if (tracked.internalId.isNotEmpty && tracked.internalId != newKey) {
+        out[tracked.internalId] = newKey;
+      }
+      for (final lk in tracked.legacyKeys) {
+        if (lk.isNotEmpty && lk != newKey) {
+          out[lk] = newKey;
+        }
+      }
+    }
+    return out;
   }
 }

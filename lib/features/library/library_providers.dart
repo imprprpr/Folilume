@@ -941,6 +941,31 @@ class LibraryNotifier extends Notifier<LibraryState> {
     }
   });
 
+  /// Persists verified old->current chapter key mappings back onto [BookItem]
+  /// so future bookmark/continue-reading opens and v2 backups retain them (H11).
+  Future<void> mergeLegacyChapterKeys(
+    String bookId,
+    Map<String, String> updates,
+  ) => _commit<void>(null, () async {
+    if (updates.isEmpty) return;
+    final idx = state.books.indexWhere((b) => b.id == bookId);
+    if (idx < 0) return;
+    final book = state.books[idx];
+    final merged = Map<String, String>.from(book.legacyChapterKeys);
+    var changed = false;
+    updates.forEach((oldKey, newKey) {
+      if (oldKey.isEmpty || newKey.isEmpty || oldKey == newKey) return;
+      if (merged[oldKey] != newKey) {
+        merged[oldKey] = newKey;
+        changed = true;
+      }
+    });
+    if (!changed) return;
+    final updated = List<BookItem>.from(state.books);
+    updated[idx] = book.copyWith(legacyChapterKeys: merged);
+    await _publish(updated);
+  });
+
   Future<void> updateBookProgress({
     required String bookId,
     required double progress,

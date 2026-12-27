@@ -7,12 +7,14 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
+import '../manga/manga_follow.dart';
 import '../models/book_source.dart';
 import '../models/manga.dart';
 import '../parsers/media_format_utils.dart';
 import '../sources/image_request_headers.dart';
 import '../sources/request_scheduler.dart';
 import '../sources/source_cookie_store.dart';
+import '../sources/source_identity.dart';
 import '../storage/library_store.dart';
 import '../storage/media_cache_budget.dart';
 import '../storage/safe_index.dart';
@@ -37,6 +39,270 @@ enum OfflineTaskStatus {
 
   bool get isActive =>
       this == OfflineTaskStatus.queued || this == OfflineTaskStatus.running;
+}
+
+/// Authorization & access classification for offline comic content (H06).
+enum OfflineAccessPolicy {
+  /// Publicly accessible content requiring no user account or session cookie.
+  publicContent('public', '公开内容'),
+
+  /// Account/session-scoped content bound to an opaque origin+account scope key.
+  accountScoped('account_scoped', '账号授权内容'),
+
+  /// Unknown authorization scope — neither download nor unverified read is allowed.
+  unknown('unknown', '授权状态未知');
+
+  const OfflineAccessPolicy(this.id, this.label);
+  final String id;
+  final String label;
+
+  static OfflineAccessPolicy fromId(
+    String? id, {
+    OfflineAccessPolicy fallback = OfflineAccessPolicy.publicContent,
+  }) => OfflineAccessPolicy.values.firstWhere(
+    (p) => p.id == id,
+    orElse: () => fallback,
+  );
+}
+
+enum OfflineAuthDecisionStatus {
+  allowed,
+  deniedAuthRequired,
+  deniedAccountMismatch,
+  deniedSourceDisabled,
+  deniedPolicyUnknown,
+  deniedCrossDomainRebind,
+}
+
+@immutable
+class OfflineAuthDecision {
+  const OfflineAuthDecision({
+    required this.status,
+    required this.reason,
+    this.policy = OfflineAccessPolicy.unknown,
+    this.authScopeKey = '',
+  });
+
+  final OfflineAuthDecisionStatus status;
+  final String reason;
+  final OfflineAccessPolicy policy;
+  final String authScopeKey;
+
+  bool get isAllowed => status == OfflineAuthDecisionStatus.allowed;
+}
+
+/// Evaluates download & offline-read authorization without ever storing raw
+/// credentials, cookies, or usernames on disk (H06).
+class OfflineAuthScope {
+  OfflineAuthScope._();
+
+  static bool ruleDeclaresLogin(String ruleJson) {
+    final trimmed = ruleJson.trim();
+    if (trimmed.isEmpty) return false;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) {
+        final loginUrl = decoded['loginUrl']?.toString().trim() ?? '';
+        final loginUi = decoded['loginUi']?.toString().trim() ?? '';
+        return loginUrl.isNotEmpty || loginUi.isNotEmpty;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  static bool hasActiveCredentials(
+    BookSource source,
+    SourceCookieStore? cookieStore,
+  ) {
+    if (source.cookieHeader.trim().isNotEmpty) return true;
+    if (source.authUsername.trim().isNotEmpty) return true;
+    if (source.authPassword.trim().isNotEmpty) return true;
+    if (cookieStore != null && cookieStore.hasRuntimeSession(source.id)) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool isAccountScopedSource(
+    BookSource source,
+    SourceCookieStore? cookieStore,
+  ) => hasActiveCredentials(source, cookieStore) || ruleDeclaresLogin(source.ruleJson);
+
+  static String canonicalOrigin(String baseUrl) {
+    final uri = Uri.tryParse(baseUrl.trim());
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return baseUrl.trim().toLowerCase();
+    }
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final port = uri.hasPort
+        ? uri.port
+        : (scheme == 'https' ? 443 : (scheme == 'http' ? 80 : 0));
+    final isDefault =
+        (scheme == 'https' && port == 443) || (scheme == 'http' && port == 80);
+    return isDefault || port == 0 ? '$scheme://$host' : '$scheme://$host:$port';
+  }
+
+  /// Computes an opaque, zero-secret SHA-256 scope key binding an account/session
+  /// to a canonical origin (`scheme://host[:port]`).
+  static String computeScopeKey(
+    BookSource source,
+    SourceCookieStore? cookieStore,
+  ) {
+    final origin = canonicalOrigin(source.baseUrl);
+    final username = source.authUsername.trim().toLowerCase();
+    final String accountPart;
+    if (username.isNotEmpty) {
+      accountPart = 'user:$username';
+    } else {
+      final uri = Uri.tryParse(source.baseUrl.trim());
+      final liveCookie = (cookieStore != null && uri != null && uri.host.isNotEmpty)
+          ? cookieStore.cookieHeaderFor(source: source, uri: uri).trim()
+          : source.cookieHeader.trim();
+      final effectiveCookie =
+          liveCookie.isNotEmpty ? liveCookie : source.cookieHeader.trim();
+      if (effectiveCookie.isNotEmpty) {
+        accountPart = 'cookie:$effectiveCookie';
+      } else if (source.authPassword.trim().isNotEmpty) {
+        accountPart = 'pwd:${source.authPassword.trim()}';
+      } else {
+        accountPart = 'anonymous';
+      }
+    }
+    final digest = sha256.convert(utf8.encode('$origin|$accountPart')).toString();
+    return 'scope_${digest.substring(0, 24)}';
+  }
+
+  /// Evaluates whether downloading from [source] is permitted right now.
+  static OfflineAuthDecision evaluateDownloadAccess({
+    required BookSource? source,
+    SourceCookieStore? cookieStore,
+    OfflineAccessPolicy? explicitPolicy,
+  }) {
+    if (explicitPolicy == OfflineAccessPolicy.unknown) {
+      return const OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedPolicyUnknown,
+        reason: '当前内容授权范围未知，已拒绝盲目离线下载',
+        policy: OfflineAccessPolicy.unknown,
+      );
+    }
+    if (source == null) {
+      return const OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedPolicyUnknown,
+        reason: '原书源不存在或授权状态未知，无法离线下载',
+        policy: OfflineAccessPolicy.unknown,
+      );
+    }
+    if (!source.enabled) {
+      return OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedSourceDisabled,
+        reason: '对应书源已停用，禁止发起离线下载',
+        policy: isAccountScopedSource(source, cookieStore)
+            ? OfflineAccessPolicy.accountScoped
+            : OfflineAccessPolicy.publicContent,
+      );
+    }
+
+    final requiresAccount =
+        explicitPolicy == OfflineAccessPolicy.accountScoped ||
+        isAccountScopedSource(source, cookieStore);
+    if (!requiresAccount) {
+      return const OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.allowed,
+        reason: '公开内容，允许离线下载',
+        policy: OfflineAccessPolicy.publicContent,
+      );
+    }
+
+    if (!hasActiveCredentials(source, cookieStore)) {
+      return const OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedAuthRequired,
+        reason: '该受限书源尚未登录或授权已失效，请先登录后再下载',
+        policy: OfflineAccessPolicy.accountScoped,
+      );
+    }
+
+    final scopeKey = computeScopeKey(source, cookieStore);
+    return OfflineAuthDecision(
+      status: OfflineAuthDecisionStatus.allowed,
+      reason: '账号授权有效，允许离线下载',
+      policy: OfflineAccessPolicy.accountScoped,
+      authScopeKey: scopeKey,
+    );
+  }
+
+  /// Evaluates whether an already downloaded [manifest] may be read offline under
+  /// the current [source] and [cookieStore] state. Never deletes files on denial!
+  static OfflineAuthDecision evaluateOfflineReadAccess({
+    required OfflineChapterManifest manifest,
+    required BookSource? source,
+    SourceCookieStore? cookieStore,
+  }) {
+    if (manifest.accessPolicy == OfflineAccessPolicy.publicContent) {
+      return const OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.allowed,
+        reason: '公开离线成品，允许离线阅读',
+        policy: OfflineAccessPolicy.publicContent,
+      );
+    }
+    if (manifest.accessPolicy == OfflineAccessPolicy.unknown) {
+      return const OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedPolicyUnknown,
+        reason: '离线成品授权范围未知，需先核验书源授权状态（原文件未删除）',
+        policy: OfflineAccessPolicy.unknown,
+      );
+    }
+    if (manifest.authFrozen) {
+      return OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedCrossDomainRebind,
+        reason: manifest.authFrozenReason?.isNotEmpty == true
+            ? manifest.authFrozenReason!
+            : '书源已跨域重绑或作用域变更，原账号离线成品已冻结保护，不会归属新账号（原文件未删除）',
+        policy: OfflineAccessPolicy.accountScoped,
+        authScopeKey: manifest.authScopeKey,
+      );
+    }
+    if (source == null) {
+      return OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedAuthRequired,
+        reason: '原受限书源缺失，无法核验账号授权（离线文件已保留未删除）',
+        policy: OfflineAccessPolicy.accountScoped,
+        authScopeKey: manifest.authScopeKey,
+      );
+    }
+    if (!source.enabled) {
+      return OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedSourceDisabled,
+        reason: '对应受限书源已停用，需重新启用并核验账号后阅读（离线文件已保留未删除）',
+        policy: OfflineAccessPolicy.accountScoped,
+        authScopeKey: manifest.authScopeKey,
+      );
+    }
+    if (!hasActiveCredentials(source, cookieStore)) {
+      return OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedAuthRequired,
+        reason: '当前账号已退出或授权已过期，请重新登录后查看（离线文件已保留未删除）',
+        policy: OfflineAccessPolicy.accountScoped,
+        authScopeKey: manifest.authScopeKey,
+      );
+    }
+    final currentScope = computeScopeKey(source, cookieStore);
+    if (manifest.authScopeKey.isNotEmpty &&
+        currentScope != manifest.authScopeKey) {
+      return OfflineAuthDecision(
+        status: OfflineAuthDecisionStatus.deniedAccountMismatch,
+        reason: '当前登录账号或站点与下载该章时不一致，已拒绝跨账号读取（原账号离线文件未删除）',
+        policy: OfflineAccessPolicy.accountScoped,
+        authScopeKey: manifest.authScopeKey,
+      );
+    }
+    return OfflineAuthDecision(
+      status: OfflineAuthDecisionStatus.allowed,
+      reason: '账号授权核验通过，允许离线阅读',
+      policy: OfflineAccessPolicy.accountScoped,
+      authScopeKey: manifest.authScopeKey,
+    );
+  }
 }
 
 /// Thrown only when tests request a simulated mid-download process crash (M3-B).
@@ -126,6 +392,10 @@ class OfflineChapterManifest {
     required this.completedAt,
     required this.pages,
     this.completed = true,
+    this.accessPolicy = OfflineAccessPolicy.publicContent,
+    this.authScopeKey = '',
+    this.authFrozen = false,
+    this.authFrozenReason,
   });
 
   final String bookId;
@@ -141,6 +411,10 @@ class OfflineChapterManifest {
   final DateTime completedAt;
   final List<OfflinePageRecord> pages;
   final bool completed;
+  final OfflineAccessPolicy accessPolicy;
+  final String authScopeKey;
+  final bool authFrozen;
+  final String? authFrozenReason;
 
   String get manifestKey => '$bookId|$chapterId';
 
@@ -188,6 +462,11 @@ class OfflineChapterManifest {
     int? totalBytes,
     List<OfflinePageRecord>? pages,
     bool? completed,
+    OfflineAccessPolicy? accessPolicy,
+    String? authScopeKey,
+    bool? authFrozen,
+    String? authFrozenReason,
+    bool clearAuthFrozenReason = false,
   }) => OfflineChapterManifest(
     bookId: bookId,
     sourceId: sourceId ?? this.sourceId,
@@ -202,6 +481,12 @@ class OfflineChapterManifest {
     completedAt: completedAt,
     pages: pages ?? this.pages,
     completed: completed ?? this.completed,
+    accessPolicy: accessPolicy ?? this.accessPolicy,
+    authScopeKey: authScopeKey ?? this.authScopeKey,
+    authFrozen: authFrozen ?? this.authFrozen,
+    authFrozenReason: clearAuthFrozenReason
+        ? null
+        : (authFrozenReason ?? this.authFrozenReason),
   );
 
   Map<String, dynamic> toJson() => {
@@ -218,6 +503,11 @@ class OfflineChapterManifest {
     'completedAt': completedAt.toIso8601String(),
     'pages': pages.map((p) => p.toJson()).toList(),
     'completed': completed,
+    'accessPolicy': accessPolicy.id,
+    if (authScopeKey.isNotEmpty) 'authScopeKey': authScopeKey,
+    if (authFrozen) 'authFrozen': true,
+    if (authFrozenReason != null && authFrozenReason!.isNotEmpty)
+      'authFrozenReason': authFrozenReason,
   };
 
   factory OfflineChapterManifest.fromJson(Map<String, dynamic> json) =>
@@ -240,6 +530,13 @@ class OfflineChapterManifest {
             .map(OfflinePageRecord.fromJson)
             .toList(growable: false),
         completed: json['completed'] as bool? ?? false,
+        accessPolicy: OfflineAccessPolicy.fromId(
+          json['accessPolicy'] as String?,
+          fallback: OfflineAccessPolicy.publicContent,
+        ),
+        authScopeKey: json['authScopeKey'] as String? ?? '',
+        authFrozen: json['authFrozen'] as bool? ?? false,
+        authFrozenReason: json['authFrozenReason'] as String?,
       );
 }
 
@@ -346,6 +643,10 @@ class OfflineDownloadTask {
     this.failedPageReasons = const <int, String>{},
     this.retryCount = 0,
     this.lastError,
+    this.accessPolicy = OfflineAccessPolicy.publicContent,
+    this.authScopeKey = '',
+    this.authFrozen = false,
+    this.authFrozenReason,
     required this.updatedAt,
   });
 
@@ -367,15 +668,66 @@ class OfflineDownloadTask {
   final Map<int, String> failedPageReasons;
   final int retryCount;
   final String? lastError;
+  final OfflineAccessPolicy accessPolicy;
+  final String authScopeKey;
+  final bool authFrozen;
+  final String? authFrozenReason;
   final DateTime updatedAt;
+
+  /// Derives a stable, position-independent chapter ID so prepending/reordering
+  /// chapters NEVER collides on `ch_$orderIndex` or re-downloads moved chapters (H04).
+  static String resolveStableChapterId({
+    required String bookId,
+    required MangaChapter chapter,
+    MangaFollowRecord? followRecord,
+    String? explicitChapterId,
+  }) {
+    final explicit = explicitChapterId?.trim() ?? '';
+    if (explicit.isNotEmpty) return explicit;
+
+    if (followRecord != null) {
+      final sid = chapter.id?.trim() ?? '';
+      final canonUrl = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+      for (final tc in followRecord.chapters) {
+        if (sid.isNotEmpty && tc.sourceChapterId == sid) return tc.internalId;
+        if (canonUrl.isNotEmpty) {
+          if (SourceIdentity.normalizeCanonicalUrl(tc.url) == canonUrl) {
+            return tc.internalId;
+          }
+          for (final a in tc.urlAliases) {
+            if (SourceIdentity.normalizeCanonicalUrl(a) == canonUrl) {
+              return tc.internalId;
+            }
+          }
+        }
+      }
+    }
+
+    final srcId = chapter.id?.trim() ?? '';
+    if (srcId.isNotEmpty) return srcId;
+
+    final canonUrl = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+    final seed = canonUrl.isNotEmpty
+        ? '$bookId|url:$canonUrl'
+        : '$bookId|title:${chapter.title.trim()}';
+    final hex = sha256.convert(utf8.encode(seed)).toString();
+    return 'ch_${hex.substring(0, 16)}';
+  }
 
   static String computeTaskKey({
     required String bookId,
     required String sourceId,
     required String chapterId,
     int contentVersion = 1,
+    String authScopeKey = '',
   }) => sha256
-      .convert(utf8.encode('$bookId|$sourceId|$chapterId|v$contentVersion'))
+      .convert(
+        utf8.encode(
+          authScopeKey.isEmpty
+              ? '$bookId|$sourceId|$chapterId|v$contentVersion'
+              : '$bookId|$sourceId|$chapterId|v$contentVersion|$authScopeKey',
+        ),
+      )
       .toString()
       .substring(0, 20);
 
@@ -392,6 +744,7 @@ class OfflineDownloadTask {
 
   OfflineDownloadTask copyWith({
     String? sourceId,
+    int? orderIndex,
     OfflineTaskStatus? status,
     int? totalPages,
     Map<int, OfflinePageRecord>? verifiedPages,
@@ -399,6 +752,11 @@ class OfflineDownloadTask {
     int? retryCount,
     String? lastError,
     bool clearLastError = false,
+    OfflineAccessPolicy? accessPolicy,
+    String? authScopeKey,
+    bool? authFrozen,
+    String? authFrozenReason,
+    bool clearAuthFrozenReason = false,
     DateTime? updatedAt,
   }) => OfflineDownloadTask(
     taskKey: taskKey,
@@ -410,13 +768,19 @@ class OfflineDownloadTask {
     chapterUrl: chapterUrl,
     chapterKey: chapterKey,
     contentVersion: contentVersion,
-    orderIndex: orderIndex,
+    orderIndex: orderIndex ?? this.orderIndex,
     status: status ?? this.status,
     totalPages: totalPages ?? this.totalPages,
     verifiedPages: verifiedPages ?? this.verifiedPages,
     failedPageReasons: failedPageReasons ?? this.failedPageReasons,
     retryCount: retryCount ?? this.retryCount,
     lastError: clearLastError ? null : (lastError ?? this.lastError),
+    accessPolicy: accessPolicy ?? this.accessPolicy,
+    authScopeKey: authScopeKey ?? this.authScopeKey,
+    authFrozen: authFrozen ?? this.authFrozen,
+    authFrozenReason: clearAuthFrozenReason
+        ? null
+        : (authFrozenReason ?? this.authFrozenReason),
     updatedAt: updatedAt ?? this.updatedAt,
   );
 
@@ -442,6 +806,11 @@ class OfflineDownloadTask {
       },
     'retryCount': retryCount,
     if (lastError != null && lastError!.isNotEmpty) 'lastError': lastError,
+    'accessPolicy': accessPolicy.id,
+    if (authScopeKey.isNotEmpty) 'authScopeKey': authScopeKey,
+    if (authFrozen) 'authFrozen': true,
+    if (authFrozenReason != null && authFrozenReason!.isNotEmpty)
+      'authFrozenReason': authFrozenReason,
     'updatedAt': updatedAt.toIso8601String(),
   };
 
@@ -483,6 +852,13 @@ class OfflineDownloadTask {
       failedPageReasons: failed,
       retryCount: (json['retryCount'] as num?)?.toInt() ?? 0,
       lastError: json['lastError'] as String?,
+      accessPolicy: OfflineAccessPolicy.fromId(
+        json['accessPolicy'] as String?,
+        fallback: OfflineAccessPolicy.publicContent,
+      ),
+      authScopeKey: json['authScopeKey'] as String? ?? '',
+      authFrozen: json['authFrozen'] as bool? ?? false,
+      authFrozenReason: json['authFrozenReason'] as String?,
       updatedAt:
           DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
           DateTime.now(),
@@ -700,8 +1076,8 @@ class OfflineDownloadManager {
     }
   }
 
-  /// Idempotently enqueues a chapter download (deduped by bookId+sourceId+chapterId+contentVersion).
-  /// Runs inside `store.serial` so concurrent enqueues never clobber each other (H03).
+  /// Idempotently enqueues a chapter download (deduped by bookId+sourceId+chapterId+contentVersion+authScopeKey).
+  /// Runs inside `store.serial` so concurrent enqueues never clobber each other (H03, H04, H06).
   Future<OfflineDownloadTask> enqueueChapter({
     required String bookId,
     required String bookTitle,
@@ -712,21 +1088,84 @@ class OfflineDownloadManager {
     String? chapterKey,
     int contentVersion = 1,
     int orderIndex = 0,
+    bool forceContentRefresh = false,
+    OfflineAccessPolicy? accessPolicy,
   }) => store.serial(() async {
+    final source = sourceLookup(sourceId);
+    final auth = OfflineAuthScope.evaluateDownloadAccess(
+      source: source,
+      cookieStore: cookieStore,
+      explicitPolicy: accessPolicy,
+    );
+
+    final mSnap = await manifestStore.load();
+    final existingManifest = mSnap.find(bookId, chapterId);
+    var effectiveVersion = contentVersion;
+    if (forceContentRefresh &&
+        existingManifest != null &&
+        effectiveVersion <= existingManifest.contentVersion) {
+      effectiveVersion = existingManifest.contentVersion + 1;
+    }
+
+    final effScopeKey = auth.policy == OfflineAccessPolicy.accountScoped
+        ? auth.authScopeKey
+        : '';
     final taskKey = OfflineDownloadTask.computeTaskKey(
       bookId: bookId,
       sourceId: sourceId,
       chapterId: chapterId,
-      contentVersion: contentVersion,
+      contentVersion: effectiveVersion,
+      authScopeKey: effScopeKey,
     );
     _cancelledKeys.remove(taskKey);
     final snap = await queueStore.load();
     final existing = snap.tasks[taskKey];
-    if (existing != null &&
-        (existing.status.isActive ||
-            existing.status == OfflineTaskStatus.completed)) {
+
+    // H04: If the same chapter already has a healthy completed manifest at this
+    // contentVersion and compatible auth scope, update only its display orderIndex
+    // without re-downloading!
+    if (auth.isAllowed &&
+        !forceContentRefresh &&
+        existingManifest != null &&
+        existingManifest.completed &&
+        existingManifest.contentVersion == effectiveVersion &&
+        !existingManifest.authFrozen &&
+        existingManifest.authScopeKey == effScopeKey) {
+      final vault = await store.vaultDirectory();
+      final integrity = await existingManifest.verifyFilesOnDisk(vault);
+      if (integrity.isHealthy) {
+        if (existingManifest.orderIndex != orderIndex ||
+            existingManifest.chapterTitle != chapterTitle) {
+          final updatedManifest = existingManifest.copyWith(
+            orderIndex: orderIndex,
+            chapterTitle: chapterTitle,
+          );
+          final nextM = Map<String, OfflineChapterManifest>.from(
+            mSnap.manifests,
+          )..[existingManifest.manifestKey] = updatedManifest;
+          await manifestStore.save(OfflineManifestSnapshot(manifests: nextM));
+        }
+        if (existing != null &&
+            existing.status == OfflineTaskStatus.completed) {
+          if (existing.orderIndex != orderIndex) {
+            final updatedTask = existing.copyWith(
+              orderIndex: orderIndex,
+              updatedAt: DateTime.now(),
+            );
+            final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
+              ..[taskKey] = updatedTask;
+            await queueStore.save(OfflineQueueSnapshot(tasks: next));
+            return updatedTask;
+          }
+          return existing;
+        }
+      }
+    }
+
+    if (existing != null && existing.status.isActive && auth.isAllowed) {
       return existing;
     }
+
     final effKey = (chapterKey != null && chapterKey.isNotEmpty)
         ? chapterKey
         : sha256
@@ -743,10 +1182,21 @@ class OfflineDownloadManager {
       chapterTitle: chapterTitle,
       chapterUrl: chapterUrl,
       chapterKey: effKey,
-      contentVersion: contentVersion,
+      contentVersion: effectiveVersion,
       orderIndex: orderIndex,
-      status: OfflineTaskStatus.queued,
-      verifiedPages: existing?.verifiedPages ?? const {},
+      status: auth.isAllowed
+          ? OfflineTaskStatus.queued
+          : OfflineTaskStatus.waitingAuth,
+      verifiedPages: (existing != null &&
+              existing.contentVersion == effectiveVersion &&
+              existing.authScopeKey == effScopeKey)
+          ? existing.verifiedPages
+          : const {},
+      lastError: auth.isAllowed ? null : auth.reason,
+      accessPolicy: auth.policy,
+      authScopeKey: effScopeKey,
+      authFrozen: !auth.isAllowed,
+      authFrozenReason: auth.isAllowed ? null : auth.reason,
       updatedAt: DateTime.now(),
     );
     final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
@@ -810,18 +1260,29 @@ class OfflineDownloadManager {
   }) {
     final inFlight = _runningTasks[taskKey];
     if (inFlight != null) return inFlight;
-    final future = _runTaskImpl(
+    final future = _runTaskTracked(
       taskKey,
       parentToken: parentToken,
       abortAfterPageWithPartialNext: abortAfterPageWithPartialNext,
     );
     _runningTasks[taskKey] = future;
-    future.whenComplete(() {
-      if (identical(_runningTasks[taskKey], future)) {
-        _runningTasks.remove(taskKey);
-      }
-    });
     return future;
+  }
+
+  Future<OfflineDownloadTask> _runTaskTracked(
+    String taskKey, {
+    RequestToken? parentToken,
+    int? abortAfterPageWithPartialNext,
+  }) async {
+    try {
+      return await _runTaskImpl(
+        taskKey,
+        parentToken: parentToken,
+        abortAfterPageWithPartialNext: abortAfterPageWithPartialNext,
+      );
+    } finally {
+      _runningTasks.remove(taskKey);
+    }
   }
 
   Future<OfflineDownloadTask> _runTaskImpl(
@@ -837,6 +1298,58 @@ class OfflineDownloadManager {
         _cancelledKeys.contains(taskKey)) {
       return task;
     }
+    if (task.status == OfflineTaskStatus.completed) {
+      return task;
+    }
+
+    // H06: Enforce authorization scope & account isolation BEFORE any network call!
+    final liveSource = sourceLookup(task.sourceId);
+    final authDecision = OfflineAuthScope.evaluateDownloadAccess(
+      source: liveSource,
+      cookieStore: cookieStore,
+      explicitPolicy: task.accessPolicy == OfflineAccessPolicy.unknown
+          ? OfflineAccessPolicy.unknown
+          : (task.accessPolicy == OfflineAccessPolicy.accountScoped
+                ? OfflineAccessPolicy.accountScoped
+                : null),
+    );
+    if (!authDecision.isAllowed) {
+      task = task.copyWith(
+        status: OfflineTaskStatus.waitingAuth,
+        lastError: authDecision.reason,
+        updatedAt: DateTime.now(),
+      );
+      await _saveTask(task);
+      return task;
+    }
+    if (task.authFrozen) {
+      task = task.copyWith(
+        status: OfflineTaskStatus.waitingAuth,
+        lastError: task.authFrozenReason ?? '任务授权已冻结，请重新核验授权后新建下载',
+        updatedAt: DateTime.now(),
+      );
+      await _saveTask(task);
+      return task;
+    }
+    if (task.accessPolicy == OfflineAccessPolicy.accountScoped &&
+        task.authScopeKey.isNotEmpty &&
+        authDecision.authScopeKey != task.authScopeKey) {
+      const reason = '当前登录账号或站点与创建任务时不一致，已禁止以新账号继续原任务';
+      task = task.copyWith(
+        status: OfflineTaskStatus.waitingAuth,
+        authFrozen: true,
+        authFrozenReason: reason,
+        lastError: reason,
+        updatedAt: DateTime.now(),
+      );
+      await _saveTask(task);
+      return task;
+    }
+    final effectiveAccessPolicy = authDecision.policy;
+    final effectiveAuthScopeKey =
+        effectiveAccessPolicy == OfflineAccessPolicy.accountScoped
+        ? authDecision.authScopeKey
+        : '';
 
     final token =
         parentToken?.createChild(suffix: taskKey) ??
@@ -1025,6 +1538,8 @@ class OfflineDownloadManager {
         completedAt: DateTime.now(),
         pages: orderedPages,
         completed: true,
+        accessPolicy: effectiveAccessPolicy,
+        authScopeKey: effectiveAuthScopeKey,
       );
       final integrity = await manifest.verifyFilesOnDisk(vault);
       if (!integrity.isHealthy) {
@@ -1044,13 +1559,37 @@ class OfflineDownloadManager {
         return (await queueStore.load()).tasks[taskKey] ?? task;
       }
 
-      final mSnap = await manifestStore.load();
-      final nextManifests = Map<String, OfflineChapterManifest>.from(
-        mSnap.manifests,
-      )..[manifest.manifestKey] = manifest;
-      await manifestStore.save(
-        OfflineManifestSnapshot(manifests: nextManifests),
-      );
+      // Atomic manifest switch: old contentVersion stays readable until this
+      // exact save succeeds (H04).
+      OfflineChapterManifest? supersededManifest;
+      await store.serial(() async {
+        final mSnap = await manifestStore.load();
+        final prev = mSnap.manifests[manifest.manifestKey];
+        if (prev != null && prev.contentVersion != manifest.contentVersion) {
+          supersededManifest = prev;
+        }
+        final nextManifests = Map<String, OfflineChapterManifest>.from(
+          mSnap.manifests,
+        )..[manifest.manifestKey] = manifest;
+        await manifestStore.save(
+          OfflineManifestSnapshot(manifests: nextManifests),
+        );
+      });
+
+      // Best-effort cleanup of superseded version directory ONLY when idle.
+      if (supersededManifest != null) {
+        final prevDir = _chapterDirFor(
+          vault,
+          bookId: supersededManifest!.bookId,
+          chapterId: supersededManifest!.chapterId,
+          contentVersion: supersededManifest!.contentVersion,
+        );
+        if (await prevDir.exists() && !MediaCacheBudget.busy(prevDir.path)) {
+          try {
+            await prevDir.delete(recursive: true);
+          } catch (_) {}
+        }
+      }
 
       task = task.copyWith(
         status: OfflineTaskStatus.completed,
@@ -1342,19 +1881,81 @@ class OfflineDownloadManager {
     return reclaimed;
   }
 
+  /// Freezes in-flight tasks for [sourceId] when credentials change, logout
+  /// occurs, or source is disabled (H06). Never deletes completed offline files.
+  Future<void> freezeTasksForSource(
+    String sourceId, {
+    required String reason,
+  }) => store.serial(() async {
+    final qSnap = await queueStore.load();
+    var qChanged = false;
+    final nextQ = <String, OfflineDownloadTask>{};
+    qSnap.tasks.forEach((k, t) {
+      if (t.sourceId == sourceId &&
+          t.status != OfflineTaskStatus.completed &&
+          t.status != OfflineTaskStatus.cancelled) {
+        _activeTokens.remove(k)?.cancel(reason: 'auth_frozen');
+        qChanged = true;
+        nextQ[k] = t.copyWith(
+          status: OfflineTaskStatus.waitingAuth,
+          authFrozen: true,
+          authFrozenReason: reason,
+          lastError: reason,
+          updatedAt: DateTime.now(),
+        );
+      } else {
+        nextQ[k] = t;
+      }
+    });
+    if (qChanged) {
+      await queueStore.save(OfflineQueueSnapshot(tasks: nextQ));
+    }
+  });
+
+  /// Rebinds references after a confirmed source migration while enforcing strict
+  /// account/origin isolation for restricted content (H06):
+  /// - Public manifests safely migrate `sourceId` to [toSource.id].
+  /// - Account-scoped manifests with a different origin or account are NEVER
+  ///   reassigned to [toSource] and NEVER deleted; they stay under original
+  ///   `sourceId`/`authScopeKey` with `authFrozen: true`.
+  /// - Active/restricted queue tasks are cancelled and frozen in `waitingAuth`.
   Future<void> migrateSourceReferences(
     String fromSourceId,
     BookSource toSource,
-  ) async {
+  ) => store.serial(() async {
+    final toScopeKey = OfflineAuthScope.hasActiveCredentials(toSource, cookieStore)
+        ? OfflineAuthScope.computeScopeKey(toSource, cookieStore)
+        : '';
+
     final mSnap = await manifestStore.load();
     var mChanged = false;
     final nextM = <String, OfflineChapterManifest>{};
     mSnap.manifests.forEach((k, m) {
-      if (m.sourceId == fromSourceId) {
+      if (m.sourceId != fromSourceId) {
+        nextM[k] = m;
+        return;
+      }
+      if (m.accessPolicy == OfflineAccessPolicy.publicContent) {
         mChanged = true;
         nextM[k] = m.copyWith(sourceId: toSource.id);
+      } else if (m.accessPolicy == OfflineAccessPolicy.accountScoped &&
+          m.authScopeKey.isNotEmpty &&
+          toScopeKey == m.authScopeKey &&
+          toSource.enabled) {
+        mChanged = true;
+        nextM[k] = m.copyWith(
+          sourceId: toSource.id,
+          authFrozen: false,
+          clearAuthFrozenReason: true,
+        );
       } else {
-        nextM[k] = m;
+        // Different origin/account or logged out: NEVER reassign ownership to
+        // new account/source and NEVER delete original account's offline files!
+        mChanged = true;
+        nextM[k] = m.copyWith(
+          authFrozen: true,
+          authFrozenReason: '书源已跨域或更换账号重绑，原账号离线成品已冻结保护，不会归属新账号（原文件未删除）',
+        );
       }
     });
     if (mChanged) {
@@ -1365,21 +1966,39 @@ class OfflineDownloadManager {
     var qChanged = false;
     final nextQ = <String, OfflineDownloadTask>{};
     qSnap.tasks.forEach((k, t) {
-      if (t.sourceId == fromSourceId) {
+      if (t.sourceId != fromSourceId) {
+        nextQ[k] = t;
+        return;
+      }
+      _activeTokens.remove(k)?.cancel(reason: 'source_migrated');
+      if (t.accessPolicy == OfflineAccessPolicy.publicContent) {
         qChanged = true;
         nextQ[k] = t.copyWith(
           sourceId: toSource.id,
           status: t.status.isActive ? OfflineTaskStatus.waitingAuth : t.status,
-          lastError: t.status.isActive ? '书源已重绑，请重新授权后继续下载' : t.lastError,
+          lastError: t.status.isActive ? '书源已重绑，请确认后继续下载' : t.lastError,
         );
       } else {
-        nextQ[k] = t;
+        // Account-scoped task: freeze without reassigning to new account!
+        qChanged = true;
+        const reason = '书源或账号作用域已变更，旧账号下载任务已冻结，不会以新账号继续';
+        nextQ[k] = t.copyWith(
+          status: t.status == OfflineTaskStatus.completed
+              ? t.status
+              : OfflineTaskStatus.waitingAuth,
+          authFrozen: true,
+          authFrozenReason: reason,
+          lastError: t.status == OfflineTaskStatus.completed
+              ? t.lastError
+              : reason,
+          updatedAt: DateTime.now(),
+        );
       }
     });
     if (qChanged) {
       await queueStore.save(OfflineQueueSnapshot(tasks: nextQ));
     }
-  }
+  });
 
   Future<({int chapterCount, int bytes})> countImpactBySources(
     Set<String> sourceIds,
@@ -1786,11 +2405,17 @@ class OfflinePageReadResult {
 }
 
 /// Strictly local-first offline reader loader. Guarantees ZERO network calls
-/// when reading downloaded chapters in offline / airplane mode (M3-C).
+/// when reading downloaded chapters in offline / airplane mode (M3-C, H06).
 class OfflineReaderResolver {
-  OfflineReaderResolver(this.store);
+  OfflineReaderResolver(
+    this.store, {
+    this.sourceLookup,
+    this.cookieStore,
+  });
 
   final LibraryStore store;
+  final BookSource? Function(String sourceId)? sourceLookup;
+  final SourceCookieStore? cookieStore;
   late final OfflineManifestStore _manifestStore = OfflineManifestStore(store);
 
   Future<List<OfflineChapterManifest>> loadOfflineChapters(
@@ -1798,6 +2423,53 @@ class OfflineReaderResolver {
   ) async {
     final snap = await _manifestStore.load();
     return snap.chaptersForBook(bookId);
+  }
+
+  /// Evaluates H06 read authorization for an offline chapter manifest.
+  OfflineAuthDecision checkReadAccess(
+    OfflineChapterManifest manifest, {
+    BookSource? source,
+    SourceCookieStore? cookieStoreOverride,
+  }) {
+    final effectiveSource = source ?? sourceLookup?.call(manifest.sourceId);
+    return OfflineAuthScope.evaluateOfflineReadAccess(
+      manifest: manifest,
+      source: effectiveSource,
+      cookieStore: cookieStoreOverride ?? cookieStore,
+    );
+  }
+
+  /// Returns only offline chapters for [bookId] that are currently authorized
+  /// to read, plus any denied/frozen manifests with explicit reasons (never deletes!).
+  Future<
+    ({
+      List<OfflineChapterManifest> readable,
+      Map<String, OfflineAuthDecision> denied,
+    })
+  >
+  loadAuthorizedOfflineChapters(
+    String bookId, {
+    BookSource? Function(String sourceId)? sourceLookupOverride,
+    SourceCookieStore? cookieStoreOverride,
+  }) async {
+    final all = await loadOfflineChapters(bookId);
+    final readable = <OfflineChapterManifest>[];
+    final denied = <String, OfflineAuthDecision>{};
+    final lookup = sourceLookupOverride ?? sourceLookup;
+    final cookies = cookieStoreOverride ?? cookieStore;
+    for (final m in all) {
+      final decision = OfflineAuthScope.evaluateOfflineReadAccess(
+        manifest: m,
+        source: lookup?.call(m.sourceId),
+        cookieStore: cookies,
+      );
+      if (decision.isAllowed) {
+        readable.add(m);
+      } else {
+        denied[m.manifestKey] = decision;
+      }
+    }
+    return (readable: readable, denied: denied);
   }
 
   int resolveOfflineChapterIndex(
