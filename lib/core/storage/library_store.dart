@@ -162,6 +162,8 @@ class LibraryStore {
   static const _parentGroupsKey = 'lumina_parent_groups_v1';
   static const _collectionsKey = 'lumina_collections_v1';
   static const _globalSearchSourcesKey = 'lumina_global_search_sources_v1';
+  static const _globalSearchPresetConfiguredKey =
+      'lumina_global_search_preset_configured_v1';
 
   static const List<int> _coverPalette = [
     0xFF274060,
@@ -401,6 +403,32 @@ class LibraryStore {
       if (RestoreJournal.active) rethrow;
     }
   });
+
+  Future<bool?> loadGlobalSearchPresetConfigured() => serial(() async {
+    try {
+      final prefs = await _preferences();
+      if (!prefs.containsKey(_globalSearchPresetConfiguredKey)) return null;
+      return prefs.getBool(_globalSearchPresetConfiguredKey);
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+      return null;
+    }
+  });
+
+  Future<void> saveGlobalSearchPresetConfigured(bool? configured) => serial(
+    () async {
+      try {
+        final prefs = await _preferences();
+        final ok = configured == null
+            ? (!prefs.containsKey(_globalSearchPresetConfiguredKey) ||
+                  await prefs.remove(_globalSearchPresetConfiguredKey))
+            : await prefs.setBool(_globalSearchPresetConfiguredKey, configured);
+        if (!ok) throw StateError('设置写入失败');
+      } catch (_) {
+        if (RestoreJournal.active) rethrow;
+      }
+    },
+  );
 
   /// Stores a user-picked wallpaper safely inside the app vault so it persists
   /// even if the original photo is moved or Android clears FilePicker cache.

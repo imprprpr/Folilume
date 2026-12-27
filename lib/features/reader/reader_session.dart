@@ -23,9 +23,11 @@ class ReaderSession {
         : book.format == BookFormat.pdf
         ? LocationKind.pdf
         : LocationKind.comic;
-    return value?.kind == kind && value?.revision == book.fileHash
-        ? value
-        : null;
+    final revisionOk =
+        value?.revision == book.fileHash ||
+        (value?.revision != null &&
+            book.compatRevisions.contains(value!.revision));
+    return value?.kind == kind && revisionOk ? value : null;
   }
 
   int get page {
@@ -36,14 +38,28 @@ class ReaderSession {
 
   static String key(String identity) =>
       sha256.convert(utf8.encode(identity)).toString();
-  static int resolveChapter(List<String> keys, String? key, int fallback) {
+  static int resolveChapter(
+    List<String> keys,
+    String? key,
+    int fallback, {
+    Map<String, String> legacyKeyMap = const {},
+  }) {
     if (keys.isEmpty) return 0;
     if (key != null && key.isNotEmpty) {
-      if (fallback >= 0 && fallback < keys.length && keys[fallback] == key) {
-        return fallback;
+      final mapped = legacyKeyMap[key];
+      final candidates = <String>[
+        key,
+        if (mapped != null && mapped.isNotEmpty && mapped != key) mapped,
+      ];
+      for (final candidate in candidates) {
+        if (fallback >= 0 &&
+            fallback < keys.length &&
+            keys[fallback] == candidate) {
+          return fallback;
+        }
+        final index = keys.indexOf(candidate);
+        if (index >= 0) return index;
       }
-      final index = keys.indexOf(key);
-      if (index >= 0) return index;
     }
     return fallback.clamp(0, keys.length - 1);
   }

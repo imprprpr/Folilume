@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/book.dart';
+import '../../core/sources/source_identity.dart';
 import '../../core/storage/library_store.dart';
 import '../../core/storage/reading_progress_store.dart';
 import '../../core/storage/store_provider.dart';
@@ -794,26 +795,68 @@ class LibraryNotifier extends Notifier<LibraryState> {
     bool favorite = false,
     List<String> collections = const [],
   }) => _commit<BookItem?>(null, () async {
+    final store = ref.read(libraryStoreProvider);
+    var resolvedSourceId = sourceId;
+    SourceIdentityMap aliasMap = const SourceIdentityMap();
+    if (store.usesSeparatedProgress) {
+      try {
+        aliasMap = await SourceIdentityStore(store).load();
+        final resolved = aliasMap.resolve(sourceId);
+        if (resolved.isNotEmpty) resolvedSourceId = resolved;
+      } catch (_) {}
+    }
+
+    final incomingWorkKey = SourceIdentity.extractWorkKey(bookUrl);
     final current = List<BookItem>.from(state.books);
-    final existing = current.cast<BookItem?>().firstWhere(
-      (b) =>
-          b?.format == BookFormat.onlineManga &&
-          b?.remoteBookUrl == bookUrl &&
-          b?.sourceId == sourceId,
-      orElse: () => null,
-    );
+    final existing = current.cast<BookItem?>().firstWhere((b) {
+      if (b == null || b.format != BookFormat.onlineManga) return false;
+      final bookSid = b.sourceId?.trim() ?? '';
+      final bookResolvedSid = aliasMap.resolve(bookSid);
+      final sameSource =
+          bookSid == sourceId ||
+          bookSid == resolvedSourceId ||
+          bookResolvedSid == resolvedSourceId;
+      if (!sameSource) return false;
+      if (b.remoteBookUrl == bookUrl) return true;
+      if (b.urlAliases.contains(bookUrl)) return true;
+      if (incomingWorkKey.isNotEmpty &&
+          b.remoteWorkId != null &&
+          b.remoteWorkId == incomingWorkKey) {
+        return true;
+      }
+      return false;
+    }, orElse: () => null);
 
     if (existing != null) {
-      if (favorite || collections.isNotEmpty) {
+      final needsUpdate =
+          favorite ||
+          collections.isNotEmpty ||
+          existing.sourceId != resolvedSourceId ||
+          (existing.remoteBookUrl != bookUrl && bookUrl.isNotEmpty);
+      if (needsUpdate) {
         final index = current.indexWhere((b) => b.id == existing.id);
         final mergedCollections = {
           ...existing.collections,
           ...collections,
         }.toList();
+        final mergedAliases = <String>{
+          ...existing.urlAliases,
+          if (existing.remoteBookUrl != null &&
+              existing.remoteBookUrl!.isNotEmpty &&
+              existing.remoteBookUrl != bookUrl)
+            existing.remoteBookUrl!,
+        }.toList(growable: false);
         final updated = existing.copyWith(
+          sourceId: resolvedSourceId,
+          sourceName: sourceName.isNotEmpty ? sourceName : existing.sourceName,
+          remoteBookUrl: bookUrl.isNotEmpty ? bookUrl : existing.remoteBookUrl,
+          remoteWorkId:
+              existing.remoteWorkId ??
+              (incomingWorkKey.isNotEmpty ? incomingWorkKey : null),
+          urlAliases: mergedAliases,
           isFavorite: existing.isFavorite || favorite,
           collections: mergedCollections,
-          remoteCoverUrl: coverUrl,
+          remoteCoverUrl: coverUrl ?? existing.remoteCoverUrl,
           remoteHeaders: headers.isEmpty ? null : headers,
         );
         current[index] = updated;
@@ -823,7 +866,9 @@ class LibraryNotifier extends Notifier<LibraryState> {
       return existing;
     }
 
-    final digest = sha256.convert(utf8.encode('$sourceId|$bookUrl')).toString();
+    final digest = sha256
+        .convert(utf8.encode('$resolvedSourceId|$bookUrl'))
+        .toString();
     final id = 'manga_${digest.substring(0, 16)}';
     const palette = [
       0xFF274060,
@@ -850,16 +895,16 @@ class LibraryNotifier extends Notifier<LibraryState> {
       accentColorValue: palette[colorIndex],
       addedAt: DateTime.now(),
       remoteBookUrl: bookUrl,
-      sourceId: sourceId,
+      sourceId: resolvedSourceId,
       sourceName: sourceName,
       remoteCoverUrl: coverUrl,
       remoteHeaders: headers,
+      remoteWorkId: incomingWorkKey.isNotEmpty ? incomingWorkKey : null,
       isFavorite: favorite || collections.isNotEmpty,
       collections: collections,
     );
 
     current.insert(0, book);
-    final store = ref.read(libraryStoreProvider);
     if (store.usesSeparatedProgress) {
       await store.unmarkDeletedProgress([book.id]);
     }

@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
+import '../../core/sources/source_identity.dart';
+import '../../core/storage/storage_manager_service.dart';
 import 'book_source_detail_screen.dart';
 import 'discover_providers.dart';
 
@@ -110,73 +112,144 @@ class _BookSourceManagerSheetState
     }
   }
 
+  String _buildImpactNotice(SourceImpactReport impact) {
+    final parts = <String>[];
+    if (impact.affectedBooks.isNotEmpty) {
+      parts.add('关联书架作品 ${impact.affectedBooks.length} 本');
+    }
+    if (impact.inGlobalSearchPreset) {
+      parts.add('已被全局搜索预设引用');
+    }
+    if (impact.affectedFollowCount > 0) {
+      parts.add('关联追更 ${impact.affectedFollowCount} 本');
+    }
+    if (impact.offlineChapterCount > 0) {
+      parts.add(
+        '离线章节 ${impact.offlineChapterCount} 章（${StorageUsageBreakdown.formatBytes(impact.offlineBytes)}）',
+      );
+    }
+    if (parts.isEmpty) return '';
+    return '\n\n影响范围：${parts.join(' · ')}。\n删除书源不会删除书架书目、书签、进度或离线成品。';
+  }
+
   Future<void> _confirmDeleteParentGroup(
     String groupName,
     int childCount,
   ) async {
-    final confirmed = await showDialog<bool>(
+    final sources = ref.read(bookSourcesProvider);
+    final childIds = sources
+        .where((s) => s.effectiveParentGroup == groupName)
+        .map((s) => s.id)
+        .toSet();
+    final impact = await ref
+        .read(bookSourcesProvider.notifier)
+        .computeDeleteImpact(childIds);
+    if (!mounted) return;
+    final impactText = _buildImpactNotice(impact);
+    final choice = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除父书源'),
         content: Text(
-          childCount > 0
-              ? '确定直接删除父书源「$groupName」以及其下属的 $childCount 条子书源吗？此操作不可撤销。'
-              : '确定删除空父书源「$groupName」吗？',
+          (childCount > 0
+                  ? '确定处理父书源「$groupName」及其下属 $childCount 条子书源吗？'
+                  : '确定删除空父书源「$groupName」吗？') +
+              impactText,
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
             child: const Text('取消'),
           ),
+          if (childIds.isNotEmpty)
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'disable'),
+              child: const Text('仅停用全部'),
+            ),
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(ctx).colorScheme.error,
               foregroundColor: Theme.of(ctx).colorScheme.onError,
             ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('彻底删除'),
+            onPressed: () => Navigator.pop(ctx, 'delete'),
+            child: const Text('删除（保留记录）'),
           ),
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted || choice == null || choice == 'cancel') return;
+    if (choice == 'disable') {
+      final notifier = ref.read(bookSourcesProvider.notifier);
+      for (final id in childIds) {
+        await notifier.toggleEnabled(id, false);
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已停用父书源「$groupName」下 ${childIds.length} 条书源')),
+      );
+      return;
+    }
     final removed = await ref
         .read(bookSourcesProvider.notifier)
         .removeParentGroup(groupName);
     if (!mounted || removed < 0) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已删除父书源「$groupName」（共移出 $removed 条子书源）')),
+      SnackBar(content: Text('已删除父书源「$groupName」（共移出 $removed 条子书源，书架记录已保留）')),
     );
   }
 
   Future<void> _confirmBatchDelete() async {
     if (_selectedIds.isEmpty) return;
     final count = _selectedIds.length;
-    final confirmed = await showDialog<bool>(
+    final targetIds = Set<String>.from(_selectedIds);
+    final impact = await ref
+        .read(bookSourcesProvider.notifier)
+        .computeDeleteImpact(targetIds);
+    if (!mounted) return;
+    final impactText = _buildImpactNotice(impact);
+    final choice = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('批量删除书源'),
-        content: Text('确定删除已勾选的 $count 条书源吗？'),
+        content: Text('确定处理已勾选的 $count 条书源吗？$impactText'),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
             child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'disable'),
+            child: const Text('仅停用'),
           ),
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(ctx).colorScheme.error,
               foregroundColor: Theme.of(ctx).colorScheme.onError,
             ),
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () => Navigator.pop(ctx, 'delete'),
             child: Text('删除 ($count)'),
           ),
         ],
       ),
     );
-    if (!mounted || confirmed != true) return;
+    if (!mounted || choice == null || choice == 'cancel') return;
+    if (choice == 'disable') {
+      final notifier = ref.read(bookSourcesProvider.notifier);
+      for (final id in targetIds) {
+        await notifier.toggleEnabled(id, false);
+      }
+      if (!mounted) return;
+      setState(() {
+        _selectedIds.clear();
+        _batchMode = false;
+      });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('已停用 $count 条书源')));
+      return;
+    }
     final removed = await ref
         .read(bookSourcesProvider.notifier)
-        .removeSources(Set<String>.from(_selectedIds));
+        .removeSources(targetIds);
     if (!mounted || removed < 0) return;
     setState(() {
       _selectedIds.clear();
@@ -184,7 +257,7 @@ class _BookSourceManagerSheetState
     });
     if (!mounted) return;
     ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('已批量删除 $removed 条书源')));
+        .showSnackBar(SnackBar(content: Text('已批量删除 $removed 条书源（书架记录已保留）')));
   }
 
   @override

@@ -15,6 +15,7 @@ import '../../core/platform/media_save_service.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/request_scheduler.dart';
 import '../../core/sources/scoped_network_image.dart';
+import '../../core/sources/source_identity.dart';
 import '../../core/theme/paper_theme.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
@@ -158,8 +159,21 @@ class _OnlineMangaReaderScreenState
       return;
     }
     final sources = ref.read(bookSourcesProvider);
+    final store = ref.read(libraryStoreProvider);
+    var resolvedSourceId = sourceId;
+    if (store.usesSeparatedProgress) {
+      try {
+        final aliasMap = await SourceIdentityStore(store).load();
+        final mapped = aliasMap.resolve(sourceId);
+        if (mapped.isNotEmpty) resolvedSourceId = mapped;
+      } catch (_) {}
+    }
     final source = sources.cast<BookSource?>().firstWhere(
-      (s) => s?.id == sourceId,
+      (s) =>
+          s != null &&
+          (s.id == resolvedSourceId ||
+              s.id == sourceId ||
+              s.legacyIds.contains(sourceId)),
       orElse: () => null,
     );
     if (source == null) {
@@ -225,6 +239,7 @@ class _OnlineMangaReaderScreenState
         keys,
         saved?.chapterKey,
         _session.chapter,
+        legacyKeyMap: widget.book.legacyChapterKeys,
       );
       final targetPage =
           target == _session.chapter || keys[target] == saved?.chapterKey

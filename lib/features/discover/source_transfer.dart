@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
+import '../../core/sources/source_identity.dart';
 import '../../core/sources/source_import_export.dart';
 import 'discover_providers.dart';
 
@@ -175,204 +176,297 @@ Future<void> _previewAndCommitImport(
     return;
   }
 
+  final existingSources = ref.read(bookSourcesProvider);
+  final plan = SourceImportPlanner.plan(
+    existing: existingSources,
+    incoming: previews.map((p) => p.source).toList(growable: false),
+  );
   final scriptCount = previews.where((p) => p.usesScriptEngine).length;
   final nativeCount = previews.length - scriptCount;
 
-  final selected = <int>{for (var i = 0; i < previews.length; i++) i};
+  final selected = <int>{
+    for (var i = 0; i < previews.length; i++)
+      if (plan.items[i].classification != SourceImportClassification.invalid &&
+          plan.items[i].classification != SourceImportClassification.identical)
+        i,
+  };
+  if (selected.isEmpty) {
+    selected.addAll(List.generate(previews.length, (i) => i));
+  }
+  final actionOverrides = <int, SourceImportAction>{};
 
   var useUnifiedParent = true;
 
-  final confirmed = await showInputDialog<(List<BookSource>, String?)>(
-    context: context,
-    builder: (ctx, dialogRef, fields) {
-      final parentCtrl = fields.controller(
-        'parentCtrl',
-        text:
-            (suggestedParentName != null &&
-                suggestedParentName.trim().isNotEmpty)
-            ? suggestedParentName.trim()
-            : (existingGroups.isNotEmpty
-                  ? existingGroups.first
-                  : BookSource.defaultParentGroup),
-      );
-      return StatefulBuilder(
-        builder: (ctx, setModalState) {
-          final scheme = Theme.of(ctx).colorScheme;
-          return AlertDialog(
-            title: Text('书源导入预览 (${previews.length} 条)'),
-            content: SizedBox(
-              width: 540,
-              height: 480,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SwitchListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('统一归入自定义父书源'),
-                    subtitle: const Text('方便后续折叠管理或一键整组删除'),
-                    value: useUnifiedParent,
-                    onChanged: (v) => setModalState(() => useUnifiedParent = v),
-                  ),
-                  if (useUnifiedParent) ...[
-                    TextField(
-                      controller: parentCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '父书源名称（可自定义命名）',
-                        isDense: true,
-                      ),
-                    ),
-                    if (existingGroups.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            for (final g in existingGroups) ...[
-                              ActionChip(
-                                visualDensity: VisualDensity.compact,
-                                label: Text(g),
-                                onPressed: () =>
-                                    setModalState(() => parentCtrl.text = g),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-                  ],
-                  const SizedBox(height: 8),
-                  Text(
-                    'OPDS / JSON：$nativeCount 条 · 网页脚本源：$scriptCount 条',
-                    style: Theme.of(ctx).textTheme.bodySmall
-                        ?.copyWith(color: scheme.onSurfaceVariant),
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
+  final confirmed =
+      await showInputDialog<
+        (List<BookSource>, String?, Map<int, SourceImportAction>)
+      >(
+        context: context,
+        builder: (ctx, dialogRef, fields) {
+          final parentCtrl = fields.controller(
+            'parentCtrl',
+            text:
+                (suggestedParentName != null &&
+                    suggestedParentName.trim().isNotEmpty)
+                ? suggestedParentName.trim()
+                : (existingGroups.isNotEmpty
+                      ? existingGroups.first
+                      : BookSource.defaultParentGroup),
+          );
+          return StatefulBuilder(
+            builder: (ctx, setModalState) {
+              final scheme = Theme.of(ctx).colorScheme;
+              return AlertDialog(
+                title: Text('书源导入预览 (${previews.length} 条)'),
+                content: SizedBox(
+                  width: 540,
+                  height: 480,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (nativeCount > 0)
-                        ActionChip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('仅标准源 ($nativeCount)'),
-                          onPressed: () {
-                            setModalState(() {
-                              selected
-                                ..clear()
-                                ..addAll([
-                                  for (var i = 0; i < previews.length; i++)
-                                    if (!previews[i].usesScriptEngine) i,
-                                ]);
-                            });
-                          },
-                        ),
-                      if (scriptCount > 0)
-                        ActionChip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('仅脚本源 ($scriptCount)'),
-                          onPressed: () {
-                            setModalState(() {
-                              selected
-                                ..clear()
-                                ..addAll([
-                                  for (var i = 0; i < previews.length; i++)
-                                    if (previews[i].usesScriptEngine) i,
-                                ]);
-                            });
-                          },
-                        ),
-                      ActionChip(
-                        visualDensity: VisualDensity.compact,
-                        label: Text('全选 (${previews.length})'),
-                        onPressed: () {
-                          setModalState(() {
-                            selected.addAll(
-                              List.generate(previews.length, (i) => i),
-                            );
-                          });
-                        },
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('统一归入自定义父书源'),
+                        subtitle: const Text('方便后续折叠管理或一键整组删除'),
+                        value: useUnifiedParent,
+                        onChanged: (v) =>
+                            setModalState(() => useUnifiedParent = v),
                       ),
-                      ActionChip(
-                        visualDensity: VisualDensity.compact,
-                        label: const Text('清空'),
-                        onPressed: () => setModalState(selected.clear),
+                      if (useUnifiedParent) ...[
+                        TextField(
+                          controller: parentCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '父书源名称（可自定义命名）',
+                            isDense: true,
+                          ),
+                        ),
+                        if (existingGroups.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                for (final g in existingGroups) ...[
+                                  ActionChip(
+                                    visualDensity: VisualDensity.compact,
+                                    label: Text(g),
+                                    onPressed: () => setModalState(
+                                      () => parentCtrl.text = g,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                      const SizedBox(height: 8),
+                      Text(
+                        '新增 ${plan.newCount} · 可更新 ${plan.updateCount} · 冲突 ${plan.conflictCount} · 相同 ${plan.identicalCount}（标准源 $nativeCount / 脚本源 $scriptCount）',
+                        style: Theme.of(ctx).textTheme.bodySmall
+                            ?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          if (nativeCount > 0)
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text('仅标准源 ($nativeCount)'),
+                              onPressed: () {
+                                setModalState(() {
+                                  selected
+                                    ..clear()
+                                    ..addAll([
+                                      for (var i = 0; i < previews.length; i++)
+                                        if (!previews[i].usesScriptEngine) i,
+                                    ]);
+                                });
+                              },
+                            ),
+                          if (scriptCount > 0)
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text('仅脚本源 ($scriptCount)'),
+                              onPressed: () {
+                                setModalState(() {
+                                  selected
+                                    ..clear()
+                                    ..addAll([
+                                      for (var i = 0; i < previews.length; i++)
+                                        if (previews[i].usesScriptEngine) i,
+                                    ]);
+                                });
+                              },
+                            ),
+                          if (plan.conflictCount > 0)
+                            ActionChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text('仅冲突 (${plan.conflictCount})'),
+                              onPressed: () {
+                                setModalState(() {
+                                  selected
+                                    ..clear()
+                                    ..addAll([
+                                      for (
+                                        var i = 0;
+                                        i < plan.items.length;
+                                        i++
+                                      )
+                                        if (plan.items[i].classification ==
+                                            SourceImportClassification.conflict)
+                                          i,
+                                    ]);
+                                });
+                              },
+                            ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text('全选 (${previews.length})'),
+                            onPressed: () {
+                              setModalState(() {
+                                selected.addAll(
+                                  List.generate(previews.length, (i) => i),
+                                );
+                              });
+                            },
+                          ),
+                          ActionChip(
+                            visualDensity: VisualDensity.compact,
+                            label: const Text('清空'),
+                            onPressed: () => setModalState(selected.clear),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: previews.length,
+                          itemBuilder: (_, i) {
+                            final item = previews[i];
+                            final planItem = plan.items[i];
+                            final chosenAction =
+                                actionOverrides[i] ?? planItem.defaultAction;
+                            return CheckboxListTile(
+                              dense: true,
+                              value: selected.contains(i),
+                              onChanged: (v) {
+                                setModalState(() {
+                                  if (v == true) {
+                                    selected.add(i);
+                                  } else {
+                                    selected.remove(i);
+                                  }
+                                });
+                              },
+                              title: Text(
+                                '${item.source.name} [${planItem.classification.label}]',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                planItem.classification ==
+                                        SourceImportClassification.conflict
+                                    ? '${planItem.reason} · 策略：${chosenAction.label}'
+                                    : '${item.source.type.label} · ${item.source.displayDomain}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              secondary:
+                                  planItem.classification ==
+                                          SourceImportClassification.conflict ||
+                                      planItem.classification ==
+                                          SourceImportClassification.update
+                                  ? PopupMenuButton<SourceImportAction>(
+                                      tooltip: '选择处理策略',
+                                      icon: const Icon(
+                                        Icons.tune_rounded,
+                                        size: 18,
+                                      ),
+                                      onSelected: (act) => setModalState(
+                                        () => actionOverrides[i] = act,
+                                      ),
+                                      itemBuilder: (_) => [
+                                        if (planItem.matchedExisting != null)
+                                          const PopupMenuItem(
+                                            value: SourceImportAction
+                                                .updateExisting,
+                                            child: Text('更新覆盖（保留永久 ID 与凭据）'),
+                                          ),
+                                        const PopupMenuItem(
+                                          value: SourceImportAction.saveAsNew,
+                                          child: Text('另存为独立新源'),
+                                        ),
+                                        const PopupMenuItem(
+                                          value: SourceImportAction.skip,
+                                          child: Text('跳过'),
+                                        ),
+                                      ],
+                                    )
+                                  : null,
+                            );
+                          },
+                        ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  Expanded(
-                    child: ListView.builder(
-                      itemCount: previews.length,
-                      itemBuilder: (_, i) {
-                        final item = previews[i];
-                        return CheckboxListTile(
-                          dense: true,
-                          value: selected.contains(i),
-                          onChanged: (v) {
-                            setModalState(() {
-                              if (v == true) {
-                                selected.add(i);
-                              } else {
-                                selected.remove(i);
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: selected.isEmpty
+                        ? null
+                        : () {
+                            final orderedIdx = selected.toList()..sort();
+                            final chosen = <BookSource>[];
+                            final mappedOverrides = <int, SourceImportAction>{};
+                            for (var k = 0; k < orderedIdx.length; k++) {
+                              final orig = orderedIdx[k];
+                              chosen.add(previews[orig].source);
+                              if (actionOverrides.containsKey(orig)) {
+                                mappedOverrides[k] = actionOverrides[orig]!;
                               }
-                            });
+                            }
+                            final targetParent = useUnifiedParent
+                                ? parentCtrl.text.trim()
+                                : null;
+                            Navigator.pop(ctx, (
+                              chosen,
+                              targetParent,
+                              mappedOverrides,
+                            ));
                           },
-                          title: Text(
-                            item.source.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            '${item.source.type.label} · ${item.source.displayDomain}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        );
-                      },
-                    ),
+                    child: Text('导入选中 (${selected.length})'),
                   ),
                 ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: selected.isEmpty
-                    ? null
-                    : () {
-                        final chosen = selected
-                            .map((i) => previews[i].source)
-                            .toList();
-                        final targetParent = useUnifiedParent
-                            ? parentCtrl.text.trim()
-                            : null;
-                        Navigator.pop(ctx, (chosen, targetParent));
-                      },
-                child: Text('导入选中 (${selected.length})'),
-              ),
-            ],
+              );
+            },
           );
         },
       );
-    },
-  );
 
   if (!context.mounted || confirmed == null || confirmed.$1.isEmpty) return;
   final added = await ref
       .read(bookSourcesProvider.notifier)
-      .importSources(confirmed.$1, targetParentGroup: confirmed.$2);
+      .importSources(
+        confirmed.$1,
+        targetParentGroup: confirmed.$2,
+        decisionOverrides: confirmed.$3,
+      );
   if (!context.mounted || added < 0) return;
   ScaffoldMessenger.of(context).showSnackBar(
     SnackBar(
       content: Text(
         confirmed.$2 != null && confirmed.$2!.isNotEmpty
-            ? '已导入 $added 条书源至父书源「${confirmed.$2}」'
-            : '已导入 $added 条书源（重复项已自动跳过）',
+            ? '已处理 $added 条书源至父书源「${confirmed.$2}」'
+            : '已处理 $added 条书源（相同项已跳过）',
       ),
     ),
   );

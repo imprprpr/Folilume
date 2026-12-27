@@ -3,6 +3,7 @@ import 'dart:io';
 
 import '../models/book_source.dart';
 import 'legado_rule_normalizer.dart';
+import 'source_identity.dart';
 
 /// Parsed entry preview shown to the user before batch-importing sources.
 class ImportedSourcePreview {
@@ -53,12 +54,10 @@ class SourceImportExport {
         : (decoded is Map ? [decoded] : const <dynamic>[]);
 
     final previews = <ImportedSourcePreview>[];
-    var counter = 0;
 
     for (final item in rawList) {
       if (item is! Map) continue;
       final map = Map<String, dynamic>.from(item);
-      counter++;
 
       // 1. Native Lumina Read BookSource JSON
       if (map.containsKey('baseUrl') && map.containsKey('type')) {
@@ -84,12 +83,39 @@ class SourceImportExport {
                 overrideParentGroup.trim().isNotEmpty)
             ? overrideParentGroup.trim()
             : src.effectiveParentGroup;
+        final computedMatchKey = SourceIdentity.computeMatchKeyFor(
+          type: src.type,
+          baseUrl: src.baseUrl,
+          searchUrlTemplate: src.searchUrlTemplate,
+          ruleJson: ruleJson,
+          listPath: src.listPath,
+          titleKey: src.titleKey,
+          authorKey: src.authorKey,
+          downloadUrlKey: src.downloadUrlKey,
+        );
+        final stableId =
+            (src.id.trim().isEmpty ||
+                SourceIdentity.isLegacyGeneratedId(src.id))
+            ? SourceIdentity.computePermanentId(
+                type: src.type,
+                baseUrl: src.baseUrl,
+                searchUrlTemplate: src.searchUrlTemplate,
+                ruleJson: ruleJson,
+                listPath: src.listPath,
+                titleKey: src.titleKey,
+                authorKey: src.authorKey,
+                downloadUrlKey: src.downloadUrlKey,
+              )
+            : src.id.trim();
+        final mergedLegacy = <String>{
+          ...src.legacyIds,
+          if (src.id.trim().isNotEmpty && src.id.trim() != stableId)
+            src.id.trim(),
+        }.toList(growable: false);
         previews.add(
           ImportedSourcePreview(
             source: BookSource(
-              id: src.id.isEmpty
-                  ? 'imp_${DateTime.now().millisecondsSinceEpoch}_$counter'
-                  : src.id,
+              id: stableId,
               name: src.name,
               description: src.description,
               type: src.type,
@@ -110,6 +136,9 @@ class SourceImportExport {
               rateLimitDownload: src.rateLimitDownload,
               muteNotifications: src.muteNotifications,
               ruleJson: ruleJson,
+              legacyIds: mergedLegacy,
+              matchKey: computedMatchKey,
+              configVersion: src.configVersion,
             ),
             group: resolvedGroup,
             hasUnsupportedScriptRules: false,
@@ -157,29 +186,53 @@ class SourceImportExport {
       final inferredType = hasLegacyScripts
           ? BookSourceType.legadoJs
           : _inferSourceType(url, map);
+      final finalSearch = hasLegacyScripts
+          ? (rawSearch.isNotEmpty ? rawSearch : url)
+          : normalizedSearch;
+      final normalizedRuleJson = hasLegacyScripts
+          ? jsonEncode(LegadoRuleNormalizer.normalize(map))
+          : '';
+      final externalId = (map['id'] ?? '').toString().trim();
+      final computedMatchKey = SourceIdentity.computeMatchKeyFor(
+        type: inferredType,
+        baseUrl: url,
+        searchUrlTemplate: finalSearch,
+        ruleJson: normalizedRuleJson,
+      );
+      final stableId =
+          (externalId.isNotEmpty &&
+              !SourceIdentity.isLegacyGeneratedId(externalId))
+          ? externalId
+          : SourceIdentity.computePermanentId(
+              type: inferredType,
+              baseUrl: url,
+              searchUrlTemplate: finalSearch,
+              ruleJson: normalizedRuleJson,
+            );
+      final legacyIds = <String>[
+        if (externalId.isNotEmpty && externalId != stableId) externalId,
+      ];
 
       previews.add(
         ImportedSourcePreview(
           source: BookSource(
-            id: 'imp_${url.hashCode.abs()}_$counter',
+            id: stableId,
             name: name,
             description: hasLegacyScripts
                 ? '$resolvedGroup · Rhino JS/Jsoup 网页漫画源'
                 : '$resolvedGroup · 批量导入',
             type: inferredType,
             baseUrl: url,
-            searchUrlTemplate: hasLegacyScripts
-                ? (rawSearch.isNotEmpty ? rawSearch : url)
-                : normalizedSearch,
+            searchUrlTemplate: finalSearch,
             parentGroup: resolvedGroup,
             enabled: enabled,
             userAgent: ua,
             cookieHeader: (map['cookieHeader'] ?? map['httpCookie'] ?? '')
                 .toString()
                 .trim(),
-            ruleJson: hasLegacyScripts
-                ? jsonEncode(LegadoRuleNormalizer.normalize(map))
-                : '',
+            ruleJson: normalizedRuleJson,
+            legacyIds: legacyIds,
+            matchKey: computedMatchKey,
           ),
           group: resolvedGroup,
           hasUnsupportedScriptRules: false,
@@ -254,6 +307,9 @@ class SourceImportExport {
       'userAgent': s.userAgent,
       'rateLimitDownload': s.rateLimitDownload,
       'muteNotifications': s.muteNotifications,
+      if (s.legacyIds.isNotEmpty) 'legacyIds': s.legacyIds,
+      if (s.matchKey.isNotEmpty) 'matchKey': s.matchKey,
+      if (s.configVersion != 1) 'configVersion': s.configVersion,
     };
     if (fields.values.whereType<String>().any(_requiresReview)) {
       throw const FormatException('书源含可能的私密参数，请检查后再分享');

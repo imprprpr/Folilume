@@ -1,5 +1,7 @@
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
+
 import '../sources/user_agent_resolver.dart';
 
 enum BookSourceType {
@@ -44,6 +46,9 @@ class BookSource {
     this.rateLimitDownload = false,
     this.muteNotifications = false,
     this.ruleJson = '',
+    this.legacyIds = const [],
+    this.matchKey = '',
+    this.configVersion = 1,
   });
 
   static const defaultParentGroup = '默认父书源';
@@ -78,6 +83,15 @@ class BookSource {
   /// 原始 Legado 书源 JSON（含 ruleSearch / ruleBookInfo / ruleToc / ruleContent）。
   /// 仅 `BookSourceType.legadoJs` 使用，由 Android 侧 Rhino + Jsoup 引擎执行。
   final String ruleJson;
+
+  /// Historical source IDs merged or migrated into this permanent source ID (M1).
+  final List<String> legacyIds;
+
+  /// Canonical mutable matching fingerprint (type + normalized origin/path + rule sig).
+  final String matchKey;
+
+  /// Monotonically incremented configuration revision for update/merge tracking.
+  final int configVersion;
 
   /// Resolves this source's effective User-Agent and the layer it came from:
   /// `requestExplicit > sourceOverride > ruleBuiltIn > globalDefault > appBuiltIn`.
@@ -119,7 +133,8 @@ class BookSource {
     );
     final headers = <String, String>{
       'User-Agent': resolvedUa.value,
-      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept':
+          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     };
     if (cookieHeader.trim().isNotEmpty) {
       headers['Cookie'] = cookieHeader.trim();
@@ -148,6 +163,7 @@ class BookSource {
   Map<String, String> get requestHeaders => buildRequestHeaders();
 
   BookSource copyWith({
+    String? id,
     String? name,
     String? description,
     BookSourceType? type,
@@ -168,9 +184,12 @@ class BookSource {
     bool? rateLimitDownload,
     bool? muteNotifications,
     String? ruleJson,
+    List<String>? legacyIds,
+    String? matchKey,
+    int? configVersion,
   }) {
     return BookSource(
-      id: id,
+      id: id ?? this.id,
       name: name ?? this.name,
       description: description ?? this.description,
       type: type ?? this.type,
@@ -191,58 +210,71 @@ class BookSource {
       rateLimitDownload: rateLimitDownload ?? this.rateLimitDownload,
       muteNotifications: muteNotifications ?? this.muteNotifications,
       ruleJson: ruleJson ?? this.ruleJson,
+      legacyIds: legacyIds ?? this.legacyIds,
+      matchKey: matchKey ?? this.matchKey,
+      configVersion: configVersion ?? this.configVersion,
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'description': description,
-        'type': type.id,
-        'baseUrl': baseUrl,
-        'searchUrlTemplate': searchUrlTemplate,
-        'parentGroup': effectiveParentGroup,
-        'enabled': enabled,
-        'listPath': listPath,
-        'titleKey': titleKey,
-        'authorKey': authorKey,
-        'coverKey': coverKey,
-        'downloadUrlKey': downloadUrlKey,
-        'formatKey': formatKey,
-        'userAgent': userAgent,
-        'cookieHeader': cookieHeader,
-        'authUsername': authUsername,
-        'authPassword': authPassword,
-        'rateLimitDownload': rateLimitDownload,
-        'muteNotifications': muteNotifications,
-        'ruleJson': ruleJson,
-      };
+    'id': id,
+    'name': name,
+    'description': description,
+    'type': type.id,
+    'baseUrl': baseUrl,
+    'searchUrlTemplate': searchUrlTemplate,
+    'parentGroup': effectiveParentGroup,
+    'enabled': enabled,
+    'listPath': listPath,
+    'titleKey': titleKey,
+    'authorKey': authorKey,
+    'coverKey': coverKey,
+    'downloadUrlKey': downloadUrlKey,
+    'formatKey': formatKey,
+    'userAgent': userAgent,
+    'cookieHeader': cookieHeader,
+    'authUsername': authUsername,
+    'authPassword': authPassword,
+    'rateLimitDownload': rateLimitDownload,
+    'muteNotifications': muteNotifications,
+    'ruleJson': ruleJson,
+    if (legacyIds.isNotEmpty) 'legacyIds': legacyIds,
+    if (matchKey.isNotEmpty) 'matchKey': matchKey,
+    if (configVersion != 1) 'configVersion': configVersion,
+  };
 
   factory BookSource.fromJson(Map<String, dynamic> json) => BookSource(
-        id: json['id'] as String? ?? '',
-        name: json['name'] as String? ?? '自定义书源',
-        description: json['description'] as String? ?? '',
-        type: BookSourceType.fromId(json['type'] as String?),
-        baseUrl: json['baseUrl'] as String? ?? '',
-        searchUrlTemplate: json['searchUrlTemplate'] as String? ?? '',
-        parentGroup: (json['parentGroup'] as String?)?.trim().isNotEmpty == true
-            ? (json['parentGroup'] as String).trim()
-            : defaultParentGroup,
-        enabled: json['enabled'] as bool? ?? true,
-        listPath: json['listPath'] as String? ?? 'results',
-        titleKey: json['titleKey'] as String? ?? 'title',
-        authorKey: json['authorKey'] as String? ?? 'author',
-        coverKey: json['coverKey'] as String? ?? 'cover',
-        downloadUrlKey: json['downloadUrlKey'] as String? ?? 'download_url',
-        formatKey: json['formatKey'] as String? ?? 'format',
-        userAgent: json['userAgent'] as String? ?? '',
-        cookieHeader: json['cookieHeader'] as String? ?? '',
-        authUsername: json['authUsername'] as String? ?? '',
-        authPassword: json['authPassword'] as String? ?? '',
-        rateLimitDownload: json['rateLimitDownload'] as bool? ?? false,
-        muteNotifications: json['muteNotifications'] as bool? ?? false,
-        ruleJson: json['ruleJson'] as String? ?? '',
-      );
+    id: json['id'] as String? ?? '',
+    name: json['name'] as String? ?? '自定义书源',
+    description: json['description'] as String? ?? '',
+    type: BookSourceType.fromId(json['type'] as String?),
+    baseUrl: json['baseUrl'] as String? ?? '',
+    searchUrlTemplate: json['searchUrlTemplate'] as String? ?? '',
+    parentGroup: (json['parentGroup'] as String?)?.trim().isNotEmpty == true
+        ? (json['parentGroup'] as String).trim()
+        : defaultParentGroup,
+    enabled: json['enabled'] as bool? ?? true,
+    listPath: json['listPath'] as String? ?? 'results',
+    titleKey: json['titleKey'] as String? ?? 'title',
+    authorKey: json['authorKey'] as String? ?? 'author',
+    coverKey: json['coverKey'] as String? ?? 'cover',
+    downloadUrlKey: json['downloadUrlKey'] as String? ?? 'download_url',
+    formatKey: json['formatKey'] as String? ?? 'format',
+    userAgent: json['userAgent'] as String? ?? '',
+    cookieHeader: json['cookieHeader'] as String? ?? '',
+    authUsername: json['authUsername'] as String? ?? '',
+    authPassword: json['authPassword'] as String? ?? '',
+    rateLimitDownload: json['rateLimitDownload'] as bool? ?? false,
+    muteNotifications: json['muteNotifications'] as bool? ?? false,
+    ruleJson: json['ruleJson'] as String? ?? '',
+    legacyIds: (json['legacyIds'] as List<dynamic>? ?? const [])
+        .whereType<String>()
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false),
+    matchKey: (json['matchKey'] as String?)?.trim() ?? '',
+    configVersion: (json['configVersion'] as num?)?.toInt() ?? 1,
+  );
 }
 
 @immutable

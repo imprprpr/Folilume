@@ -69,3 +69,12 @@
   - `flutter test --no-pub -r expanded test/v170_rule_replay_test.dart test/app_update_service_test.dart` → **7 passed / 0 failed**（退出码 `0`）
   - 覆盖：旧平铺与嵌套 Legado 规则归一化幂等、未知字段保留、Base64+Zlib 压缩包解包、JS 脚本仅解析不执行、固定本地 HTTP 服务的 Gutendex / OPDS / CustomJSON 重复回放一致性，以及 401 / 429 / 500 / 畸形 JSON / 合法 PNG 与 HTML 冒充图片响应契约。
 - **缺口**：原生 Android Kotlin 侧规则回放与 `tool/source_pack.dart` CLI 在批次 5（M5 完整工具链）补齐。
+
+### 批次 1 / M1（永久书源身份与引用迁移）
+- **状态**：已完成
+- **变更文件**：`lib/core/models/book_source.dart`、`lib/core/models/book.dart`、`lib/features/reader/reader_session.dart`、`lib/core/storage/restore_journal.dart`、`lib/core/storage/library_store.dart`、`lib/core/sources/source_identity.dart`、`lib/core/sources/source_import_export.dart`、`lib/features/library/library_providers.dart`、`lib/features/discover/discover_providers.dart`、`lib/features/discover/source_manager.dart`、`lib/features/discover/source_transfer.dart`、`lib/features/reader/online_manga_reader_screen.dart`、`test/v170_source_identity_test.dart`
+- **执行命令与结果**：
+  - `flutter analyze --no-pub` → `No issues found!`（退出码 `0`）
+  - `flutter test --no-pub -r expanded test/v170_source_identity_test.dart test/legacy_source_import_test.dart` → **8 passed / 0 failed**（退出码 `0`）
+  - 覆盖：M1-A 反序双导入稳定永久 ID（`src_<16hex>`）与同书不重复、同名异源冲突禁止自动合并；M1-B 更新保留永久 ID/现有凭据、字段差异预览、另存/跳过；M1-C 域名重绑保留原 `bookId`/收藏/书签/`ReadingLocation`/预设、跨域清旧会话并标记 `requiresReauth`、新入口重加命中原书；M1-D 在写入别名表、书目与预设之间注入故障并冷重启，`RestoreJournal` 完整回滚至一致旧状态；删除影响预览、仅停用与删除保记录及旧 `.lrbak` 备份恢复。
+- **缺口**：M2 关注记录与 M3 离线清单的重绑联动钩子在批次 2、3 注册接入。

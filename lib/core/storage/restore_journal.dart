@@ -9,6 +9,10 @@ class RestoreJournal {
     'library_index.json',
     'reading_progress.json',
     'book_sources.json',
+    'source_identity.json',
+    'manga_follows.json',
+    'offline_manifests.json',
+    'offline_queue.json',
   ];
   static const _keys = [
     LibraryStore._settingsKey,
@@ -16,6 +20,7 @@ class RestoreJournal {
     LibraryStore._parentGroupsKey,
     LibraryStore._collectionsKey,
     LibraryStore._globalSearchSourcesKey,
+    LibraryStore._globalSearchPresetConfiguredKey,
   ];
   static bool get active => Zone.current[RestoreJournal] == true;
   static Iterable<String> get names sync* {
@@ -125,6 +130,8 @@ class RestoreJournal {
       final value = previous[key];
       final ok = value == null
           ? (!prefs.containsKey(key) || await prefs.remove(key))
+          : value is bool
+          ? await prefs.setBool(key, value)
           : value is List
           ? await prefs.setStringList(key, value.cast<String>())
           : await prefs.setString(key, value as String);

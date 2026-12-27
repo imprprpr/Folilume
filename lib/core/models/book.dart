@@ -357,6 +357,10 @@ class BookItem {
     this.sourceName = '',
     this.remoteCoverUrl,
     this.remoteHeaders = const {},
+    this.remoteWorkId,
+    this.urlAliases = const [],
+    this.compatRevisions = const [],
+    this.legacyChapterKeys = const {},
   });
 
   final String id;
@@ -387,6 +391,18 @@ class BookItem {
   final String? remoteCoverUrl;
   final Map<String, String> remoteHeaders;
 
+  /// Stable remote work identifier decoupled from volatile mirror domains (M1).
+  final String? remoteWorkId;
+
+  /// Confirmed historical remote URLs mapped to this bookId after domain/source rebind (M1).
+  final List<String> urlAliases;
+
+  /// Historical ReadingLocation revision hashes still accepted by ReaderSession (M1).
+  final List<String> compatRevisions;
+
+  /// Optional mapping from legacy chapter keys to stable internal chapter IDs (M1/M2).
+  final Map<String, String> legacyChapterKeys;
+
   bool get isOnlineManga => format == BookFormat.onlineManga;
 
   Color get accentColor => Color(accentColorValue);
@@ -412,6 +428,10 @@ class BookItem {
     String? sourceName,
     String? remoteCoverUrl,
     Map<String, String>? remoteHeaders,
+    String? remoteWorkId,
+    List<String>? urlAliases,
+    List<String>? compatRevisions,
+    Map<String, String>? legacyChapterKeys,
   }) {
     return BookItem(
       id: id,
@@ -441,6 +461,10 @@ class BookItem {
       sourceName: sourceName ?? this.sourceName,
       remoteCoverUrl: remoteCoverUrl ?? this.remoteCoverUrl,
       remoteHeaders: remoteHeaders ?? this.remoteHeaders,
+      remoteWorkId: remoteWorkId ?? this.remoteWorkId,
+      urlAliases: urlAliases ?? this.urlAliases,
+      compatRevisions: compatRevisions ?? this.compatRevisions,
+      legacyChapterKeys: legacyChapterKeys ?? this.legacyChapterKeys,
     );
   }
 
@@ -470,6 +494,11 @@ class BookItem {
     'sourceName': sourceName,
     'remoteCoverUrl': remoteCoverUrl,
     'remoteHeaders': remoteHeaders,
+    if (remoteWorkId != null && remoteWorkId!.isNotEmpty)
+      'remoteWorkId': remoteWorkId,
+    if (urlAliases.isNotEmpty) 'urlAliases': urlAliases,
+    if (compatRevisions.isNotEmpty) 'compatRevisions': compatRevisions,
+    if (legacyChapterKeys.isNotEmpty) 'legacyChapterKeys': legacyChapterKeys,
   };
 
   factory BookItem.fromJson(Map<String, dynamic> json) => BookItem(
@@ -507,6 +536,24 @@ class BookItem {
     remoteCoverUrl: json['remoteCoverUrl'] as String?,
     remoteHeaders: (json['remoteHeaders'] is Map)
         ? (json['remoteHeaders'] as Map).map(
+            (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
+          )
+        : const {},
+    remoteWorkId: (json['remoteWorkId'] as String?)?.trim().isNotEmpty == true
+        ? (json['remoteWorkId'] as String).trim()
+        : null,
+    urlAliases: (json['urlAliases'] as List<dynamic>? ?? const [])
+        .whereType<String>()
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false),
+    compatRevisions: (json['compatRevisions'] as List<dynamic>? ?? const [])
+        .whereType<String>()
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList(growable: false),
+    legacyChapterKeys: (json['legacyChapterKeys'] is Map)
+        ? (json['legacyChapterKeys'] as Map).map(
             (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
           )
         : const {},

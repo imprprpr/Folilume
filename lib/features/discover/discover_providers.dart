@@ -11,6 +11,7 @@ import '../../core/sources/manga_source_engine.dart';
 import '../../core/sources/request_scheduler.dart';
 import '../../core/sources/source_cookie_store.dart';
 import '../../core/sources/source_diagnostics.dart';
+import '../../core/sources/source_identity.dart';
 import '../library/library_providers.dart';
 
 final sourceCookieStoreProvider = Provider<SourceCookieStore>(
@@ -68,6 +69,21 @@ final sourceDiagnosticsServiceProvider = Provider<SourceDiagnosticsService>(
     bookSourceService: ref.read(bookSourceServiceProvider),
     cookieStore: ref.read(sourceCookieStoreProvider),
     globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+  ),
+);
+
+final sourceMigrationServiceProvider = Provider<SourceMigrationService>(
+  (ref) => SourceMigrationService(
+    store: ref.read(libraryStoreProvider),
+    cookieStore: ref.read(sourceCookieStoreProvider),
+    onSessionInvalidated: (id) {
+      if (ref.mounted) {
+        ref.read(sourceSessionRevisionsProvider.notifier).bump(id);
+      }
+    },
+    onCancelSourceRequests: (id) {
+      ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
+    },
   ),
 );
 
@@ -205,29 +221,73 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
   Future<int> importSources(
     List<BookSource> incoming, {
     String? targetParentGroup,
+    Map<int, SourceImportAction> decisionOverrides = const {},
+    Map<int, String> conflictTargetIds = const {},
   }) => _commit<int>(-1, () async {
     if (incoming.isEmpty) return 0;
-    final existingKeys = state
-        .map((s) => '${s.name.toLowerCase()}|${s.baseUrl.toLowerCase()}')
-        .toSet();
-    final overrideGroup = targetParentGroup?.trim();
-    final toAdd = <BookSource>[];
-    final groupsToEnsure = <String>{};
+    final store = ref.read(libraryStoreProvider);
+    final identityStore = SourceIdentityStore(store);
+    final aliasMap = store.usesSeparatedProgress
+        ? await identityStore.load()
+        : const SourceIdentityMap();
+    final plan = SourceImportPlanner.plan(
+      existing: state,
+      incoming: incoming,
+      aliasMap: aliasMap,
+    );
+    final applied = SourceImportPlanner.applyDecisions(
+      existing: state,
+      plan: plan,
+      overrides: decisionOverrides,
+      conflictTargetIds: conflictTargetIds,
+      targetParentGroup: targetParentGroup,
+      aliasMap: aliasMap,
+    );
+    final changedCount =
+        applied.addedCount + applied.updatedCount + applied.savedAsNewCount;
+    if (changedCount == 0) return 0;
 
-    for (final raw in incoming) {
-      final s = (overrideGroup != null && overrideGroup.isNotEmpty)
-          ? raw.copyWith(parentGroup: overrideGroup)
-          : raw;
-      final key = '${s.name.toLowerCase()}|${s.baseUrl.toLowerCase()}';
-      if (existingKeys.add(key)) {
-        toAdd.add(s);
-        groupsToEnsure.add(s.effectiveParentGroup);
-      }
-    }
-    if (toAdd.isEmpty) return 0;
+    final groupsToEnsure = applied.sources
+        .map((s) => s.effectiveParentGroup)
+        .toSet();
     await ref.read(parentGroupsProvider.notifier).ensureGroups(groupsToEnsure);
-    await _save([...toAdd, ...state]);
-    return toAdd.length;
+    if (store.usesSeparatedProgress &&
+        applied.aliasMap.aliases.length != aliasMap.aliases.length) {
+      await identityStore.save(applied.aliasMap);
+    }
+    await _save(applied.sources);
+    for (final sid in applied.sessionInvalidatedSourceIds) {
+      ref.read(sourceCookieStoreProvider).clearSession(sid);
+      ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
+    }
+    return changedCount;
+  });
+
+  Future<SourceImpactReport> computeDeleteImpact(Set<String> sourceIds) => ref
+      .read(sourceMigrationServiceProvider)
+      .computeImpact(sourceIds: sourceIds);
+
+  Future<SourceRebindReport?> rebindSource({
+    required String fromSourceId,
+    required BookSource toSource,
+    bool rewriteBookUrlDomain = true,
+    bool removeOldSource = false,
+  }) => _commit<SourceRebindReport?>(null, () async {
+    final report = await ref
+        .read(sourceMigrationServiceProvider)
+        .rebindSource(
+          fromSourceId: fromSourceId,
+          toSource: toSource,
+          rewriteBookUrlDomain: rewriteBookUrlDomain,
+          removeOldSource: removeOldSource,
+        );
+    final reloaded = await ref.read(libraryStoreProvider).loadBookSources();
+    if (ref.mounted) {
+      state = reloaded;
+      await ref.read(libraryProvider.notifier).reloadFromStore();
+      await ref.read(globalSearchPresetProvider.notifier).reload();
+    }
+    return report;
   });
 
   Future<void> updateSource(BookSource updated) => _commit<void>(
