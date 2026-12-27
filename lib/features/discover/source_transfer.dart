@@ -287,16 +287,18 @@ Future<void> _previewAndCommitImport(
                         style: Theme.of(ctx).textTheme.bodySmall
                             ?.copyWith(color: scheme.onSurfaceVariant),
                       ),
-                      const SizedBox(height: 6),
-                      TextField(
-                        controller: filterCtrl,
-                        onChanged: (_) => setModalState(() {}),
-                        decoration: const InputDecoration(
-                          isDense: true,
-                          prefixIcon: Icon(Icons.search_rounded, size: 18),
-                          hintText: '按书源名、域名或分组筛选预览…',
+                      if (previews.length > 5) ...[
+                        const SizedBox(height: 6),
+                        TextField(
+                          controller: filterCtrl,
+                          onChanged: (_) => setModalState(() {}),
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            prefixIcon: Icon(Icons.search_rounded, size: 18),
+                            hintText: '按书源名、域名或分组筛选预览…',
+                          ),
                         ),
-                      ),
+                      ],
                       const SizedBox(height: 8),
                       Wrap(
                         spacing: 6,

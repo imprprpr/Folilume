@@ -189,11 +189,21 @@ class _OnlineMangaReaderScreenState
     final store = ref.read(libraryStoreProvider);
     final resolver = ref.read(offlineReaderResolverProvider);
     final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
-    final offlineChapters = await resolver.loadOfflineChapters(widget.book.id);
-    if (!mounted) return;
-    _offlineByChapterKey = {for (final m in offlineChapters) m.chapterKey: m};
-    if (offlineChapters.isNotEmpty) {
-      _offlineVaultPath = (await store.vaultDirectory()).path;
+    List<OfflineChapterManifest> offlineChapters = const [];
+    if (store.usesSeparatedProgress) {
+      try {
+        offlineChapters = await resolver.loadOfflineChapters(widget.book.id);
+        if (!mounted) return;
+        _offlineByChapterKey = {
+          for (final m in offlineChapters) m.chapterKey: m,
+        };
+        if (offlineChapters.isNotEmpty) {
+          _offlineVaultPath = (await store.vaultDirectory()).path;
+        }
+      } catch (_) {
+        offlineChapters = const [];
+        _offlineByChapterKey = const {};
+      }
     }
 
     Future<bool> openOfflineFallback() async {
