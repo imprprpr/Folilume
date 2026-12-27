@@ -441,33 +441,58 @@ Future<void> showSourceImportPreviewAndCommit(
                                         Icons.tune_rounded,
                                         size: 18,
                                       ),
-                                      onSelected: (choice) => setModalState(() {
-                                        switch (choice) {
-                                          case 'update_incoming':
-                                            actionOverrides[i] =
-                                                SourceImportAction
-                                                    .updateExisting;
-                                            fieldPolicies[i] =
-                                                SourceMergeFieldPolicy
-                                                    .preferIncoming;
-                                          case 'merge_local':
+                                      onSelected: (choice) async {
+                                        if (choice == 'merge_fields') {
+                                          final choices =
+                                              await _chooseImportFields(
+                                                ctx,
+                                                planItem.fieldDiffs,
+                                                chosenPolicy,
+                                              );
+                                          if (!ctx.mounted || choices == null) {
+                                            return;
+                                          }
+                                          setModalState(() {
                                             actionOverrides[i] =
                                                 SourceImportAction.merge;
-                                            fieldPolicies[i] =
-                                                SourceMergeFieldPolicy
-                                                    .preferLocal;
-                                          case 'save_new':
-                                            actionOverrides[i] =
-                                                SourceImportAction.saveAsNew;
-                                            fieldPolicies.remove(i);
-                                          case 'skip':
-                                            actionOverrides[i] =
-                                                SourceImportAction.skip;
-                                            fieldPolicies.remove(i);
+                                            fieldPolicies[i] = choices;
+                                          });
+                                          return;
                                         }
-                                      }),
+                                        setModalState(() {
+                                          switch (choice) {
+                                            case 'update_incoming':
+                                              actionOverrides[i] =
+                                                  SourceImportAction
+                                                      .updateExisting;
+                                              fieldPolicies[i] =
+                                                  SourceMergeFieldPolicy
+                                                      .preferIncoming;
+                                            case 'merge_local':
+                                              actionOverrides[i] =
+                                                  SourceImportAction.merge;
+                                              fieldPolicies[i] =
+                                                  SourceMergeFieldPolicy
+                                                      .preferLocal;
+                                            case 'save_new':
+                                              actionOverrides[i] =
+                                                  SourceImportAction.saveAsNew;
+                                              fieldPolicies.remove(i);
+                                            case 'skip':
+                                              actionOverrides[i] =
+                                                  SourceImportAction.skip;
+                                              fieldPolicies.remove(i);
+                                          }
+                                        });
+                                      },
                                       itemBuilder: (_) => [
-                                        if (planItem.matchedExisting != null) ...[
+                                        if (planItem.matchedExisting !=
+                                            null) ...[
+                                          if (planItem.fieldDiffs.isNotEmpty)
+                                            const PopupMenuItem(
+                                              value: 'merge_fields',
+                                              child: Text('逐字段合并'),
+                                            ),
                                           const PopupMenuItem(
                                             value: 'update_incoming',
                                             child: Text('更新覆盖（优先新包规则）'),
@@ -803,4 +828,54 @@ class _BulkImportProgressDialogState extends State<_BulkImportProgressDialog> {
       ),
     );
   }
+}
+
+Future<SourceMergeFieldPolicy?> _chooseImportFields(
+  BuildContext context,
+  List<SourceFieldDiff> fields,
+  SourceMergeFieldPolicy previous,
+) {
+  final choices = Map<String, bool>.from(previous.fields);
+  return showDialog<SourceMergeFieldPolicy>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, update) => AlertDialog(
+        title: const Text('选择每个字段的保留方向'),
+        content: SizedBox(
+          width: 380,
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              for (final field in fields)
+                SwitchListTile(
+                  key: ValueKey('merge-field-${field.field}'),
+                  title: Text(field.label),
+                  subtitle: Text(
+                    (choices[field.field] ?? previous.prefersLocal)
+                        ? '保留本地'
+                        : (field.incomingValue.isEmpty ? '使用新包（空值）' : '使用新包'),
+                  ),
+                  value: choices[field.field] ?? previous.prefersLocal,
+                  onChanged: (keepLocal) =>
+                      update(() => choices[field.field] = keepLocal),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(
+              ctx,
+              SourceMergeFieldPolicy.custom(previous, choices),
+            ),
+            child: const Text('保存选择'),
+          ),
+        ],
+      ),
+    ),
+  );
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -134,7 +135,9 @@ class OfflineAuthScope {
   static bool isAccountScopedSource(
     BookSource source,
     SourceCookieStore? cookieStore,
-  ) => hasActiveCredentials(source, cookieStore) || ruleDeclaresLogin(source.ruleJson);
+  ) =>
+      hasActiveCredentials(source, cookieStore) ||
+      ruleDeclaresLogin(source.ruleJson);
 
   static String canonicalOrigin(String baseUrl) {
     final uri = Uri.tryParse(baseUrl.trim());
@@ -164,11 +167,13 @@ class OfflineAuthScope {
       accountPart = 'user:$username';
     } else {
       final uri = Uri.tryParse(source.baseUrl.trim());
-      final liveCookie = (cookieStore != null && uri != null && uri.host.isNotEmpty)
+      final liveCookie =
+          (cookieStore != null && uri != null && uri.host.isNotEmpty)
           ? cookieStore.cookieHeaderFor(source: source, uri: uri).trim()
           : source.cookieHeader.trim();
-      final effectiveCookie =
-          liveCookie.isNotEmpty ? liveCookie : source.cookieHeader.trim();
+      final effectiveCookie = liveCookie.isNotEmpty
+          ? liveCookie
+          : source.cookieHeader.trim();
       if (effectiveCookie.isNotEmpty) {
         accountPart = 'cookie:$effectiveCookie';
       } else if (source.authPassword.trim().isNotEmpty) {
@@ -177,7 +182,9 @@ class OfflineAuthScope {
         accountPart = 'anonymous';
       }
     }
-    final digest = sha256.convert(utf8.encode('$origin|$accountPart')).toString();
+    final digest = sha256
+        .convert(utf8.encode('$origin|$accountPart'))
+        .toString();
     return 'scope_${digest.substring(0, 24)}';
   }
 
@@ -469,15 +476,20 @@ class OfflineChapterManifest {
 
   String get manifestKey =>
       (accessPolicy == OfflineAccessPolicy.accountScoped &&
-              authScopeKey.isNotEmpty)
-          ? '$bookId|$chapterId|$authScopeKey'
-          : '$bookId|$chapterId';
+          authScopeKey.isNotEmpty)
+      ? '$bookId|$chapterId|$authScopeKey'
+      : '$bookId|$chapterId';
 
-  Set<String> get allLookupKeys {
+  /// Strong chapter lookup keys (ID, chapterKey, URL & normalized URL hashes)
+  /// excluding title-only hashes so duplicate-titled chapters never cross-match.
+  Set<String> get strongLookupKeys {
+    final titleHash = chapterTitle.trim().isNotEmpty
+        ? sha256.convert(utf8.encode(chapterTitle.trim())).toString()
+        : '';
     final keys = <String>{
       if (chapterId.isNotEmpty) chapterId,
-      if (chapterKey.isNotEmpty) chapterKey,
-      ...chapterKeyAliases.where((k) => k.isNotEmpty),
+      if (chapterKey.isNotEmpty && chapterKey != titleHash) chapterKey,
+      ...chapterKeyAliases.where((k) => k.isNotEmpty && k != titleHash),
     };
     if (chapterUrl.trim().isNotEmpty) {
       keys.add(sha256.convert(utf8.encode(chapterUrl.trim())).toString());
@@ -485,13 +497,26 @@ class OfflineChapterManifest {
       if (stripped.isNotEmpty) {
         keys.add(sha256.convert(utf8.encode(stripped)).toString());
       }
-      final canon = SourceIdentity.normalizeCanonicalUrl(chapterUrl);
+      final canon = SourceIdentity.normalizeChapterUrl(chapterUrl);
       if (canon.isNotEmpty) {
         keys.add(sha256.convert(utf8.encode(canon)).toString());
       }
     }
-    if (chapterTitle.trim().isNotEmpty) {
-      keys.add(sha256.convert(utf8.encode(chapterTitle.trim())).toString());
+    return keys;
+  }
+
+  String? get titleLookupKey => chapterTitle.trim().isNotEmpty
+      ? sha256.convert(utf8.encode(chapterTitle.trim())).toString()
+      : null;
+
+  Set<String> get allLookupKeys {
+    final keys = strongLookupKeys;
+    final tk = titleLookupKey;
+    if (tk != null) {
+      keys.add(tk);
+    }
+    if (chapterKey.isNotEmpty) {
+      keys.add(chapterKey);
     }
     return keys;
   }
@@ -539,7 +564,7 @@ class OfflineChapterManifest {
       }
       // H05: Structural decodability check rejects header-only fake images!
       final bytes = await f.readAsBytes();
-      if (!MediaFormatUtils.isStructurallyValidImageBytes(bytes)) {
+      if (!await _canDecodeOfflineImage(bytes)) {
         corrupted.add(idx);
         continue;
       }
@@ -627,9 +652,10 @@ class OfflineChapterManifest {
       chapterTitle: json['chapterTitle'] as String? ?? '',
       chapterUrl: json['chapterUrl'] as String? ?? '',
       chapterKey: json['chapterKey'] as String? ?? '',
-      chapterKeyAliases: (json['chapterKeyAliases'] as List<dynamic>? ?? const [])
-          .whereType<String>()
-          .toList(growable: false),
+      chapterKeyAliases:
+          (json['chapterKeyAliases'] as List<dynamic>? ?? const [])
+              .whereType<String>()
+              .toList(growable: false),
       contentVersion: (json['contentVersion'] as num?)?.toInt() ?? 1,
       orderIndex: (json['orderIndex'] as num?)?.toInt() ?? 0,
       totalBookChapters: (json['totalBookChapters'] as num?)?.toInt(),
@@ -846,15 +872,15 @@ class OfflineDownloadTask {
 
     if (followRecord != null) {
       final sid = chapter.id?.trim() ?? '';
-      final canonUrl = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+      final canonUrl = SourceIdentity.normalizeChapterUrl(chapter.url);
       for (final tc in followRecord.chapters) {
         if (sid.isNotEmpty && tc.sourceChapterId == sid) return tc.internalId;
         if (canonUrl.isNotEmpty) {
-          if (SourceIdentity.normalizeCanonicalUrl(tc.url) == canonUrl) {
+          if (SourceIdentity.normalizeChapterUrl(tc.url) == canonUrl) {
             return tc.internalId;
           }
           for (final a in tc.urlAliases) {
-            if (SourceIdentity.normalizeCanonicalUrl(a) == canonUrl) {
+            if (SourceIdentity.normalizeChapterUrl(a) == canonUrl) {
               return tc.internalId;
             }
           }
@@ -865,7 +891,7 @@ class OfflineDownloadTask {
     final srcId = chapter.id?.trim() ?? '';
     if (srcId.isNotEmpty) return srcId;
 
-    final canonUrl = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+    final canonUrl = SourceIdentity.normalizeChapterUrl(chapter.url);
     final seed = canonUrl.isNotEmpty
         ? '$bookId|url:$canonUrl'
         : '$bookId|title:${chapter.title.trim()}';
@@ -1009,9 +1035,10 @@ class OfflineDownloadTask {
       chapterTitle: json['chapterTitle'] as String? ?? '',
       chapterUrl: json['chapterUrl'] as String? ?? '',
       chapterKey: json['chapterKey'] as String? ?? '',
-      chapterKeyAliases: (json['chapterKeyAliases'] as List<dynamic>? ?? const [])
-          .whereType<String>()
-          .toList(growable: false),
+      chapterKeyAliases:
+          (json['chapterKeyAliases'] as List<dynamic>? ?? const [])
+              .whereType<String>()
+              .toList(growable: false),
       contentVersion: (json['contentVersion'] as num?)?.toInt() ?? 1,
       orderIndex: (json['orderIndex'] as num?)?.toInt() ?? 0,
       totalBookChapters: (json['totalBookChapters'] as num?)?.toInt(),
@@ -1330,9 +1357,9 @@ class OfflineDownloadManager {
       } else if (task.status == OfflineTaskStatus.completed) {
         final scopedMKey =
             (task.accessPolicy == OfflineAccessPolicy.accountScoped &&
-                    task.authScopeKey.isNotEmpty)
-                ? '${task.bookId}|${task.chapterId}|${task.authScopeKey}'
-                : '${task.bookId}|${task.chapterId}';
+                task.authScopeKey.isNotEmpty)
+            ? '${task.bookId}|${task.chapterId}|${task.authScopeKey}'
+            : '${task.bookId}|${task.chapterId}';
         final broken =
             brokenManifestByKey[scopedMKey] ??
             brokenManifestByKey['${task.bookId}|${task.chapterId}'];
@@ -1349,7 +1376,8 @@ class OfflineDownloadManager {
             status: OfflineTaskStatus.failed,
             verifiedPages: keptVerified,
             failedPageReasons: badPages,
-            lastError: '检测到 ${badPages.isEmpty ? (expectedCount - keptVerified.length) : badPages.length} 页离线文件缺失或损坏，需修复',
+            lastError:
+                '检测到 ${badPages.isEmpty ? (expectedCount - keptVerified.length) : badPages.length} 页离线文件缺失或损坏，需修复',
             updatedAt: DateTime.now(),
           );
           qChanged = true;
@@ -1371,10 +1399,11 @@ class OfflineDownloadManager {
   }) async {
     if (offlineModeOnly || !await _isNetworkAllowed()) return const [];
     final snap = await queueStore.load();
-    final queued = snap.tasks.values
-        .where((t) => t.status == OfflineTaskStatus.queued && !t.authFrozen)
-        .toList()
-      ..sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
+    final queued =
+        snap.tasks.values
+            .where((t) => t.status == OfflineTaskStatus.queued && !t.authFrozen)
+            .toList()
+          ..sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
     final results = <OfflineDownloadTask>[];
     for (final t in queued) {
       if (token?.isCancelled ?? false) break;
@@ -1450,6 +1479,56 @@ class OfflineDownloadManager {
       existingAliases: existingManifest?.chapterKeyAliases ?? const [],
     );
 
+    // H04: Guard against legacy weak/ambiguous chapter ID collisions!
+    // If an existing manifest shares the explicit chapterId but points to a
+    // genuinely different business chapter URL (not matched by normalized URL
+    // or aliases) and this is NOT an intentional forceContentRefresh, preserve
+    // the old finished manifest untouched and surface a confirmation error!
+    final incomingNormUrl = SourceIdentity.normalizeChapterUrl(chapterUrl);
+    final existingNormUrl = existingManifest != null
+        ? SourceIdentity.normalizeChapterUrl(existingManifest.chapterUrl)
+        : '';
+    final legacyIdCollision =
+        !forceContentRefresh &&
+        existingManifest != null &&
+        incomingNormUrl.isNotEmpty &&
+        existingNormUrl.isNotEmpty &&
+        incomingNormUrl != existingNormUrl &&
+        !existingManifest.matchesKey(effKey);
+    if (legacyIdCollision) {
+      final conflictTask = OfflineDownloadTask(
+        taskKey: OfflineDownloadTask.computeTaskKey(
+          bookId: bookId,
+          sourceId: sourceId,
+          chapterId: '${chapterId}_conflict',
+          contentVersion: effectiveVersion,
+          authScopeKey: effScopeKey,
+        ),
+        bookId: bookId,
+        bookTitle: bookTitle,
+        sourceId: sourceId,
+        chapterId: chapterId,
+        chapterTitle: chapterTitle,
+        chapterUrl: chapterUrl,
+        chapterKey: effKey,
+        chapterKeyAliases: keyAliases,
+        contentVersion: effectiveVersion,
+        orderIndex: orderIndex,
+        totalBookChapters: totalBookChapters ?? existing?.totalBookChapters,
+        status: OfflineTaskStatus.failed,
+        lastError: '检测到旧章节 ID 存在歧义冲突（目标地址与已缓存章节不同），已保留旧离线成品，请确认后再单独下载',
+        authFrozen: true,
+        accessPolicy: auth.policy,
+        authScopeKey: effScopeKey,
+        updatedAt: DateTime.now(),
+      );
+      final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
+        ..[conflictTask.taskKey] = conflictTask;
+      await queueStore.save(OfflineQueueSnapshot(tasks: next));
+      _emitTaskChanged(conflictTask);
+      return conflictTask;
+    }
+
     // H04: If the same chapter already has a healthy completed manifest at this
     // contentVersion and compatible auth scope, update only its display orderIndex
     // and key aliases without re-downloading!
@@ -1520,7 +1599,8 @@ class OfflineDownloadManager {
       status: auth.isAllowed
           ? OfflineTaskStatus.queued
           : OfflineTaskStatus.waitingAuth,
-      verifiedPages: (existing != null &&
+      verifiedPages:
+          (existing != null &&
               existing.contentVersion == effectiveVersion &&
               existing.authScopeKey == effScopeKey)
           ? existing.verifiedPages
@@ -1555,7 +1635,11 @@ class OfflineDownloadManager {
     _cancelledKeys.remove(taskKey);
     final snap = await queueStore.load();
     final task = snap.tasks[taskKey];
-    if (task == null || task.status == OfflineTaskStatus.completed) return;
+    if (task == null ||
+        task.status == OfflineTaskStatus.completed ||
+        task.authFrozen) {
+      return;
+    }
     final updated = task.copyWith(
       status: OfflineTaskStatus.queued,
       clearLastError: true,
@@ -1637,7 +1721,7 @@ class OfflineDownloadManager {
         _cancelledKeys.contains(taskKey)) {
       return task;
     }
-    if (task.status == OfflineTaskStatus.completed) {
+    if (task.status == OfflineTaskStatus.completed || task.authFrozen) {
       return task;
     }
 
@@ -1668,15 +1752,6 @@ class OfflineDownloadManager {
       task = task.copyWith(
         status: OfflineTaskStatus.waitingAuth,
         lastError: authDecision.reason,
-        updatedAt: DateTime.now(),
-      );
-      await _saveTask(task);
-      return task;
-    }
-    if (task.authFrozen) {
-      task = task.copyWith(
-        status: OfflineTaskStatus.waitingAuth,
-        lastError: task.authFrozenReason ?? '任务授权已冻结，请重新核验授权后新建下载',
         updatedAt: DateTime.now(),
       );
       await _saveTask(task);
@@ -1742,10 +1817,6 @@ class OfflineDownloadManager {
       contentVersion: task.contentVersion,
       authScopeKey: effectiveAuthScopeKey,
     );
-    await tmpDir.create(recursive: true);
-    await finalDir.create(recursive: true);
-    MediaCacheBudget.track(tmpDir);
-
     Future<OfflineDownloadTask> abortOnLateInvalidation() async {
       final latest = (await queueStore.load()).tasks[taskKey];
       if (latest != null &&
@@ -1767,6 +1838,13 @@ class OfflineDownloadManager {
     }
 
     try {
+      if ([tmpDir, finalDir].any((dir) =>
+          _resolveStrictOfflinePath(vault, p.relative(dir.path, from: vault.path)) == null)) {
+        throw StateError('下载目录超出离线空间或包含链接');
+      }
+      await tmpDir.create(recursive: true);
+      await finalDir.create(recursive: true);
+      MediaCacheBudget.track(tmpDir);
       task = task.copyWith(
         status: OfflineTaskStatus.running,
         clearLastError: true,
@@ -1868,15 +1946,17 @@ class OfflineDownloadManager {
         }
 
         // H08: Check space budget accounting for concurrent active reservations!
-        final pageReserve = minFreeSpaceMarginBytes;
+        final pageReserve = minFreeSpaceMarginBytes + maxPageBytes;
         if (availableSpaceProvider != null) {
           final avail = await availableSpaceProvider!();
-          if (avail != null && (avail - _reservedBytes) < pageReserve) {
+          if (avail == null || (avail - _reservedBytes) < pageReserve) {
             task = task.copyWith(
               status: OfflineTaskStatus.waitingSpace,
               verifiedPages: verified,
               failedPageReasons: failedReasons,
-              lastError: '可用存储空间不足（含并发预留），请清理缓存后继续',
+              lastError: avail == null
+                  ? '暂时无法核验可用存储空间，请检查后继续'
+                  : '可用存储空间不足（含并发预留），请清理缓存后继续',
               updatedAt: DateTime.now(),
             );
             await _saveTask(task);
@@ -2552,7 +2632,7 @@ class OfflineDownloadManager {
     String bookId,
     String chapterId, {
     String? authScopeKey,
-  }) async {
+  }) => store.serial(() async {
     final vault = await store.vaultDirectory();
     final mSnap = await manifestStore.load();
     final manifest = mSnap.find(bookId, chapterId, authScopeKey: authScopeKey);
@@ -2579,12 +2659,48 @@ class OfflineDownloadManager {
       _cancelledKeys.add(tk);
       _activeTokens.remove(tk)?.cancel(reason: 'chapter_deleted');
       _activeTokenSourceByKey.remove(tk);
-      nextTasks.remove(tk);
       final tmp = _tempDirFor(vault, tk, authScopeKey: t.authScopeKey);
-      if (await tmp.exists() && !MediaCacheBudget.busy(tmp.path)) {
-        try {
-          await tmp.delete(recursive: true);
-        } catch (_) {}
+      var retained = false;
+      if (await tmp.exists()) {
+        if (MediaCacheBudget.busy(tmp.path) ||
+            _resolveStrictOfflinePath(
+                  vault,
+                  p.relative(tmp.path, from: vault.path),
+                ) ==
+                null) {
+          skippedInUsePaths.add(p.relative(tmp.path, from: vault.path));
+          retained = true;
+        } else {
+          try {
+            var bytes = 0;
+            var files = 0;
+            await for (final entry in tmp.list(
+              recursive: true,
+              followLinks: false,
+            )) {
+              if (entry is File) {
+                bytes += await entry.length();
+                files++;
+              }
+            }
+            await tmp.delete(recursive: true);
+            reclaimed += bytes;
+            deletedFiles += files;
+          } on FileSystemException {
+            rejectedPaths.add(
+              'delete_failed:${p.relative(tmp.path, from: vault.path)}',
+            );
+            retained = true;
+          }
+        }
+      }
+      if (retained) {
+        nextTasks[tk] = t.copyWith(
+          status: OfflineTaskStatus.cancelled,
+          updatedAt: DateTime.now(),
+        );
+      } else {
+        nextTasks.remove(tk);
       }
     }
     if (matchingTasks.isNotEmpty) {
@@ -2603,7 +2719,13 @@ class OfflineDownloadManager {
             protectedOriginals.add(p.canonicalize(raw));
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        return const OfflineDeleteReport(
+          reclaimedBytes: 0,
+          deletedFiles: 0,
+          rejectedPaths: ['无法读取书库，已停止清理'],
+        );
+      }
 
       // 2. All pages referenced by OTHER manifests or OTHER queue tasks.
       final sharedCanonicalPaths = <String>{};
@@ -2662,10 +2784,15 @@ class OfflineDownloadManager {
         switch (check.status) {
           case _OfflinePathCheckStatus.allowed:
             final f = File(check.resolvedPath!);
-            if (await f.exists()) {
-              reclaimed += await f.length();
-              await f.delete();
-              deletedFiles++;
+            try {
+              if (await f.exists()) {
+                final length = await f.length();
+                await f.delete();
+                reclaimed += length;
+                deletedFiles++;
+              }
+            } on FileSystemException {
+              rejectedPaths.add('delete_failed:${page.relativePath}');
             }
           case _OfflinePathCheckStatus.shared:
             skippedSharedPaths.add(page.relativePath);
@@ -2692,7 +2819,15 @@ class OfflineDownloadManager {
 
       final nextManifests = Map<String, OfflineChapterManifest>.from(
         mSnap.manifests,
-      )..remove(key);
+      );
+      if (rejectedPaths.isEmpty) {
+        nextManifests.remove(key);
+      } else if (deletedFiles > 0) {
+        nextManifests[key] = manifest.copyWith(
+          completed: false,
+          integrityState: OfflineIntegrityState.partial,
+        );
+      }
       await manifestStore.save(
         OfflineManifestSnapshot(manifests: nextManifests),
       );
@@ -2704,7 +2839,7 @@ class OfflineDownloadManager {
       skippedInUsePaths: List<String>.unmodifiable(skippedInUsePaths),
       skippedSharedPaths: List<String>.unmodifiable(skippedSharedPaths),
     );
-  }
+  });
 
   /// Previews exact offline chapters, owned bytes, and idle temporary staging
   /// bytes for [bookId] before per-book cleanup (M03).
@@ -2746,7 +2881,10 @@ class OfflineDownloadManager {
       );
       if (await tmpDir.exists()) {
         try {
-          await for (final e in tmpDir.list(recursive: true, followLinks: false)) {
+          await for (final e in tmpDir.list(
+            recursive: true,
+            followLinks: false,
+          )) {
             if (e is File) tempBytes += await e.length();
           }
         } catch (_) {}
@@ -2755,7 +2893,9 @@ class OfflineDownloadManager {
 
     final title = bookTasks.isNotEmpty
         ? bookTasks.first.bookTitle
-        : (bookManifests.isNotEmpty ? bookManifests.first.chapterTitle : bookId);
+        : (bookManifests.isNotEmpty
+              ? bookManifests.first.chapterTitle
+              : bookId);
 
     return OfflineBookCleanupPreview(
       bookId: bookId,
@@ -2770,13 +2910,14 @@ class OfflineDownloadManager {
   /// Removes all offline chapters and tasks belonging ONLY to [bookId],
   /// returning exact reclaimed bytes and any B02 anomaly reports, without
   /// touching original books or any other book's concurrent downloads (M03).
-  Future<OfflineDeleteReport> deleteOfflineBookDetailed(String bookId) async {
+  Future<OfflineDeleteReport> deleteOfflineBookDetailed(
+    String bookId,
+  ) => store.serial(() async {
     final vault = await store.vaultDirectory();
     final mSnap = await manifestStore.load();
     final qSnap = await queueStore.load();
-    final chapterIds = mSnap.manifests.values
+    final chapters = mSnap.manifests.values
         .where((m) => m.bookId == bookId)
-        .map((m) => m.chapterId)
         .toList(growable: false);
     var reclaimed = 0;
     var deletedFiles = 0;
@@ -2784,8 +2925,12 @@ class OfflineDownloadManager {
     final skippedInUse = <String>[];
     final skippedShared = <String>[];
 
-    for (final cid in chapterIds) {
-      final rep = await deleteOfflineChapterDetailed(bookId, cid);
+    for (final chapter in chapters) {
+      final rep = await deleteOfflineChapterDetailed(
+        bookId,
+        chapter.chapterId,
+        authScopeKey: chapter.authScopeKey,
+      );
       reclaimed += rep.reclaimedBytes;
       deletedFiles += rep.deletedFiles;
       rejected.addAll(rep.rejectedPaths);
@@ -2793,45 +2938,19 @@ class OfflineDownloadManager {
       skippedShared.addAll(rep.skippedSharedPaths);
     }
 
-    // Also cancel & clean any remaining tasks/temp dirs owned exclusively by [bookId].
-    final remainingTasks = qSnap.tasks.values
-        .where((t) => t.bookId == bookId)
-        .toList(growable: false);
-    if (remainingTasks.isNotEmpty) {
-      final freshQ = await queueStore.load();
-      final nextQ = Map<String, OfflineDownloadTask>.from(freshQ.tasks);
-      var qChanged = false;
-      for (final t in remainingTasks) {
-        _cancelledKeys.add(t.taskKey);
-        _activeTokens.remove(t.taskKey)?.cancel(reason: 'book_deleted');
-        if (nextQ.remove(t.taskKey) != null) qChanged = true;
-        final tmp = _tempDirFor(
-          vault,
-          t.taskKey,
-          authScopeKey: t.authScopeKey,
-        );
-        if (await tmp.exists()) {
-          if (MediaCacheBudget.busy(tmp.path)) {
-            skippedInUse.add(tmp.path);
-          } else {
-            try {
-              await for (final e in tmp.list(
-                recursive: true,
-                followLinks: false,
-              )) {
-                if (e is File) {
-                  reclaimed += await e.length();
-                  deletedFiles++;
-                }
-              }
-              await tmp.delete(recursive: true);
-            } catch (_) {}
-          }
-        }
-      }
-      if (qChanged) {
-        await queueStore.save(OfflineQueueSnapshot(tasks: nextQ));
-      }
+    final handled = chapters.map((m) => (m.chapterId, m.authScopeKey)).toSet();
+    for (final task in qSnap.tasks.values.where((t) => t.bookId == bookId)) {
+      if (!handled.add((task.chapterId, task.authScopeKey))) continue;
+      final rep = await deleteOfflineChapterDetailed(
+        bookId,
+        task.chapterId,
+        authScopeKey: task.authScopeKey,
+      );
+      reclaimed += rep.reclaimedBytes;
+      deletedFiles += rep.deletedFiles;
+      rejected.addAll(rep.rejectedPaths);
+      skippedInUse.addAll(rep.skippedInUsePaths);
+      skippedShared.addAll(rep.skippedSharedPaths);
     }
 
     // Remove empty owned book directory under vault/offline/<bookHash> safely.
@@ -2851,7 +2970,7 @@ class OfflineDownloadManager {
       skippedInUsePaths: List<String>.unmodifiable(skippedInUse),
       skippedSharedPaths: List<String>.unmodifiable(skippedShared),
     );
-  }
+  });
 
   /// Removes all offline chapters belonging to [bookId] without touching the book itself.
   Future<int> deleteOfflineBook(String bookId) async {
@@ -2925,7 +3044,8 @@ class OfflineDownloadManager {
     String fromSourceId,
     BookSource toSource,
   ) => store.serial(() async {
-    final toScopeKey = OfflineAuthScope.hasActiveCredentials(toSource, cookieStore)
+    final toScopeKey =
+        OfflineAuthScope.hasActiveCredentials(toSource, cookieStore)
         ? OfflineAuthScope.computeScopeKey(toSource, cookieStore)
         : '';
 
@@ -3088,9 +3208,13 @@ class OfflineDownloadManager {
           rateLimited: source?.rateLimitDownload ?? false,
           token: token,
           action: () async {
-            var existingPartLen =
-                await partFile.exists() ? await partFile.length() : 0;
-            final meta = await _readPartMeta(metaFile, legacyEtagFile: etagFile);
+            var existingPartLen = await partFile.exists()
+                ? await partFile.length()
+                : 0;
+            final meta = await _readPartMeta(
+              metaFile,
+              legacyEtagFile: etagFile,
+            );
             final validator = meta.strongValidator;
 
             // H07: Only send Range + If-Range when we have a reliable strong
@@ -3167,6 +3291,7 @@ class OfflineDownloadManager {
 
             var appendMode = false;
             int? expectedFinalTotal;
+            int? expectedRangeLength;
 
             if (code == 206) {
               // H07: Strictly verify Content-Range start, end, total AND ETag!
@@ -3187,7 +3312,15 @@ class OfflineDownloadManager {
                   parsedRange == null ||
                   parsedRange.start != existingPartLen ||
                   parsedRange.end < parsedRange.start ||
+                  parsedRange.total == null ||
+                  parsedRange.end >= parsedRange.total! ||
+                  (streamed.contentLength != null &&
+                      streamed.contentLength !=
+                          parsedRange.end - parsedRange.start + 1) ||
                   etagMismatch ||
+                  (meta.lastModified != null &&
+                      respLastMod != null &&
+                      meta.lastModified != respLastMod) ||
                   totalMismatch) {
                 await streamed.stream.drain<void>();
                 await discardPartial();
@@ -3207,6 +3340,7 @@ class OfflineDownloadManager {
               }
               appendMode = true;
               expectedFinalTotal = parsedRange.total;
+              expectedRangeLength = parsedRange.end - parsedRange.start + 1;
             } else {
               // HTTP 200 OK (including If-Range mismatch returning full fresh body):
               // Overwrite .part from byte 0 and persist fresh validator BEFORE streaming body (H07)!
@@ -3274,6 +3408,14 @@ class OfflineDownloadManager {
               );
             }
 
+            if (expectedRangeLength != null &&
+                receivedThisHop != expectedRangeLength) {
+              await discardPartial();
+              return _SinglePageDownloadResult.retryable(
+                '206 区间长度与实际响应不符，已舍弃残片',
+                retriesUsed: attempts - 1,
+              );
+            }
             final finalLen = await partFile.length();
             if (finalLen <= 0) {
               await discardPartial();
@@ -3294,7 +3436,7 @@ class OfflineDownloadManager {
                 .toLowerCase();
             final bytes = await partFile.readAsBytes();
             if (contentType.contains('text/html') ||
-                !MediaFormatUtils.isStructurallyValidImageBytes(bytes)) {
+                !await _canDecodeOfflineImage(bytes)) {
               await discardPartial();
               return _SinglePageDownloadResult.fatal(
                 '响应内容非图片格式或无法解码（疑似错误页、截断或伪图片头）',
@@ -3448,10 +3590,7 @@ class OfflineDownloadManager {
       );
     }
     if (lower.contains('no space') || lower.contains('disk full')) {
-      return (
-        status: OfflineTaskStatus.waitingSpace,
-        message: '可用存储空间不足：$msg',
-      );
+      return (status: OfflineTaskStatus.waitingSpace, message: '可用存储空间不足：$msg');
     }
     return (status: OfflineTaskStatus.failed, message: '取页或下载失败：$msg');
   }
@@ -3472,7 +3611,7 @@ class OfflineDownloadManager {
       if (stripped.isNotEmpty) {
         set.add(sha256.convert(utf8.encode(stripped)).toString());
       }
-      final canon = SourceIdentity.normalizeCanonicalUrl(chapterUrl);
+      final canon = SourceIdentity.normalizeChapterUrl(chapterUrl);
       if (canon.isNotEmpty) {
         set.add(sha256.convert(utf8.encode(canon)).toString());
       }
@@ -3548,6 +3687,18 @@ class OfflineDownloadManager {
 
   Future<void> _saveTask(OfflineDownloadTask task) => store.serial(() async {
     final snap = await queueStore.load();
+    final previous = snap.tasks[task.taskKey];
+    if (previous == null) return;
+    if (previous.status == OfflineTaskStatus.cancelled &&
+        _cancelledKeys.contains(task.taskKey) &&
+        task.status != OfflineTaskStatus.cancelled) {
+      return;
+    }
+    if (previous.authFrozen &&
+        !task.authFrozen &&
+        task.status != OfflineTaskStatus.cancelled) {
+      return;
+    }
     final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
       ..[task.taskKey] = task;
     await queueStore.save(OfflineQueueSnapshot(tasks: next));
@@ -3558,15 +3709,15 @@ class OfflineDownloadManager {
     Directory vault,
     String taskKey, {
     String authScopeKey = '',
-  }) => authScopeKey.isEmpty
-      ? Directory(p.join(vault.path, 'offline', '.tmp-$taskKey'))
-      : Directory(
-          p.join(
-            vault.path,
-            'offline',
-            '.tmp-${_dirKey(authScopeKey).substring(0, 10)}-$taskKey',
-          ),
-        );
+  }) {
+    final key = RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(taskKey)
+        ? taskKey
+        : _dirKey(taskKey);
+    final prefix = authScopeKey.isEmpty
+        ? '.tmp-'
+        : '.tmp-${_dirKey(authScopeKey).substring(0, 10)}-';
+    return Directory(p.join(vault.path, 'offline', '$prefix$key'));
+  }
 
   /// Collision-free deterministic chapter storage directory under `vault/offline/`
   /// isolated by [authScopeKey] for account-scoped restricted content (B02, H06).
@@ -3753,7 +3904,7 @@ class _SinglePageDownloadResult {
   final int retriesUsed;
 }
 
-enum OfflinePageReadStatus { readable, missing, corrupted }
+enum OfflinePageReadStatus { readable, missing, corrupted, accessDenied }
 
 @immutable
 class OfflinePageReadResult {
@@ -3766,14 +3917,25 @@ class OfflinePageReadResult {
   bool get isReadable => status == OfflinePageReadStatus.readable;
 }
 
+enum OfflineChapterResolutionKind { matched, missingLocally, legacyFallback }
+
+@immutable
+class OfflineChapterResolution {
+  const OfflineChapterResolution({
+    required this.kind,
+    this.chapterIndex,
+    this.preservesSavedPosition = false,
+  });
+
+  final OfflineChapterResolutionKind kind;
+  final int? chapterIndex;
+  final bool preservesSavedPosition;
+}
+
 /// Strictly local-first offline reader loader. Guarantees ZERO network calls
 /// when reading downloaded chapters in offline / airplane mode (M3-C, H06).
 class OfflineReaderResolver {
-  OfflineReaderResolver(
-    this.store, {
-    this.sourceLookup,
-    this.cookieStore,
-  });
+  OfflineReaderResolver(this.store, {this.sourceLookup, this.cookieStore});
 
   final LibraryStore store;
   final BookSource? Function(String sourceId)? sourceLookup;
@@ -3835,6 +3997,165 @@ class OfflineReaderResolver {
     return (readable: readable, denied: denied);
   }
 
+  /// Resolves which offline chapter to open while strictly preventing silent
+  /// subset-index jumps when an explicit chapter key or saved bookmark target
+  /// is not downloaded locally (H11).
+  OfflineChapterResolution resolveOfflineChapterTarget(
+    List<OfflineChapterManifest> chapters, {
+    String? explicitChapterId,
+    String? explicitChapterKey,
+    String? savedChapterKey,
+    required int fallbackIndex,
+    MangaFollowRecord? followRecord,
+    Map<String, String> legacyChapterKeys = const <String, String>{},
+  }) {
+    if (chapters.isEmpty) {
+      return const OfflineChapterResolution(
+        kind: OfflineChapterResolutionKind.missingLocally,
+      );
+    }
+
+    final expId = explicitChapterId?.trim() ?? '';
+    final expKey = explicitChapterKey?.trim() ?? '';
+    final savedKey = savedChapterKey?.trim() ?? '';
+
+    Set<String> expandStrongKeys(String raw) {
+      final out = <String>{};
+      if (raw.isEmpty) return out;
+      out.add(raw);
+      final mapped = legacyChapterKeys[raw]?.trim() ?? '';
+      if (mapped.isNotEmpty) out.add(mapped);
+      if (followRecord != null) {
+        for (final tc in [
+          ...followRecord.chapters,
+          ...followRecord.removedChapters,
+        ]) {
+          final titleHash = tc.title.trim().isNotEmpty
+              ? TrackedChapter.computeKey(tc.title.trim())
+              : '';
+          if (tc.internalId == raw ||
+              tc.sourceChapterId == raw ||
+              tc.matchesChapterKey(raw)) {
+            out.add(tc.internalId);
+            if (tc.sourceChapterId != null && tc.sourceChapterId!.isNotEmpty) {
+              out.add(tc.sourceChapterId!);
+            }
+            for (final lk in tc.legacyKeys) {
+              if (lk.isNotEmpty && lk != titleHash) out.add(lk);
+            }
+            if (tc.url.isNotEmpty) {
+              out.add(TrackedChapter.computeKey(tc.url));
+              final norm = SourceIdentity.normalizeChapterUrl(tc.url);
+              if (norm.isNotEmpty) out.add(TrackedChapter.computeKey(norm));
+            }
+            for (final a in tc.urlAliases) {
+              if (a.isNotEmpty) {
+                out.add(TrackedChapter.computeKey(a));
+                final norm = SourceIdentity.normalizeChapterUrl(a);
+                if (norm.isNotEmpty) out.add(TrackedChapter.computeKey(norm));
+              }
+            }
+          }
+        }
+      }
+      return out;
+    }
+
+    int findByKeys(Set<String> strongKeys, String rawKey) {
+      if (strongKeys.isEmpty && rawKey.isEmpty) return -1;
+      // Pass 1: Strong ID / URL / non-title alias match (never confuses dup titles).
+      for (var i = 0; i < chapters.length; i++) {
+        final sk = chapters[i].strongLookupKeys;
+        for (final k in strongKeys) {
+          if (sk.contains(k)) return i;
+        }
+      }
+      // Pass 2: Legacy title-only key fallback ONLY when the raw key itself is
+      // a title hash AND matches a UNIQUE chapter (no duplicate titles).
+      if (rawKey.isNotEmpty) {
+        final titleHits = <int>[];
+        for (var i = 0; i < chapters.length; i++) {
+          if (chapters[i].titleLookupKey == rawKey) {
+            titleHits.add(i);
+          }
+        }
+        if (titleHits.length == 1) {
+          if (followRecord != null) {
+            final matchingTitleCount =
+                [...followRecord.chapters, ...followRecord.removedChapters]
+                    .where(
+                      (tc) =>
+                          TrackedChapter.computeKey(tc.title.trim()) == rawKey,
+                    )
+                    .length;
+            if (matchingTitleCount > 1) return -1;
+          }
+          return titleHits.single;
+        }
+      }
+      return -1;
+    }
+
+    final savedExpanded = expandStrongKeys(savedKey);
+
+    // 1. Explicit target chapter (e.g. tapped from DownloadsSheet or Bookmark).
+    if (expId.isNotEmpty || expKey.isNotEmpty) {
+      final expExpanded = <String>{
+        ...expandStrongKeys(expId),
+        ...expandStrongKeys(expKey),
+      };
+      final idx = findByKeys(expExpanded, expKey.isNotEmpty ? expKey : expId);
+      if (idx >= 0) {
+        final m = chapters[idx];
+        final sameAsSaved = savedExpanded.isNotEmpty
+            ? savedExpanded.any(m.strongLookupKeys.contains)
+            : (m.orderIndex == fallbackIndex);
+        return OfflineChapterResolution(
+          kind: OfflineChapterResolutionKind.matched,
+          chapterIndex: idx,
+          preservesSavedPosition: sameAsSaved,
+        );
+      }
+      // Explicit target is NOT downloaded locally -> NEVER silently jump!
+      return const OfflineChapterResolution(
+        kind: OfflineChapterResolutionKind.missingLocally,
+      );
+    }
+
+    // 2. Saved chapter key from reading location or bookmark.
+    if (savedKey.isNotEmpty) {
+      final idx = findByKeys(savedExpanded, savedKey);
+      if (idx >= 0) {
+        return OfflineChapterResolution(
+          kind: OfflineChapterResolutionKind.matched,
+          chapterIndex: idx,
+          preservesSavedPosition: true,
+        );
+      }
+      // Saved chapter key is NOT downloaded locally -> NEVER jump to C09!
+      return const OfflineChapterResolution(
+        kind: OfflineChapterResolutionKind.missingLocally,
+      );
+    }
+
+    // 3. Truly keyless legacy record (or brand-new first open): safe fallback.
+    for (var i = 0; i < chapters.length; i++) {
+      if (chapters[i].orderIndex == fallbackIndex) {
+        return OfflineChapterResolution(
+          kind: OfflineChapterResolutionKind.legacyFallback,
+          chapterIndex: i,
+          preservesSavedPosition: true,
+        );
+      }
+    }
+    final safeIdx = fallbackIndex.clamp(0, chapters.length - 1);
+    return OfflineChapterResolution(
+      kind: OfflineChapterResolutionKind.legacyFallback,
+      chapterIndex: safeIdx,
+      preservesSavedPosition: chapters[safeIdx].orderIndex == fallbackIndex,
+    );
+  }
+
   int resolveOfflineChapterIndex(
     List<OfflineChapterManifest> chapters, {
     required String? savedChapterKey,
@@ -3862,6 +4183,13 @@ class OfflineReaderResolver {
     OfflineChapterManifest manifest,
     int pageIndex,
   ) async {
+    final access = checkReadAccess(manifest);
+    if (!access.isAllowed) {
+      return OfflinePageReadResult(
+        status: OfflinePageReadStatus.accessDenied,
+        message: access.reason,
+      );
+    }
     final page = manifest.pages.cast<OfflinePageRecord?>().firstWhere(
       (p) => p?.pageIndex == pageIndex,
       orElse: () => null,
@@ -3895,8 +4223,7 @@ class OfflineReaderResolver {
       );
     }
     final bytes = await f.readAsBytes();
-    if (bytes.isEmpty ||
-        !MediaFormatUtils.isStructurallyValidImageBytes(bytes)) {
+    if (bytes.isEmpty || !await _canDecodeOfflineImage(bytes)) {
       return const OfflinePageReadResult(
         status: OfflinePageReadStatus.corrupted,
         message: '该页图片无法解码或已损坏，可跳过或联网修复',
@@ -3907,6 +4234,13 @@ class OfflineReaderResolver {
       return const OfflinePageReadResult(
         status: OfflinePageReadStatus.corrupted,
         message: '该页摘要校验不符，可跳过或联网修复',
+      );
+    }
+    final recheck = checkReadAccess(manifest);
+    if (!recheck.isAllowed) {
+      return OfflinePageReadResult(
+        status: OfflinePageReadStatus.accessDenied,
+        message: recheck.reason,
       );
     }
     return OfflinePageReadResult(
@@ -3937,7 +4271,13 @@ String? _resolveStrictOfflinePath(Directory vaultRoot, String relativePath) {
       !(normalizedRel == 'offline' || normalizedRel.startsWith('offline/'))) {
     return null;
   }
-  final offlineRoot = p.canonicalize(p.join(vaultRoot.absolute.path, 'offline'));
+  final offlineRoot = p.canonicalize(
+    p.join(vaultRoot.absolute.path, 'offline'),
+  );
+  if (FileSystemEntity.typeSync(offlineRoot, followLinks: false) ==
+      FileSystemEntityType.link) {
+    return null;
+  }
   final candidate = p.canonicalize(p.join(vaultRoot.absolute.path, trimmed));
   if (!p.isWithin(offlineRoot, candidate)) return null;
 
@@ -4010,31 +4350,69 @@ _OfflinePathCheck _resolveOwnedDeletableFile({
   );
 }
 
+Future<bool> _canDecodeOfflineImage(Uint8List bytes) async {
+  if (!MediaFormatUtils.isStructurallyValidImageBytes(bytes)) return false;
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  try {
+    buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    final width = descriptor.width;
+    final height = descriptor.height;
+    if (width <= 0 || height <= 0 || width * height > 64 * 1024 * 1024) {
+      return false;
+    }
+    codec = await descriptor.instantiateCodec(
+      targetWidth: width >= height ? width.clamp(1, 2048) : null,
+      targetHeight: height > width ? height.clamp(1, 2048) : null,
+    );
+    final frame = await codec.getNextFrame();
+    frame.image.dispose();
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    codec?.dispose();
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
 String? _safeResolve(Directory vaultRoot, String relativePath) =>
     _resolveStrictOfflinePath(vaultRoot, relativePath);
 
 String _stripSensitiveQuery(String rawUrl) {
-  final uri = Uri.tryParse(rawUrl.trim());
+  final trimmed = rawUrl.trim();
+  final uri = Uri.tryParse(trimmed);
   if (uri == null || !uri.hasScheme || uri.host.isEmpty) return rawUrl;
   final secretParam = RegExp(
-    r'^(token|access_token|auth|signature|sig|sign|key|api[_-]?key|cookie|session|sid|expires|password|pwd)$',
+    r'^(token|access_token|refresh_token|auth|authorization|signature|sig|sign|api[_-]?key|apikey|secret|cookie|session|sid|expires|password|pwd|x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-date|x-amz-expires|x-amz-algorithm|x-amz-signedheaders|x-goog-signature|x-goog-credential|ossaccesskeyid)$',
     caseSensitive: false,
   );
-  final kept = <String, String>{};
   var stripped = uri.userInfo.isNotEmpty;
-  uri.queryParameters.forEach((k, v) {
-    if (secretParam.hasMatch(k)) {
-      stripped = true;
-    } else {
-      kept[k] = v;
+  final kept = <String>[];
+  if (uri.query.isNotEmpty) {
+    for (final segment in uri.query.split('&')) {
+      if (segment.isEmpty) continue;
+      final eq = segment.indexOf('=');
+      final rawKey = eq >= 0 ? segment.substring(0, eq) : segment;
+      String decodedKey;
+      try {
+        decodedKey = Uri.decodeQueryComponent(rawKey);
+      } catch (_) {
+        decodedKey = rawKey;
+      }
+      if (secretParam.hasMatch(decodedKey)) {
+        stripped = true;
+      } else {
+        kept.add(segment);
+      }
     }
-  });
+  }
   if (!stripped) return rawUrl;
-  return Uri(
-    scheme: uri.scheme,
-    host: uri.host,
-    port: uri.hasPort ? uri.port : null,
-    path: uri.path,
-    queryParameters: kept.isEmpty ? null : kept,
-  ).toString();
+  final portPart = uri.hasPort ? ':${uri.port}' : '';
+  final qPart = kept.isEmpty ? '' : '?${kept.join('&')}';
+  final fragPart = uri.hasFragment ? '#${uri.fragment}' : '';
+  return '${uri.scheme}://${uri.host}$portPart${uri.path}$qPart$fragPart';
 }

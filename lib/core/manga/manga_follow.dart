@@ -128,14 +128,14 @@ class TrackedChapter {
     if (legacyKeys.contains(savedKey)) return true;
     if (url.isNotEmpty) {
       if (computeKey(url) == savedKey) return true;
-      final canon = SourceIdentity.normalizeCanonicalUrl(url);
+      final canon = SourceIdentity.normalizeChapterUrl(url);
       if (canon.isNotEmpty && computeKey(canon) == savedKey) return true;
     }
     if (title.isNotEmpty && computeKey(title) == savedKey) return true;
     for (final alias in urlAliases) {
       if (alias.isEmpty) continue;
       if (computeKey(alias) == savedKey) return true;
-      final canon = SourceIdentity.normalizeCanonicalUrl(alias);
+      final canon = SourceIdentity.normalizeChapterUrl(alias);
       if (canon.isNotEmpty && computeKey(canon) == savedKey) return true;
     }
     return false;
@@ -355,6 +355,7 @@ class MangaFollowRecord {
     this.lastNotificationStatus = FollowNotificationDeliveryStatus.idle,
     this.notificationsEnabled = false,
     this.tocPendingVerification = false,
+    this.pendingMissingChapterIds = const [],
   });
 
   factory MangaFollowRecord.initial({
@@ -410,6 +411,10 @@ class MangaFollowRecord {
   /// True when the last TOC refresh returned a suspiciously truncated/partial
   /// non-empty snapshot and awaits a complete TOC to confirm (H10).
   final bool tocPendingVerification;
+
+  /// Internal IDs of chapters absent from the last unverified TOC refresh,
+  /// held for user/complete-TOC confirmation without altering [chapters] (H10).
+  final List<String> pendingMissingChapterIds;
 
   int get newCount => newChapterIds.length;
 
@@ -510,6 +515,7 @@ class MangaFollowRecord {
     FollowNotificationDeliveryStatus? lastNotificationStatus,
     bool? notificationsEnabled,
     bool? tocPendingVerification,
+    List<String>? pendingMissingChapterIds,
   }) {
     return MangaFollowRecord(
       bookId: bookId ?? this.bookId,
@@ -533,6 +539,8 @@ class MangaFollowRecord {
       notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
       tocPendingVerification:
           tocPendingVerification ?? this.tocPendingVerification,
+      pendingMissingChapterIds:
+          pendingMissingChapterIds ?? this.pendingMissingChapterIds,
     );
   }
 
@@ -564,6 +572,8 @@ class MangaFollowRecord {
       'lastNotificationStatus': lastNotificationStatus.name,
     'notificationsEnabled': notificationsEnabled,
     if (tocPendingVerification) 'tocPendingVerification': true,
+    if (pendingMissingChapterIds.isNotEmpty)
+      'pendingMissingChapterIds': pendingMissingChapterIds,
   };
 
   factory MangaFollowRecord.fromJson(
@@ -616,6 +626,10 @@ class MangaFollowRecord {
     ),
     notificationsEnabled: json['notificationsEnabled'] as bool? ?? false,
     tocPendingVerification: json['tocPendingVerification'] as bool? ?? false,
+    pendingMissingChapterIds:
+        (json['pendingMissingChapterIds'] as List<dynamic>? ?? const [])
+            .whereType<String>()
+            .toList(growable: false),
   );
 }
 
@@ -663,7 +677,7 @@ class MangaChapterDiffEngine {
     final seenIdentities = <String>{};
     for (final ch in incoming) {
       final sid = ch.id?.trim() ?? '';
-      final urlKey = SourceIdentity.normalizeCanonicalUrl(ch.url);
+      final urlKey = SourceIdentity.normalizeChapterUrl(ch.url);
       final identity = sid.isNotEmpty
           ? 'id:$sid'
           : (urlKey.isNotEmpty ? 'url:$urlKey' : 'title:${ch.title.trim()}');
@@ -758,10 +772,10 @@ class MangaChapterDiffEngine {
       if (prev.sourceChapterId != null && prev.sourceChapterId!.isNotEmpty) {
         bySourceId[prev.sourceChapterId!] = prev;
       }
-      final u = SourceIdentity.normalizeCanonicalUrl(prev.url);
+      final u = SourceIdentity.normalizeChapterUrl(prev.url);
       if (u.isNotEmpty) byCanonUrl[u] = prev;
       for (final a in prev.urlAliases) {
-        final au = SourceIdentity.normalizeCanonicalUrl(a);
+        final au = SourceIdentity.normalizeChapterUrl(a);
         if (au.isNotEmpty) byCanonUrl.putIfAbsent(au, () => prev);
       }
       byTitle.putIfAbsent(prev.title.trim(), () => []).add(prev);
@@ -789,11 +803,11 @@ class MangaChapterDiffEngine {
       }
     }
 
-    // Pass 2: Canonical URL / URL alias match (M2-A, M2-B).
+    // Pass 2: Chapter-dedicated canonical URL / URL alias match (M2-A, M2-B, H04).
     for (var i = 0; i < deduped.length; i++) {
       if (matchedIncomingIndexes.contains(i)) continue;
       final ch = deduped[i];
-      final cu = SourceIdentity.normalizeCanonicalUrl(ch.url);
+      final cu = SourceIdentity.normalizeChapterUrl(ch.url);
       if (cu.isEmpty) continue;
       final prev = byCanonUrl[cu];
       if (prev != null && matchedPrevIds.add(prev.internalId)) {
@@ -941,24 +955,22 @@ class MangaChapterDiffEngine {
       }
     }
 
-    // H10: Unverified sudden mass-truncation guard!
-    // When a TOC without explicit [TocCompleteness.confirmedComplete] proof
-    // suddenly drops >= 40% (and >= 3) of previously tracked chapters and shrinks
-    // overall count (e.g. C01..C12 -> C01..C03 due to silent pagination cutoff),
-    // hold the last verified snapshot instead of marking chapters removed!
-    final prevCount = existing.chapters.length;
-    final suspiciousUnverifiedDrop =
-        completeness == TocCompleteness.unknown &&
-        prevCount >= 4 &&
-        newlyRemovedIds.length >= 3 &&
-        deduped.length < prevCount &&
-        (newlyRemovedIds.length / prevCount) >= 0.40;
-    if (suspiciousUnverifiedDrop) {
+    // H10: Completeness-proof invariant!
+    // Whenever ANY previously tracked chapter disappears (whether 12->3, 12->9,
+    // or 12->11) WITHOUT explicit [TocCompleteness.confirmedComplete] proof,
+    // hold the last verified snapshot for review with ZERO false new chapters
+    // and ZERO false notifications. Additions (where newlyRemovedIds is empty)
+    // still proceed normally; confirmed deletions update cleanly and preserve history.
+    final unverifiedDisappearance =
+        completeness != TocCompleteness.confirmedComplete &&
+        newlyRemovedIds.isNotEmpty;
+    if (unverifiedDisappearance) {
       final held = existing.copyWith(
         lastAttemptAt: clock,
         lastError:
-            '目录疑似残缺（返回 ${deduped.length} 章，较上次减少 ${newlyRemovedIds.length} 章且无完整分页确认），已保留上次完整目录等待复核',
+            '目录缺少完整性证明且有 ${newlyRemovedIds.length} 章未出现（当前返回 ${deduped.length} 章，上次 ${existing.chapters.length} 章），已保留上次完整目录等待复核',
         tocPendingVerification: true,
+        pendingMissingChapterIds: List<String>.unmodifiable(newlyRemovedIds),
       );
       return MangaChapterDiffOutcome(
         record: held,
@@ -1033,6 +1045,7 @@ class MangaChapterDiffEngine {
           ? FollowNotificationDeliveryStatus.pending
           : existing.lastNotificationStatus,
       tocPendingVerification: false,
+      pendingMissingChapterIds: const [],
     );
 
     return MangaChapterDiffOutcome(
@@ -1059,17 +1072,15 @@ class MangaChapterDiffEngine {
       ...prev.legacyKeys,
       if (prev.url.trim().isNotEmpty) TrackedChapter.computeKey(prev.url),
       if (prev.url.trim().isNotEmpty &&
-          SourceIdentity.normalizeCanonicalUrl(prev.url).isNotEmpty)
-        TrackedChapter.computeKey(
-          SourceIdentity.normalizeCanonicalUrl(prev.url),
-        ),
+          SourceIdentity.normalizeChapterUrl(prev.url).isNotEmpty)
+        TrackedChapter.computeKey(SourceIdentity.normalizeChapterUrl(prev.url)),
       if (prev.title.trim().isNotEmpty) TrackedChapter.computeKey(prev.title),
       if (incoming.url.trim().isNotEmpty)
         TrackedChapter.computeKey(incoming.url),
       if (incoming.url.trim().isNotEmpty &&
-          SourceIdentity.normalizeCanonicalUrl(incoming.url).isNotEmpty)
+          SourceIdentity.normalizeChapterUrl(incoming.url).isNotEmpty)
         TrackedChapter.computeKey(
-          SourceIdentity.normalizeCanonicalUrl(incoming.url),
+          SourceIdentity.normalizeChapterUrl(incoming.url),
         ),
       if (incoming.title.trim().isNotEmpty)
         TrackedChapter.computeKey(incoming.title),
@@ -1608,7 +1619,7 @@ class MangaFollowService {
     final rawKey = chapter.url.trim().isNotEmpty
         ? TrackedChapter.computeKey(chapter.url.trim())
         : '';
-    final canonUrl = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+    final canonUrl = SourceIdentity.normalizeChapterUrl(chapter.url);
     final canonKey = canonUrl.isNotEmpty
         ? TrackedChapter.computeKey(canonUrl)
         : '';
@@ -1626,6 +1637,139 @@ class MangaFollowService {
       if (matches.length == 1) return matches.single;
     }
     return null;
+  }
+
+  /// Confirms previously held pending chapter removals for [bookId] once the
+  /// user or source verifies those chapters were genuinely deleted, moving them
+  /// to [MangaFollowRecord.removedChapters] while preserving read history (H10).
+  Future<MangaFollowRecord?> confirmPendingRemovals(
+    String bookId, {
+    List<String>? expectedMissingChapterIds,
+  }) => store.serial(() async {
+    final snap = await followStore.load();
+    final rec = snap.records[bookId];
+    if (rec == null || rec.pendingMissingChapterIds.isEmpty) return rec;
+    final missingSet = rec.pendingMissingChapterIds.toSet();
+    if (expectedMissingChapterIds != null &&
+        (missingSet.length != expectedMissingChapterIds.length ||
+            !missingSet.containsAll(expectedMissingChapterIds))) {
+      return rec;
+    }
+    final kept = <TrackedChapter>[];
+    final removedMap = <String, TrackedChapter>{
+      for (final r in rec.removedChapters) r.internalId: r,
+    };
+    for (final ch in rec.chapters) {
+      if (missingSet.contains(ch.internalId)) {
+        removedMap[ch.internalId] = ch.copyWith(removed: true);
+      } else {
+        kept.add(ch);
+      }
+    }
+    final reindexed = <TrackedChapter>[
+      for (var i = 0; i < kept.length; i++) kept[i].copyWith(orderIndex: i),
+    ];
+    final next = rec.copyWith(
+      snapshotVersion: rec.snapshotVersion + 1,
+      lastSuccessAt: _clock(),
+      clearLastError: true,
+      latestChapterTitle: reindexed.isNotEmpty
+          ? reindexed.last.title
+          : rec.latestChapterTitle,
+      chapters: reindexed,
+      removedChapters: removedMap.values.toList(growable: false),
+      tocPendingVerification: false,
+      pendingMissingChapterIds: const [],
+    );
+    final updated = Map<String, MangaFollowRecord>.from(snap.records)
+      ..[bookId] = next;
+    await followStore.save(MangaFollowSnapshot(records: updated));
+    return next;
+  });
+
+  /// Collects a multi-page TOC while producing truthful completeness evidence
+  /// (H10): detects last-page timeouts, empty pages, and duplicate pagination
+  /// loops so partial responses NEVER claim [TocCompleteness.confirmedComplete].
+  static Future<MangaTocFetchResult> collectPaginatedToc({
+    required String firstPageUrl,
+    required Future<({List<MangaChapter> chapters, String? nextPageUrl})>
+    Function(String pageUrl, int pageIndex)
+    fetchPage,
+    int maxPages = 50,
+  }) async {
+    final visitedUrls = <String>{};
+    final seenChapterKeys = <String>{};
+    final collected = <MangaChapter>[];
+    String? currentUrl = firstPageUrl.trim();
+    var pageIndex = 0;
+
+    while (currentUrl != null && currentUrl.isNotEmpty) {
+      if (pageIndex >= maxPages) {
+        return MangaTocFetchResult(
+          chapters: collected,
+          completeness: TocCompleteness.partial,
+          hasMorePages: true,
+          errorMessage: '目录分页超过最大页数限制 ($maxPages)，已保留快照等待复核',
+        );
+      }
+      final normPageUrl = SourceIdentity.normalizeChapterUrl(currentUrl);
+      if (!visitedUrls.add(normPageUrl)) {
+        return MangaTocFetchResult(
+          chapters: collected,
+          completeness: TocCompleteness.partial,
+          hasMorePages: true,
+          errorMessage: '检测到目录重复分页循环（$currentUrl），无法确认目录完整',
+        );
+      }
+      late final ({List<MangaChapter> chapters, String? nextPageUrl}) page;
+      try {
+        page = await fetchPage(currentUrl, pageIndex);
+      } catch (e) {
+        return MangaTocFetchResult(
+          chapters: collected,
+          completeness: TocCompleteness.partial,
+          hasMorePages: true,
+          errorMessage: '目录第 ${pageIndex + 1} 页获取失败：$e',
+        );
+      }
+      if (page.chapters.isEmpty) {
+        return MangaTocFetchResult(
+          chapters: collected,
+          completeness: TocCompleteness.partial,
+          hasMorePages: page.nextPageUrl?.trim().isNotEmpty ?? false,
+          errorMessage: '目录第 ${pageIndex + 1} 页返回空内容，无法确认目录完整',
+        );
+      }
+      var addedOnThisPage = 0;
+      for (final ch in page.chapters) {
+        final sid = ch.id?.trim() ?? '';
+        final normCh = SourceIdentity.normalizeChapterUrl(ch.url);
+        final key = sid.isNotEmpty
+            ? 'id:$sid'
+            : (normCh.isNotEmpty ? 'url:$normCh' : 'title:${ch.title.trim()}');
+        if (seenChapterKeys.add(key)) {
+          collected.add(ch);
+          addedOnThisPage++;
+        }
+      }
+      final next = page.nextPageUrl?.trim();
+      if (addedOnThisPage == 0 && next != null && next.isNotEmpty) {
+        return MangaTocFetchResult(
+          chapters: collected,
+          completeness: TocCompleteness.partial,
+          hasMorePages: true,
+          errorMessage: '检测到目录重复分页内容且仍有下一页，无法确认目录完整',
+        );
+      }
+      currentUrl = (next != null && next.isNotEmpty) ? next : null;
+      pageIndex++;
+    }
+
+    return MangaTocFetchResult(
+      chapters: collected,
+      completeness: TocCompleteness.confirmedComplete,
+      hasMorePages: false,
+    );
   }
 
   /// Retries delivering queued pending notifications for [bookId] (or all
@@ -1895,6 +2039,7 @@ enum ReaderChapterResolutionKind {
   matched,
   removedBySource,
   ambiguous,
+  missingOffline,
   fallback,
 }
 
@@ -1932,12 +2077,13 @@ class ReaderChapterResolution {
 class ChapterIdentityResolver {
   ChapterIdentityResolver._();
 
-  static String chapterKeyFor(MangaChapter chapter) => TrackedChapter.computeKey(
-    chapter.url.trim().isEmpty ? chapter.title : chapter.url,
-  );
+  static String chapterKeyFor(MangaChapter chapter) =>
+      TrackedChapter.computeKey(
+        chapter.url.trim().isEmpty ? chapter.title : chapter.url,
+      );
 
   static String canonicalUrlKeyFor(MangaChapter chapter) {
-    final canon = SourceIdentity.normalizeCanonicalUrl(chapter.url);
+    final canon = SourceIdentity.normalizeChapterUrl(chapter.url);
     return canon.isEmpty ? '' : TrackedChapter.computeKey(canon);
   }
 
@@ -1960,13 +2106,13 @@ class ChapterIdentityResolver {
 
     final trackedUrls = <String>{
       if (tracked.url.trim().isNotEmpty)
-        SourceIdentity.normalizeCanonicalUrl(tracked.url),
+        SourceIdentity.normalizeChapterUrl(tracked.url),
       for (final a in tracked.urlAliases)
-        if (a.trim().isNotEmpty) SourceIdentity.normalizeCanonicalUrl(a),
+        if (a.trim().isNotEmpty) SourceIdentity.normalizeChapterUrl(a),
     }..removeWhere((e) => e.isEmpty);
     if (trackedUrls.isNotEmpty) {
       for (var i = 0; i < liveChapters.length; i++) {
-        final cu = SourceIdentity.normalizeCanonicalUrl(liveChapters[i].url);
+        final cu = SourceIdentity.normalizeChapterUrl(liveChapters[i].url);
         if (cu.isNotEmpty && trackedUrls.contains(cu)) {
           return (index: i, duplicateTitleCandidates: const []);
         }
@@ -2247,11 +2393,10 @@ class ChapterIdentityResolver {
   ) {
     if (record == null) return null;
     final sid = live.id?.trim() ?? '';
-    final cu = SourceIdentity.normalizeCanonicalUrl(live.url);
+    final cu = SourceIdentity.normalizeChapterUrl(live.url);
     for (final tc in record.chapters) {
       if (sid.isNotEmpty && tc.sourceChapterId == sid) return tc;
-      if (cu.isNotEmpty &&
-          SourceIdentity.normalizeCanonicalUrl(tc.url) == cu) {
+      if (cu.isNotEmpty && SourceIdentity.normalizeChapterUrl(tc.url) == cu) {
         return tc;
       }
     }

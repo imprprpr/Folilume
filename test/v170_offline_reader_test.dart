@@ -17,7 +17,7 @@ class _DirectHttpOverrides extends HttpOverrides {}
 
 List<int> _makePng(int seed) {
   final base = base64Decode(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   );
   return [...base, ...List<int>.generate(256, (i) => (seed + i * 7) & 0xFF)];
 }

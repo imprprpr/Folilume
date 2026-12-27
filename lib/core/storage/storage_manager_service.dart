@@ -403,73 +403,68 @@ class StorageManagerService {
     );
   }
 
-  static DateTime? _lastSpaceProbeAt;
-  static int? _lastSpaceProbeBytes;
+  static final _spaceProbes = <String, Future<int?>>{};
+  static final _lastSpaceProbe = <String, ({DateTime at, int bytes})>{};
 
-  /// Probes actual free disk space in bytes on the volume hosting [dir] (H08).
-  /// Cached briefly (15s) so multi-page downloads don't spawn a subprocess per page.
-  /// Returns `null` when the host platform does not expose free-space probing.
+  /// Deduplicates simultaneous probes and caches successful reads per location.
   static Future<int?> probeAvailableSpaceBytes(
     Directory dir, {
     bool forceRefresh = false,
-  }) async {
-    final now = DateTime.now();
+  }) {
+    final target = dir.absolute.path;
+    final drive = Platform.isWindows
+        ? RegExp(r'^([A-Za-z]):').firstMatch(target)?.group(1)
+        : null;
+    final key = drive?.toUpperCase() ?? target;
+    final cached = _lastSpaceProbe[key];
     if (!forceRefresh &&
-        _lastSpaceProbeAt != null &&
-        now.difference(_lastSpaceProbeAt!) < const Duration(seconds: 15)) {
-      return _lastSpaceProbeBytes;
+        cached != null &&
+        DateTime.now().difference(cached.at) < const Duration(seconds: 15)) {
+      return Future.value(cached.bytes);
     }
-    _lastSpaceProbeAt = now;
+    return _spaceProbes.putIfAbsent(key, () async {
+      try {
+        final bytes = await _readAvailableSpace(dir, drive);
+        if (bytes != null) {
+          _lastSpaceProbe[key] = (at: DateTime.now(), bytes: bytes);
+        }
+        return bytes;
+      } finally {
+        _spaceProbes.remove(key);
+      }
+    });
+  }
+
+  static Future<int?> _readAvailableSpace(Directory dir, String? drive) async {
     try {
-      int? freeBytes;
       if (Platform.isWindows) {
-        final driveMatch = RegExp(r'^([A-Za-z]):').firstMatch(dir.absolute.path);
-        final letter = driveMatch?.group(1);
-        if (letter != null) {
-          final res = await Process.run(
-            'powershell',
-            [
-              '-NoProfile',
-              '-Command',
-              '(Get-PSDrive -Name $letter).Free',
-            ],
-          ).timeout(const Duration(milliseconds: 1500));
-          if (res.exitCode == 0) {
-            freeBytes = int.tryParse(res.stdout.toString().trim());
-          }
-        }
-      } else {
-        final target = await dir.exists() ? dir.path : dir.parent.path;
-        final res = await Process.run(
-          'df',
-          ['-k', target],
-        ).timeout(const Duration(milliseconds: 1500));
-        if (res.exitCode == 0) {
-          final lines = res.stdout
-              .toString()
-              .split('\n')
-              .map((l) => l.trim())
-              .where((l) => l.isNotEmpty)
-              .toList();
-          if (lines.length >= 2) {
-            final cols = lines.last.split(RegExp(r'\s+'));
-            if (cols.length >= 4) {
-              final availKb = int.tryParse(cols[3]);
-              if (availKb != null && availKb >= 0) {
-                freeBytes = availKb * 1024;
-              }
-            }
-          }
-        }
+        if (drive == null) return null;
+        final res = await Process.run('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "([System.IO.DriveInfo]::new('$drive')).AvailableFreeSpace",
+        ]).timeout(const Duration(seconds: 6));
+        if (res.exitCode != 0) return null;
+        final value = int.tryParse(res.stdout.toString().trim());
+        return value != null && value >= 0 ? value : null;
       }
-      if (freeBytes != null && freeBytes >= 0) {
-        _lastSpaceProbeBytes = freeBytes;
-        return freeBytes;
-      }
+      final target = await dir.exists()
+          ? dir.absolute.path
+          : dir.parent.absolute.path;
+      final res = await Process.run('df', [
+        '-k',
+        target,
+      ]).timeout(const Duration(seconds: 6));
+      if (res.exitCode != 0) return null;
+      final lines = res.stdout.toString().trim().split('\n');
+      if (lines.length < 2) return null;
+      final cols = lines.last.trim().split(RegExp(r'\s+'));
+      final kb = cols.length >= 4 ? int.tryParse(cols[3]) : null;
+      return kb != null && kb >= 0 ? kb * 1024 : null;
     } catch (_) {
-      // Fail open on platforms/sandboxes where subprocess probe is unavailable.
+      return null;
     }
-    return _lastSpaceProbeBytes;
   }
 
   static Future<int> _dirSize(Directory dir) async {

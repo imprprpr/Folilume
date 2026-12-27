@@ -1,4 +1,8 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/manga/manga_follow.dart';
@@ -6,6 +10,7 @@ import '../../core/models/book.dart';
 import '../../core/models/book_source.dart';
 import '../../core/models/manga.dart';
 import '../../core/sources/request_scheduler.dart';
+import '../../core/storage/safe_index.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
 import 'offline_download_provider.dart';
@@ -17,20 +22,54 @@ final mangaFollowStoreProvider = Provider<MangaFollowStore>(
 /// Delivered follow-update alerts inbox for real in-app consumption & verification (M02).
 class FollowNotificationInboxNotifier
     extends Notifier<List<FollowNotificationEvent>> {
-  @override
-  List<FollowNotificationEvent> build() => const [];
+  late final SafeIndex<FollowNotificationEvent> _index;
+  late final Future<void> ready;
 
-  void append(List<FollowNotificationEvent> events) {
-    if (events.isEmpty) return;
-    final seen = state.map((e) => e.eventId).toSet();
-    final fresh = events
-        .where((e) => seen.add(e.eventId))
-        .toList(growable: false);
-    if (fresh.isEmpty) return;
-    state = [...fresh, ...state];
+  @override
+  List<FollowNotificationEvent> build() {
+    final store = ref.read(libraryStoreProvider);
+    _index = SafeIndex(
+      () async => File(
+        p.join((await store.vaultDirectory()).path, 'follow_inbox.json'),
+      ),
+      (raw) => (jsonDecode(raw) as List)
+          .map(
+            (item) =>
+                FollowNotificationEvent.fromJson(item as Map<String, dynamic>),
+          )
+          .toList(),
+    );
+    ready = _hydrate();
+    return const [];
   }
 
-  void clear() => state = const [];
+  Future<void> _hydrate() async {
+    if (!ref.read(libraryStoreProvider).usesSeparatedProgress) return;
+    try {
+      final entries = await _index.read();
+      if (ref.mounted) state = entries;
+    } catch (_) {
+      // A damaged inbox must fail writes instead of acknowledging lost alerts.
+    }
+  }
+
+  Future<void> append(List<FollowNotificationEvent> events) async {
+    if (events.isEmpty) return;
+    await ready;
+    if (!ref.mounted) throw StateError('追更通知已关闭');
+    final store = ref.read(libraryStoreProvider);
+    await store.serial(() async {
+      final previous = store.usesSeparatedProgress
+          ? await _index.read()
+          : state;
+      final seen = previous.map((e) => e.eventId).toSet();
+      final next = [...events.where((e) => seen.add(e.eventId)), ...previous];
+      if (store.usesSeparatedProgress) {
+        await _index.write(jsonEncode(next.map((e) => e.toJson()).toList()));
+      }
+      if (ref.mounted) state = next;
+    });
+  }
 }
 
 final followNotificationInboxProvider =
@@ -45,7 +84,7 @@ final followNotificationInboxProvider =
 final followNotificationDelivererProvider =
     Provider<FollowNotificationDeliverer>((ref) {
       return (events) async {
-        ref.read(followNotificationInboxProvider.notifier).append(events);
+        await ref.read(followNotificationInboxProvider.notifier).append(events);
         return true;
       };
     });
@@ -59,59 +98,70 @@ final mangaFollowServiceProvider = Provider<MangaFollowService>((ref) {
         ref.read(mangaFollowProvider).notificationPermission,
     notificationDeliverer: ref.read(followNotificationDelivererProvider),
     tocFetcher: (record, token) async {
-      if (!await ref
-          .read(offlineDownloadProvider.notifier)
-          .ensureNetworkAllowed()) {
-        throw OfflineModeBlockedException();
-      }
-      final sources = ref.read(bookSourcesProvider);
-      final source = sources.cast<BookSource?>().firstWhere(
-        (s) =>
-            s != null &&
-            (s.id == record.sourceId || s.legacyIds.contains(record.sourceId)),
-        orElse: () => null,
-      );
-      if (source == null) {
-        throw StateError('原书源不存在或已删除，请重绑书源');
-      }
-      if (!source.enabled) {
-        throw StateError('对应书源已停用');
-      }
-      final engine = ref.read(mangaSourceEngineProvider);
-      MangaBookInfo info;
-      try {
-        info = await engine.bookInfo(
-          source,
-          record.remoteBookUrl,
-          token: token.createChild(
-            suffix: 'info',
-            maxTimeout: const Duration(seconds: 12),
-          ),
-          priority: RequestPriority.background,
-        );
-      } on RequestCancelledException {
-        rethrow;
-      } catch (_) {
-        info = MangaBookInfo(
-          title: record.bookTitle,
-          author: '',
-          bookUrl: record.remoteBookUrl,
-          tocUrl: record.remoteBookUrl,
-        );
-      }
-      return engine.chapters(
-        source,
-        record.remoteBookUrl,
-        book: info.toMap(),
-        token: token.createChild(
-          suffix: 'toc',
-          maxTimeout: const Duration(seconds: 20),
-        ),
-        priority: RequestPriority.background,
-      );
+      final res = await _fetchTocDetailed(ref, record, token);
+      return res.chapters;
     },
+    detailedTocFetcher: (record, token) =>
+        _fetchTocDetailed(ref, record, token),
   );
 });
+
+Future<MangaTocFetchResult> _fetchTocDetailed(
+  Ref ref,
+  MangaFollowRecord record,
+  RequestToken token,
+) async {
+  if (!await ref
+      .read(offlineDownloadProvider.notifier)
+      .ensureNetworkAllowed()) {
+    throw OfflineModeBlockedException();
+  }
+  final sources = ref.read(bookSourcesProvider);
+  final source = sources.cast<BookSource?>().firstWhere(
+    (s) =>
+        s != null &&
+        (s.id == record.sourceId || s.legacyIds.contains(record.sourceId)),
+    orElse: () => null,
+  );
+  if (source == null) {
+    throw StateError('原书源不存在或已删除，请重绑书源');
+  }
+  if (!source.enabled) {
+    throw StateError('对应书源已停用');
+  }
+  final engine = ref.read(mangaSourceEngineProvider);
+  MangaBookInfo info;
+  try {
+    info = await engine.bookInfo(
+      source,
+      record.remoteBookUrl,
+      token: token.createChild(
+        suffix: 'info',
+        maxTimeout: const Duration(seconds: 12),
+      ),
+      priority: RequestPriority.background,
+    );
+  } on RequestCancelledException {
+    rethrow;
+  } catch (_) {
+    info = MangaBookInfo(
+      title: record.bookTitle,
+      author: '',
+      bookUrl: record.remoteBookUrl,
+      tocUrl: record.remoteBookUrl,
+    );
+  }
+  return engine.chaptersDetailed(
+    source,
+    record.remoteBookUrl,
+    book: info.toMap(),
+    token: token.createChild(
+      suffix: 'toc',
+      maxTimeout: const Duration(seconds: 20),
+    ),
+    priority: RequestPriority.background,
+  );
+}
 
 @immutable
 class MangaFollowState {
@@ -173,7 +223,9 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
       if (!store.usesSeparatedProgress) {
         if (!ref.mounted) return;
         state = state.copyWith(
-          notificationPermission: FollowNotificationPermission.fromName(rawPerm),
+          notificationPermission: FollowNotificationPermission.fromName(
+            rawPerm,
+          ),
         );
         return;
       }
@@ -222,7 +274,10 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
     return delivered;
   }
 
-  Future<void> markChapterOpened(String bookId, String chapterInternalId) async {
+  Future<void> markChapterOpened(
+    String bookId,
+    String chapterInternalId,
+  ) async {
     await ref
         .read(mangaFollowServiceProvider)
         .markChapterOpened(bookId, chapterInternalId);
@@ -236,7 +291,10 @@ class MangaFollowNotifier extends Notifier<MangaFollowState> {
     await _hydrate();
   }
 
-  Future<void> markChapterUnread(String bookId, String chapterInternalId) async {
+  Future<void> markChapterUnread(
+    String bookId,
+    String chapterInternalId,
+  ) async {
     await ref
         .read(mangaFollowServiceProvider)
         .markChapterUnread(bookId, chapterInternalId);
@@ -427,6 +485,42 @@ class MangaFollowsSheet extends ConsumerWidget {
                   onSelected: notifier.setOnlyUpdates,
                 ),
                 ActionChip(
+                  avatar: const Icon(Icons.inbox_outlined),
+                  label: const Text('追更提醒'),
+                  onPressed: () => showDialog<void>(
+                    context: ctx,
+                    builder: (dialogContext) => Consumer(
+                      builder: (context, ref, _) {
+                        final alerts = ref.watch(
+                          followNotificationInboxProvider,
+                        );
+                        return AlertDialog(
+                          title: const Text('追更提醒'),
+                          content: SizedBox(
+                            width: 360,
+                            child: alerts.isEmpty
+                                ? const Text('暂无追更提醒')
+                                : ListView.builder(
+                                    shrinkWrap: true,
+                                    itemCount: alerts.length,
+                                    itemBuilder: (_, i) => ListTile(
+                                      title: Text(alerts[i].bookTitle),
+                                      subtitle: Text(alerts[i].chapterTitle),
+                                    ),
+                                  ),
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(dialogContext),
+                              child: const Text('关闭'),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ),
+                ActionChip(
                   avatar: Icon(
                     followState.notificationPermission ==
                             FollowNotificationPermission.granted
@@ -542,6 +636,47 @@ class MangaFollowsSheet extends ConsumerWidget {
                             trailing: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
+                                if (rec.pendingMissingChapterIds.isNotEmpty)
+                                  IconButton(
+                                    tooltip: '核对消失章节',
+                                    icon: const Icon(Icons.rule_rounded),
+                                    onPressed: () async {
+                                      final answer = await showDialog<bool>(
+                                        context: context,
+                                        builder: (ctx) => AlertDialog(
+                                          title: const Text('确认原站已删除章节'),
+                                          content: Text(
+                                            '本次目录缺少 ${rec.pendingMissingChapterIds.length} 章。确认前请核对来源目录是否完整。书签与离线文件会保留。',
+                                          ),
+                                          actions: [
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(ctx, false),
+                                              child: const Text('继续保留'),
+                                            ),
+                                            FilledButton(
+                                              onPressed: () =>
+                                                  Navigator.pop(ctx, true),
+                                              child: const Text('确认已删除'),
+                                            ),
+                                          ],
+                                        ),
+                                      );
+                                      if (answer != true || !context.mounted) {
+                                        return;
+                                      }
+                                      await ref
+                                          .read(mangaFollowServiceProvider)
+                                          .confirmPendingRemovals(
+                                            rec.bookId,
+                                            expectedMissingChapterIds:
+                                                rec.pendingMissingChapterIds,
+                                          );
+                                      if (context.mounted) {
+                                        await notifier.reload();
+                                      }
+                                    },
+                                  ),
                                 IconButton(
                                   tooltip: '章节已读管理',
                                   onPressed: rec.chapters.isEmpty
@@ -634,9 +769,8 @@ void _openChapterReadStateSheet(BuildContext context, String bookId) {
               children: [
                 Text(
                   '${rec.bookTitle} · 章节阅读状态',
-                  style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: Theme.of(ctx).textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 Text(
                   '共 ${rec.chapters.length} 话 · 未读 ${rec.unreadCount} 话',

@@ -22,11 +22,12 @@ class SourceIdentity {
     caseSensitive: false,
   );
 
-  /// Ephemeral tracking/auth query keys safe to strip from work URLs (B03).
-  /// Never strips business identifiers like `key`, `id`, `p`, `q`, `query`, `page`,
-  /// `cid`, `mid`, or repeated parameters so distinct works never collapse.
+  /// Ephemeral tracking/auth query keys safe to strip from work & chapter URLs
+  /// (B03, H04). Never strips business identifiers like `key`, `id`, `p`, `q`,
+  /// `query`, `page`, `cid`, `mid`, `tag`, or repeated parameters so distinct
+  /// works and distinct chapters never collapse.
   static final RegExp _volatileWorkQueryKey = RegExp(
-    r'^(token|access_token|refresh_token|auth|authorization|api[_-]?key|apikey|secret|cookie|session|sid|sig|signature|timestamp|ts|nonce|utm_source|utm_medium|utm_campaign|utm_term|utm_content|fbclid|gclid|_t)$',
+    r'^(token|access_token|refresh_token|auth|authorization|api[_-]?key|apikey|secret|cookie|session|sid|sig|sign|signature|timestamp|ts|nonce|expires|x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-date|x-amz-expires|x-amz-algorithm|x-amz-signedheaders|utm_source|utm_medium|utm_campaign|utm_term|utm_content|fbclid|gclid|_t)$',
     caseSensitive: false,
   );
 
@@ -78,10 +79,43 @@ class SourceIdentity {
     return '$scheme://$host$portPart$path$queryPart';
   }
 
+  /// Parses raw query string while preserving EXACT parameter and repeated-value
+  /// order (e.g. `tag=1&tag=2` != `tag=2&tag=1`), stripping only keys matching
+  /// [stripKey].
+  static String _filterOrderedQuery(String rawQuery, RegExp stripKey) {
+    if (rawQuery.isEmpty) return '';
+    final kept = <String>[];
+    for (final segment in rawQuery.split('&')) {
+      if (segment.isEmpty) continue;
+      final eq = segment.indexOf('=');
+      final rawKey = eq >= 0 ? segment.substring(0, eq) : segment;
+      final rawVal = eq >= 0 ? segment.substring(eq + 1) : '';
+      String decodedKey;
+      String decodedVal;
+      try {
+        decodedKey = Uri.decodeQueryComponent(rawKey);
+      } catch (_) {
+        decodedKey = rawKey;
+      }
+      try {
+        decodedVal = Uri.decodeQueryComponent(rawVal);
+      } catch (_) {
+        decodedVal = rawVal;
+      }
+      if (stripKey.hasMatch(decodedKey)) continue;
+      kept.add(
+        eq >= 0
+            ? '${Uri.encodeQueryComponent(decodedKey)}=${Uri.encodeQueryComponent(decodedVal)}'
+            : Uri.encodeQueryComponent(decodedKey),
+      );
+    }
+    return kept.isEmpty ? '' : '?${kept.join('&')}';
+  }
+
   /// Extracts a stable, origin-scoped work identifier preserving scheme, host,
   /// non-default port, path, ALL business query parameters (including `key`, `p`,
-  /// `q`, `query`, `page`), and repeated query parameters while stripping ONLY
-  /// proven ephemeral auth/tracking tokens (B03).
+  /// `q`, `query`, `page`), and exact order of repeated query parameters while
+  /// stripping ONLY proven ephemeral auth/tracking tokens (B03).
   static String extractWorkKey(String rawBookUrl) {
     final trimmed = rawBookUrl.trim();
     if (trimmed.isEmpty) return '';
@@ -101,18 +135,38 @@ class SourceIdentity {
       path = path.replaceAll(RegExp(r'/+$'), '');
     }
 
-    final kept = <String, List<String>>{};
-    uri.queryParametersAll.forEach((k, values) {
-      if (_volatileWorkQueryKey.hasMatch(k)) return;
-      final sortedVals = List<String>.from(values)..sort();
-      kept[k] = sortedVals;
-    });
+    final queryPart = _filterOrderedQuery(uri.query, _volatileWorkQueryKey);
+    return '$scheme://$host$portPart$path$queryPart';
+  }
 
-    final sortedKeys = kept.keys.toList()..sort();
-    final queryPart = sortedKeys.isEmpty
-        ? ''
-        : '?${sortedKeys.expand((k) => kept[k]!.map((v) => '${Uri.encodeQueryComponent(k)}=${Uri.encodeQueryComponent(v)}')).join('&')}';
+  /// Chapter-dedicated URL canonicalization preserving scheme, host, non-default
+  /// port, path, ALL business query parameters (`p`, `page`, `key`, `q`, `query`,
+  /// `cid`, `id`, repeated params) in their exact order while stripping ONLY
+  /// ephemeral auth/signature/tracking query params (H04).
+  /// Supports both absolute and relative chapter URLs.
+  static String normalizeChapterUrl(String rawChapterUrl) {
+    final trimmed = rawChapterUrl.trim();
+    if (trimmed.isEmpty) return '';
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return trimmed;
 
+    var path = uri.path.trim();
+    if (path.length > 1 && path.endsWith('/')) {
+      path = path.replaceAll(RegExp(r'/+$'), '');
+    }
+    final queryPart = _filterOrderedQuery(uri.query, _volatileWorkQueryKey);
+
+    if (!uri.hasScheme || uri.host.isEmpty) {
+      return '$path$queryPart';
+    }
+
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final includePort =
+        uri.hasPort &&
+        !((scheme == 'http' && uri.port == 80) ||
+            (scheme == 'https' && uri.port == 443));
+    final portPart = includePort ? ':${uri.port}' : '';
     return '$scheme://$host$portPart$path$queryPart';
   }
 
@@ -591,12 +645,24 @@ class SourceImportPlan {
 /// Field-keep direction when updating or merging an incoming source into an
 /// existing local source (M01). Credential isolation (B01) is enforced
 /// identically under both policies.
-enum SourceMergeFieldPolicy {
-  preferIncoming('优先新包规则'),
-  preferLocal('优先保留本地规则');
+class SourceMergeFieldPolicy {
+  const SourceMergeFieldPolicy._(this.label, this.prefersLocal, this.fields);
 
-  const SourceMergeFieldPolicy(this.label);
+  static const preferIncoming = SourceMergeFieldPolicy._('优先新包规则', false, {});
+  static const preferLocal = SourceMergeFieldPolicy._('优先保留本地规则', true, {});
+
+  factory SourceMergeFieldPolicy.custom(
+    SourceMergeFieldPolicy fallback,
+    Map<String, bool> fields,
+  ) => SourceMergeFieldPolicy._(
+    '逐字段合并',
+    fallback.prefersLocal,
+    Map.unmodifiable(fields),
+  );
+
   final String label;
+  final bool prefersLocal;
+  final Map<String, bool> fields;
 }
 
 @immutable
@@ -912,6 +978,24 @@ class SourceImportPlanner {
       incoming.ruleJson,
       skipIfBlankB: true,
     );
+    final localRules = _ruleMap(local.ruleJson);
+    final incomingRules = _ruleMap(incoming.ruleJson);
+    if (localRules != null && incomingRules != null) {
+      for (final (field, label) in const [
+        ('ruleSearch', '搜索规则'),
+        ('ruleToc', '目录规则'),
+        ('ruleBookInfo', '详情规则'),
+        ('ruleContent', '正文规则'),
+      ]) {
+        if (!incomingRules.containsKey(field)) continue;
+        cmp(
+          'ruleJson.$field',
+          label,
+          jsonEncode(localRules[field]),
+          jsonEncode(incomingRules[field]),
+        );
+      }
+    }
     if (local.type == BookSourceType.customJson ||
         incoming.type == BookSourceType.customJson) {
       cmp(
@@ -1084,6 +1168,15 @@ class SourceImportPlanner {
     );
   }
 
+  static Map<String, dynamic>? _ruleMap(String raw) {
+    try {
+      final value = jsonDecode(raw);
+      return value is Map<String, dynamic> ? value : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
   static BookSource _mergeIntoLocal({
     required BookSource local,
     required BookSource incoming,
@@ -1093,12 +1186,19 @@ class SourceImportPlanner {
     String pickNonEmpty(String next, String fallback) =>
         next.trim().isNotEmpty ? next : fallback;
 
-    String pickField(String incomingVal, String localVal) =>
-        fieldPolicy == SourceMergeFieldPolicy.preferLocal
-        ? pickNonEmpty(localVal, incomingVal)
-        : pickNonEmpty(incomingVal, localVal);
+    String pickField(String field, String incomingVal, String localVal) {
+      final explicit = fieldPolicy.fields[field];
+      if (explicit != null) return explicit ? localVal : incomingVal;
+      return fieldPolicy.prefersLocal
+          ? pickNonEmpty(localVal, incomingVal)
+          : pickNonEmpty(incomingVal, localVal);
+    }
 
-    final updatedBaseUrl = pickField(incoming.baseUrl, local.baseUrl);
+    final updatedBaseUrl = pickField(
+      'baseUrl',
+      incoming.baseUrl,
+      local.baseUrl,
+    );
     // B01: Strictly enforce per-credential isolation across origin/scheme/port
     // and account transitions. Each credential is checked independently.
     final sameOrigin = SourceIdentity.hasSameOriginHost(
@@ -1141,9 +1241,21 @@ class SourceImportPlanner {
           ? ''
           : incoming.authPassword;
     } else {
-      nextCookie = pickField(incoming.cookieHeader, local.cookieHeader);
-      nextUser = pickField(incoming.authUsername, local.authUsername);
-      nextPass = pickField(incoming.authPassword, local.authPassword);
+      nextCookie = pickField(
+        'cookieHeader',
+        incoming.cookieHeader,
+        local.cookieHeader,
+      );
+      nextUser = pickField(
+        'authUsername',
+        incoming.authUsername,
+        local.authUsername,
+      );
+      nextPass = pickField(
+        'authPassword',
+        incoming.authPassword,
+        local.authPassword,
+      );
     }
 
     final mergedLegacy = <String>{
@@ -1154,36 +1266,81 @@ class SourceImportPlanner {
     }.toList(growable: false);
 
     final updatedSearch = pickField(
+      'searchUrlTemplate',
       incoming.searchUrlTemplate,
       local.searchUrlTemplate,
     );
-    final updatedRule = pickField(incoming.ruleJson, local.ruleJson);
-    final updatedType =
-        fieldPolicy == SourceMergeFieldPolicy.preferLocal
-        ? local.type
-        : incoming.type;
-    final updatedListPath = pickField(incoming.listPath, local.listPath);
-    final updatedTitleKey = pickField(incoming.titleKey, local.titleKey);
-    final updatedAuthorKey = pickField(incoming.authorKey, local.authorKey);
+    var updatedRule = pickField('ruleJson', incoming.ruleJson, local.ruleJson);
+    if (fieldPolicy.fields.keys.any((key) => key.startsWith('ruleJson.'))) {
+      final selectedRules = _ruleMap(updatedRule);
+      if (selectedRules != null) {
+        final incomingRules = _ruleMap(incoming.ruleJson);
+        final localRules = _ruleMap(local.ruleJson);
+        for (final entry in fieldPolicy.fields.entries) {
+          if (!entry.key.startsWith('ruleJson.')) continue;
+          final key = entry.key.substring('ruleJson.'.length);
+          if (!const {
+            'ruleSearch',
+            'ruleToc',
+            'ruleContent',
+            'ruleBookInfo',
+          }.contains(key)) {
+            continue;
+          }
+          final selected = entry.value ? localRules : incomingRules;
+          if (selected?.containsKey(key) == true) {
+            selectedRules[key] = selected![key];
+          } else {
+            selectedRules.remove(key);
+          }
+        }
+        updatedRule = jsonEncode(selectedRules);
+      }
+    }
+    final updatedType = fieldPolicy.prefersLocal ? local.type : incoming.type;
+    final updatedListPath = pickField(
+      'listPath',
+      incoming.listPath,
+      local.listPath,
+    );
+    final updatedTitleKey = pickField(
+      'titleKey',
+      incoming.titleKey,
+      local.titleKey,
+    );
+    final updatedAuthorKey = pickField(
+      'authorKey',
+      incoming.authorKey,
+      local.authorKey,
+    );
     final updatedDownloadUrlKey = pickField(
+      'downloadUrlKey',
       incoming.downloadUrlKey,
       local.downloadUrlKey,
     );
 
     return local.copyWith(
-      name: pickField(incoming.name, local.name),
-      description: pickField(incoming.description, local.description),
+      name: pickField('name', incoming.name, local.name),
+      description: pickField(
+        'description',
+        incoming.description,
+        local.description,
+      ),
       type: updatedType,
       baseUrl: updatedBaseUrl,
       searchUrlTemplate: updatedSearch,
-      parentGroup: pickField(incoming.parentGroup, local.parentGroup),
+      parentGroup: pickField(
+        'parentGroup',
+        incoming.parentGroup,
+        local.parentGroup,
+      ),
       listPath: updatedListPath,
       titleKey: updatedTitleKey,
       authorKey: updatedAuthorKey,
-      coverKey: pickField(incoming.coverKey, local.coverKey),
+      coverKey: pickField('coverKey', incoming.coverKey, local.coverKey),
       downloadUrlKey: updatedDownloadUrlKey,
-      formatKey: pickField(incoming.formatKey, local.formatKey),
-      userAgent: pickField(incoming.userAgent, local.userAgent),
+      formatKey: pickField('formatKey', incoming.formatKey, local.formatKey),
+      userAgent: pickField('userAgent', incoming.userAgent, local.userAgent),
       cookieHeader: nextCookie,
       authUsername: nextUser,
       authPassword: nextPass,

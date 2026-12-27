@@ -819,10 +819,26 @@ class LibraryNotifier extends Notifier<LibraryState> {
       if (!sameSource) return false;
       if (b.remoteBookUrl == bookUrl) return true;
       if (b.urlAliases.contains(bookUrl)) return true;
-      if (incomingWorkKey.isNotEmpty &&
-          b.remoteWorkId != null &&
-          b.remoteWorkId == incomingWorkKey) {
-        return true;
+      if (incomingWorkKey.isNotEmpty) {
+        final existingLiveKey =
+            (b.remoteBookUrl != null && b.remoteBookUrl!.trim().isNotEmpty)
+            ? SourceIdentity.extractWorkKey(b.remoteBookUrl!)
+            : '';
+        // B03: Match on work key ONLY when the book's actual URL agrees with
+        // ordered business parameters (or when remoteBookUrl is empty). Never
+        // let a stale weak/sorted legacy remoteWorkId fold two distinct works!
+        if (existingLiveKey.isNotEmpty) {
+          if (existingLiveKey == incomingWorkKey) return true;
+          for (final alias in b.urlAliases) {
+            if (SourceIdentity.extractWorkKey(alias) == incomingWorkKey) {
+              return true;
+            }
+          }
+          return false;
+        }
+        if (b.remoteWorkId != null && b.remoteWorkId == incomingWorkKey) {
+          return true;
+        }
       }
       return false;
     }, orElse: () => null);
@@ -850,9 +866,9 @@ class LibraryNotifier extends Notifier<LibraryState> {
           sourceId: resolvedSourceId,
           sourceName: sourceName.isNotEmpty ? sourceName : existing.sourceName,
           remoteBookUrl: bookUrl.isNotEmpty ? bookUrl : existing.remoteBookUrl,
-          remoteWorkId:
-              existing.remoteWorkId ??
-              (incomingWorkKey.isNotEmpty ? incomingWorkKey : null),
+          remoteWorkId: incomingWorkKey.isNotEmpty
+              ? incomingWorkKey
+              : existing.remoteWorkId,
           urlAliases: mergedAliases,
           isFavorite: existing.isFavorite || favorite,
           collections: mergedCollections,

@@ -414,6 +414,8 @@ void main() {
         var etagChangedMode = false;
         var noValidatorTruncateOnce = true;
         var badContentRangeOnce = true;
+        var truncatedBadEnd = false;
+        var malformedEndOnce = true;
         var return416Once = true;
 
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -450,6 +452,7 @@ void main() {
             Uint8List fullBody, {
             required String? etag,
             bool forceBadRange = false,
+            bool forceBadEnd = false,
             bool force416 = false,
           }) async {
             if (force416 && rangeHdr != null) {
@@ -476,12 +479,14 @@ void main() {
               final start = m != null ? int.parse(m.group(1)!) : 0;
               final slice = fullBody.sublist(start);
               final advertisedStart = forceBadRange ? (start + 7) : start;
+              final advertisedEnd = forceBadEnd ? start : fullBody.length - 1;
+              if (forceBadEnd) slice[slice.length - 105] ^= 1;
               req.response
                 ..statusCode = 206
                 ..headers.contentType = ContentType('image', 'png')
                 ..headers.set(
                   'Content-Range',
-                  'bytes $advertisedStart-${fullBody.length - 1}/${fullBody.length}',
+                  'bytes $advertisedStart-$advertisedEnd/${fullBody.length}',
                 )
                 ..contentLength = slice.length;
               if (etag != null) req.response.headers.set('ETag', etag);
@@ -513,6 +518,20 @@ void main() {
               await abortMidStream(ch1Pages[1], etag: null);
             } else {
               await serveWithRange(ch1Pages[1], etag: null);
+            }
+            return;
+          }
+          if (path == '/edge/bad-end.png') {
+            if (!truncatedBadEnd) {
+              truncatedBadEnd = true;
+              await abortMidStream(ch1Pages[2], etag: '"bad-end-v1"');
+            } else {
+              await serveWithRange(
+                ch1Pages[2],
+                etag: '"bad-end-v1"',
+                forceBadEnd: malformedEndOnce && rangeHdr != null,
+              );
+              malformedEndOnce = false;
             }
             return;
           }
@@ -740,6 +759,21 @@ void main() {
           mBadCr.pages.single.sha256Hex,
           sha256.convert(ch1Pages[2]).toString(),
         );
+
+        final tBadEnd = await mgr1.enqueueChapter(
+          bookId: 'b_edge',
+          bookTitle: 'Edge',
+          sourceId: src.id,
+          chapterId: 'ch_badend',
+          chapterTitle: 'Bad Content-Range end',
+          chapterUrl: '/edge/bad-end.png',
+        );
+        expect((await mgr1.runTask(tBadEnd.taskKey)).status, OfflineTaskStatus.failed);
+        await mgr2.resumeTask(tBadEnd.taskKey);
+        expect((await mgr2.runTask(tBadEnd.taskKey)).status, OfflineTaskStatus.completed);
+        expect(rangeHeadersSeen['/edge/bad-end.png'], hasLength(1));
+        final fixedEnd = (await mgr2.manifestStore.load()).find('b_edge', 'ch_badend')!;
+        expect(fixedEnd.pages.single.sha256Hex, sha256.convert(ch1Pages[2]).toString());
 
         // Phase 6: Edge Case D — HTTP 416 Range Not Satisfiable -> discards partial and downloads cleanly!
         final t416 = await mgr1.enqueueChapter(

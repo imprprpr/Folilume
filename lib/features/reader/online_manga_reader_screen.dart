@@ -21,6 +21,7 @@ import '../../core/sources/request_scheduler.dart';
 import '../../core/sources/scoped_network_image.dart';
 import '../../core/sources/source_identity.dart';
 import '../../core/theme/paper_theme.dart';
+import '../../core/storage/media_cache_budget.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
 import '../manga/manga_follow_provider.dart';
@@ -67,6 +68,21 @@ class _OnlineMangaReaderScreenState
   Map<String, OfflineChapterManifest> _offlineByChapterKey = const {};
   Map<String, OfflineAuthDecision> _offlineAuthDeniedByKey = const {};
   OfflineChapterManifest? _activeOfflineManifest;
+  VoidCallback? _releaseOfflinePages;
+
+  void _setActiveOfflineManifest(OfflineChapterManifest? manifest) {
+    _releaseOfflinePages?.call();
+    _releaseOfflinePages = null;
+    _activeOfflineManifest = manifest;
+    final vault = _offlineVaultPath;
+    if (manifest == null || vault == null) return;
+    final offline = p.join(vault, 'offline');
+    final paths = manifest.pages
+        .map((page) => p.normalize(p.join(vault, page.relativePath)))
+        .where((path) => p.isWithin(offline, path));
+    _releaseOfflinePages = MediaCacheBudget.hold(paths);
+  }
+
   int _offlineRepairRevision = 0;
   String? _offlineVaultPath;
   MangaFollowRecord? _followRecord;
@@ -117,6 +133,7 @@ class _OnlineMangaReaderScreenState
 
   @override
   void dispose() {
+    _releaseOfflinePages?.call();
     _chaptersToken?.cancel(reason: 'leave_reader');
     _chaptersToken = null;
     _pagesToken?.cancel(reason: 'leave_reader');
@@ -313,47 +330,35 @@ class _OnlineMangaReaderScreenState
       final expId = widget.initialChapterId?.trim() ?? '';
       final expKey = widget.initialChapterKey?.trim() ?? '';
 
-      int target = -1;
-      var preservesSavedPos = false;
+      // H11: Strictly resolve offline target; NEVER silently jump to C09 or
+      // overwrite saved location when an explicit chapter/bookmark is missing!
+      final offlineRes = resolver.resolveOfflineChapterTarget(
+        offlineChapters,
+        explicitChapterId: expId,
+        explicitChapterKey: expKey,
+        savedChapterKey: savedKey,
+        fallbackIndex: _session.chapter,
+        followRecord: _followRecord,
+        legacyChapterKeys: widget.book.legacyChapterKeys,
+      );
 
-      // 1. Explicit target chapter (e.g. tapped from OfflineDownloadsSheet, H09)
-      if (expId.isNotEmpty || expKey.isNotEmpty) {
-        for (var i = 0; i < offlineChapters.length; i++) {
-          final m = offlineChapters[i];
-          if ((expId.isNotEmpty && m.matchesKey(expId)) ||
-              (expKey.isNotEmpty && m.matchesKey(expKey))) {
-            target = i;
-            preservesSavedPos = savedKey.isNotEmpty
-                ? m.matchesKey(savedKey)
-                : (m.orderIndex == _session.chapter);
-            break;
-          }
-        }
+      if (offlineRes.kind == OfflineChapterResolutionKind.missingLocally ||
+          offlineRes.chapterIndex == null) {
+        setState(() {
+          _chapters = chapters;
+          _usingOfflineChapters = true;
+          _loadingChapters = false;
+          _pendingResolution = const ReaderChapterResolution(
+            kind: ReaderChapterResolutionKind.missingOffline,
+            preservesSavedPosition: false,
+          );
+          _error = null;
+        });
+        return true;
       }
 
-      // 2. Saved bookmark or reading location match across raw & sanitized URL aliases
-      if (target < 0 && savedKey.isNotEmpty) {
-        for (var i = 0; i < offlineChapters.length; i++) {
-          if (offlineChapters[i].matchesKey(savedKey)) {
-            target = i;
-            preservesSavedPos = true;
-            break;
-          }
-        }
-      }
-
-      // 3. Fallback by full-book orderIndex or resolver
-      if (target < 0) {
-        target = resolver.resolveOfflineChapterIndex(
-          offlineChapters,
-          savedChapterKey: expKey.isNotEmpty ? expKey : saved?.chapterKey,
-          fallbackIndex: _session.chapter,
-        );
-        preservesSavedPos =
-            offlineChapters[target].orderIndex == _session.chapter ||
-            (savedKey.isNotEmpty && offlineChapters[target].matchesKey(savedKey));
-      }
-
+      final target = offlineRes.chapterIndex!;
+      final preservesSavedPos = offlineRes.preservesSavedPosition;
       final targetPage = preservesSavedPos ? _session.page : 0;
       setState(() {
         _chapters = chapters;
@@ -517,17 +522,13 @@ class _OnlineMangaReaderScreenState
       if (resolution.legacyKeyUpdates.isNotEmpty) {
         ref
             .read(libraryProvider.notifier)
-            .mergeLegacyChapterKeys(
-              widget.book.id,
-              resolution.legacyKeyUpdates,
-            )
+            .mergeLegacyChapterKeys(widget.book.id, resolution.legacyKeyUpdates)
             .ignore();
       }
 
-      final target =
-          (resolution.chapterIndex ?? _session.chapter)
-              .clamp(0, chapters.length - 1)
-              .toInt();
+      final target = (resolution.chapterIndex ?? _session.chapter)
+          .clamp(0, chapters.length - 1)
+          .toInt();
       final targetPage = resolution.preservesSavedPosition ? _session.page : 0;
       final targetFraction = resolution.preservesSavedPosition
           ? (saved?.fraction ?? _session.fraction ?? 0)
@@ -573,7 +574,7 @@ class _OnlineMangaReaderScreenState
       chapter.url.isEmpty ? chapter.title : chapter.url,
     );
     final canonKey = chapter.url.isNotEmpty
-        ? ReaderSession.key(SourceIdentity.normalizeCanonicalUrl(chapter.url))
+        ? ReaderSession.key(SourceIdentity.normalizeChapterUrl(chapter.url))
         : '';
     final offlineManifest =
         _offlineByChapterKey[chapterKey] ??
@@ -590,19 +591,23 @@ class _OnlineMangaReaderScreenState
       if (!access.isAllowed) {
         setState(() {
           _loadingPages = false;
-          _activeOfflineManifest = null;
+          _setActiveOfflineManifest(null);
           _images = const [];
           _error = access.reason;
         });
         return;
       }
-      final offlineImages = offlineManifest.pages
-          .map(
-            (pg) => MangaImage(
-              url: 'offline://${p.join(_offlineVaultPath!, pg.relativePath)}',
-            ),
-          )
-          .toList(growable: false);
+      final byPage = {
+        for (final page in offlineManifest.pages) page.pageIndex: page,
+      };
+      final offlineImages = List.generate(offlineManifest.totalPages, (index) {
+        final path = byPage[index]?.relativePath;
+        return MangaImage(
+          url: path == null
+              ? 'offline://missing'
+              : 'offline://${p.join(_offlineVaultPath!, path)}',
+        );
+      }, growable: false);
       if (offlineImages.isNotEmpty) {
         final desiredPage = startAtLastPage
             ? (offlineImages.length - 1)
@@ -617,7 +622,7 @@ class _OnlineMangaReaderScreenState
         _chapterMarkedReadInSession = false;
         setState(() {
           _chapterIndex = safeIndex;
-          _activeOfflineManifest = offlineManifest;
+          _setActiveOfflineManifest(offlineManifest);
           _images = offlineImages;
           _pageIndex = safePage;
           _loadingPages = false;
@@ -635,7 +640,7 @@ class _OnlineMangaReaderScreenState
         return;
       }
     }
-    _activeOfflineManifest = null;
+    _setActiveOfflineManifest(null);
     if (ref.read(offlineDownloadProvider).blocksNetwork) {
       setState(() {
         _loadingPages = false;
@@ -875,7 +880,11 @@ class _OnlineMangaReaderScreenState
     }
   }
 
-  void _jumpToPage(int index, {required bool isDouble, bool isFastJump = true}) {
+  void _jumpToPage(
+    int index, {
+    required bool isDouble,
+    bool isFastJump = true,
+  }) {
     if (_images.isEmpty) return;
     final clamped = index.clamp(0, _images.length - 1).toInt();
     _imageOffset = 0;
@@ -1375,7 +1384,8 @@ class _OnlineMangaReaderScreenState
 
   @override
   Widget build(BuildContext context) {
-    final watchedSourceId = _source?.id ?? widget.book.sourceId;
+    final watchedSourceId =
+        _activeOfflineManifest?.sourceId ?? _source?.id ?? widget.book.sourceId;
     ref.listen<int?>(
       sourceSessionRevisionsProvider.select(
         (revisions) => revisions[watchedSourceId],
@@ -1870,9 +1880,12 @@ class _OnlineMangaReaderScreenState
     final isAmbiguous =
         resolution.kind == ReaderChapterResolutionKind.ambiguous &&
         resolution.ambiguousMatch != null;
+    final isMissingOffline =
+        resolution.kind == ReaderChapterResolutionKind.missingOffline;
     final removedTitle = resolution.removedTrackedChapter?.title ?? '';
-    final offlineFallback =
-        savedKey.isNotEmpty ? _offlineByChapterKey[savedKey] : null;
+    final offlineFallback = savedKey.isNotEmpty
+        ? _offlineByChapterKey[savedKey]
+        : null;
 
     return Center(
       child: SingleChildScrollView(
@@ -1885,13 +1898,17 @@ class _OnlineMangaReaderScreenState
               Icon(
                 isAmbiguous
                     ? Icons.help_outline_rounded
-                    : Icons.bookmark_remove_outlined,
+                    : (isMissingOffline
+                          ? Icons.offline_pin_outlined
+                          : Icons.bookmark_remove_outlined),
                 color: Colors.amberAccent,
                 size: 42,
               ),
               const SizedBox(height: 12),
               Text(
-                isAmbiguous ? '章节存在同名多候选' : '原阅读章节已被书源移除',
+                isAmbiguous
+                    ? '章节存在同名多候选'
+                    : (isMissingOffline ? '目标章节尚未离线下载' : '原阅读章节已被书源移除'),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,
@@ -1903,7 +1920,9 @@ class _OnlineMangaReaderScreenState
               Text(
                 isAmbiguous
                     ? '原章节《${resolution.ambiguousMatch!.existingTitle}》在目录中有多个同名候选。系统已保留原进度与书签，未自动跳转，请选择对应章节或取消返回。'
-                    : '${removedTitle.isNotEmpty ? '原章节《$removedTitle》' : '原阅读章节'}已从书源目录移除。系统已保留原有进度与书签，不会自动跳到相邻章节覆盖进度。',
+                    : (isMissingOffline
+                          ? '该书签或上次阅读章节未在本地离线缓存中。系统已保留原阅读位置与书签，不会自动跳到其他已下载章节覆盖进度；您可以手动选择下方已下载章节，或取消返回。'
+                          : '${removedTitle.isNotEmpty ? '原章节《$removedTitle》' : '原阅读章节'}已从书源目录移除。系统已保留原有进度与书签，不会自动跳到相邻章节覆盖进度。'),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white70,
@@ -1912,6 +1931,23 @@ class _OnlineMangaReaderScreenState
                 ),
               ),
               const SizedBox(height: 16),
+              if (isMissingOffline && _chapters.isNotEmpty) ...[
+                for (var i = 0; i < _chapters.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.tonal(
+                        onPressed: () => _loadChapter(i),
+                        child: Text(
+                          '打开已下载：${_chapters[i].title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
               if (isAmbiguous) ...[
                 for (final cand in resolution.ambiguousMatch!.candidates)
                   Padding(
@@ -2076,7 +2112,7 @@ class _OnlineMangaReaderScreenState
       }
       setState(() {
         _offlineByChapterKey = updatedMap;
-        if (nextActive != null) _activeOfflineManifest = nextActive;
+        if (nextActive != null) _setActiveOfflineManifest(nextActive);
         _offlineRepairRevision++;
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2092,10 +2128,7 @@ class _OnlineMangaReaderScreenState
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('修复失败：$e'),
-        ),
+        SnackBar(behavior: SnackBarBehavior.floating, content: Text('修复失败：$e')),
       );
     }
   }
@@ -2136,6 +2169,11 @@ class _OnlineMangaReaderScreenState
         if (img.url.startsWith('offline://')) {
           final manifest = _activeOfflineManifest;
           if (manifest != null) {
+            final resolver = ref.read(offlineReaderResolverProvider);
+            final access = resolver.checkReadAccess(manifest);
+            if (!access.isAllowed) {
+              return Center(child: Text(access.reason));
+            }
             return _OfflineVerifiedPageImage(
               key: ValueKey(
                 'off_${manifest.manifestKey}_${index}_$_offlineRepairRevision',
@@ -2318,7 +2356,7 @@ class _OfflineVerifiedPageImageState extends State<_OfflineVerifiedPageImage> {
                     textAlign: TextAlign.center,
                     style: TextStyle(color: Colors.white54, fontSize: 12),
                   )
-                else
+                else if (res?.status != OfflinePageReadStatus.accessDenied)
                   FilledButton.tonalIcon(
                     onPressed: _repairing
                         ? null

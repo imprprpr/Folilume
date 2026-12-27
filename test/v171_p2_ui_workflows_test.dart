@@ -722,7 +722,7 @@ void main() {
         expect(find.text('通知权限：已拒绝'), findsOneWidget);
         expect(find.text('重发待发通知 (1)'), findsOneWidget);
 
-        await tester.tap(find.text('通知权限：已拒绝'));
+        await tester.runAsync(() => tester.tap(find.text('通知权限：已拒绝')));
         await _pumpUntil(
           tester,
           () =>
@@ -749,7 +749,7 @@ void main() {
 
         // Now deliverer succeeds -> tap "重发待发通知 (1)" -> delivered ONCE!
         delivererShouldFail = false;
-        await tester.tap(find.text('重发待发通知 (1)'));
+        await tester.runAsync(() => tester.tap(find.text('重发待发通知 (1)')));
         await _pumpUntil(
           tester,
           () =>

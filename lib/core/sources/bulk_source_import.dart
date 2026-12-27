@@ -137,10 +137,7 @@ enum BulkBatchFaultPoint {
 /// Large source pack preview, cross-batch deduplicating commit, cooperative
 /// cancellation, and failed-batch-only retry engine (M4-D / M4-E).
 class BulkSourceImportExecutor {
-  BulkSourceImportExecutor({
-    required this.store,
-    this.onSessionInvalidated,
-  });
+  BulkSourceImportExecutor({required this.store, this.onSessionInvalidated});
 
   final LibraryStore store;
   final FutureOr<void> Function(String sourceId)? onSessionInvalidated;
@@ -180,8 +177,8 @@ class BulkSourceImportExecutor {
     BulkImportCancelToken? cancelToken,
     void Function(int batchIndex, int committedSoFar)? onBatchCommitted,
     @visibleForTesting int? injectFailureAtBatch,
-    @visibleForTesting BulkBatchFaultPoint injectFaultPoint =
-        BulkBatchFaultPoint.beforeWrite,
+    @visibleForTesting
+    BulkBatchFaultPoint injectFaultPoint = BulkBatchFaultPoint.beforeWrite,
   }) async {
     final sw = Stopwatch()..start();
     final effectiveBatchSize = batchSize.clamp(1, 500);
@@ -191,13 +188,6 @@ class BulkSourceImportExecutor {
             .toList(growable: false);
 
     final identityStore = SourceIdentityStore(store);
-    var currentSources = await store.loadBookSources();
-    var currentAliasMap = store.usesSeparatedProgress
-        ? await identityStore.load()
-        : const SourceIdentityMap();
-    final existingGroups = await store.loadParentGroups();
-    final knownGroups = <String>{...existingGroups};
-
     var addedCount = 0;
     var updatedCount = 0;
     var savedAsNewCount = 0;
@@ -243,38 +233,43 @@ class BulkSourceImportExecutor {
         }
       }
 
-      // Re-plan against currentSources + currentAliasMap so cross-batch
-      // duplicates are caught identically to intra-batch duplicates.
-      final batchPlan = SourceImportPlanner.plan(
-        existing: currentSources,
-        incoming: chunkIncoming,
-        aliasMap: currentAliasMap,
-      );
-      final applied = SourceImportPlanner.applyDecisions(
-        existing: currentSources,
-        plan: batchPlan,
-        overrides: localOverrides,
-        conflictTargetIds: localConflictTargets,
-        fieldPolicies: localFieldPolicies,
-        targetParentGroup: targetParentGroup,
-        aliasMap: currentAliasMap,
-      );
-
-      final batchChanged =
-          applied.addedCount + applied.updatedCount + applied.savedAsNewCount;
-
       try {
-        final shouldFault =
-            injectFailureAtBatch != null && batchIdx == injectFailureAtBatch;
-        if (shouldFault &&
-            injectFaultPoint == BulkBatchFaultPoint.beforeWrite) {
-          throw StateError('Simulated write failure at batch #$batchIdx');
-        }
-        if (batchChanged > 0) {
-          // H12: Wrap alias, source list, and parent groups in a single
-          // RestoreJournal transaction so any mid-batch failure rolls back
-          // atomically with zero dangling aliases or half-committed batches.
-          await store.exclusive(() async {
+        final (batchPlan, applied) = await store.exclusive(() async {
+          final currentSources = await store.loadBookSources();
+          final currentAliasMap = store.usesSeparatedProgress
+              ? await identityStore.load()
+              : const SourceIdentityMap();
+          final knownGroups = (await store.loadParentGroups()).toSet();
+          final batchPlan = SourceImportPlanner.plan(
+            existing: currentSources,
+            incoming: chunkIncoming,
+            aliasMap: currentAliasMap,
+          );
+          final applied = SourceImportPlanner.applyDecisions(
+            existing: currentSources,
+            plan: batchPlan,
+            overrides: localOverrides,
+            conflictTargetIds: localConflictTargets,
+            fieldPolicies: localFieldPolicies,
+            targetParentGroup: targetParentGroup,
+            aliasMap: currentAliasMap,
+          );
+
+          final batchChanged =
+              applied.addedCount +
+              applied.updatedCount +
+              applied.savedAsNewCount;
+
+          final shouldFault =
+              injectFailureAtBatch != null && batchIdx == injectFailureAtBatch;
+          if (shouldFault &&
+              injectFaultPoint == BulkBatchFaultPoint.beforeWrite) {
+            throw StateError('Simulated write failure at batch #$batchIdx');
+          }
+          if (batchChanged > 0) {
+            // H12: Wrap alias, source list, and parent groups in a single
+            // RestoreJournal transaction so any mid-batch failure rolls back
+            // atomically with zero dangling aliases or half-committed batches.
             final vault = await store.vaultDirectory();
             final journal = await RestoreJournal.begin(vault);
             try {
@@ -305,9 +300,6 @@ class BulkSourceImportExecutor {
                 throw StateError('Simulated fault after groups write');
               }
               await journal.commit();
-              knownGroups
-                ..clear()
-                ..addAll(nextGroups);
             } catch (_) {
               try {
                 await journal.rollback();
@@ -316,14 +308,9 @@ class BulkSourceImportExecutor {
               }
               rethrow;
             }
-          });
-          currentSources = applied.sources;
-          currentAliasMap = applied.aliasMap;
-          for (final sid in applied.sessionInvalidatedSourceIds) {
-            invalidatedSessions.add(sid);
-            await onSessionInvalidated?.call(sid);
           }
-        }
+          return (batchPlan, applied);
+        });
 
         addedCount += applied.addedCount;
         updatedCount += applied.updatedCount;
@@ -339,6 +326,14 @@ class BulkSourceImportExecutor {
         duplicateSkippedCount += dupSkipped;
         skippedCount += (applied.skippedCount - dupSkipped);
 
+        for (final sid in applied.sessionInvalidatedSourceIds) {
+          invalidatedSessions.add(sid);
+          try {
+            await onSessionInvalidated?.call(sid);
+          } catch (_) {
+            errors.add('批次 #${batchIdx + 1} 已保存，书源会话刷新失败');
+          }
+        }
         onBatchCommitted?.call(
           batchIdx,
           addedCount + updatedCount + savedAsNewCount,

@@ -328,13 +328,24 @@ void main() {
         expect(dup.newChapterCount, 0);
         expect(notifications.length, 1);
 
-        // Step 6: Genuine 1-chapter removal (C09 removed) still works!
+        // Step 6: Hold the unverified result until the deletion is confirmed.
         now = now.add(const Duration(minutes: 5));
         final withoutC09 = _buildChapters(13)
           ..removeWhere((c) => c.id == 'src_c09');
         nextFetch = MangaTocFetchResult(
           chapters: withoutC09,
           completeness: TocCompleteness.unknown,
+        );
+        final unverifiedSingle = await svc.refreshBook(book.id);
+        expect(unverifiedSingle.succeeded, isFalse);
+        expect(unverifiedSingle.record.chapters, hasLength(13));
+        expect(unverifiedSingle.record.removedChapters, isEmpty);
+        expect(unverifiedSingle.record.pendingMissingChapterIds, hasLength(1));
+
+        now = now.add(const Duration(minutes: 5));
+        nextFetch = MangaTocFetchResult(
+          chapters: withoutC09,
+          completeness: TocCompleteness.confirmedComplete,
         );
         final singleRemoved = await svc.refreshBook(book.id);
         expect(singleRemoved.succeeded, isTrue);
@@ -732,6 +743,7 @@ void main() {
         final removedFollow = MangaChapterDiffEngine.applySnapshot(
           existing: initFollow,
           incoming: withoutC09,
+          completeness: TocCompleteness.confirmedComplete,
         ).record;
         await tester.runAsync(
           () => MangaFollowStore(store).save(

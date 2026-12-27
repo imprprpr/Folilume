@@ -194,7 +194,7 @@ class LibraryBackupService {
   );
 
   static final RegExp _sensitiveWorkQueryKey = RegExp(
-    r'^(token|access_token|refresh_token|auth|authorization|api[_-]?key|apikey|secret|cookie|session|sid|sig|signature|password|pwd|pass|ticket|credential)$',
+    r'^(token|access_token|refresh_token|auth|authorization|api[_-]?key|apikey|secret|cookie|session|sid|sig|signature|password|pwd|pass|ticket|credential|x-amz-[\w-]+|x-goog-[\w-]+|cloudfront-signature|key-pair-id|policy|se|sp|sv)$',
     caseSensitive: false,
   );
 
@@ -425,29 +425,31 @@ class LibraryBackupService {
 
   static String _redactWorkUrlSecrets(String raw) {
     final uri = Uri.tryParse(raw);
-    if (uri == null || !uri.hasScheme) return raw;
+    if (uri == null) return raw;
     final privateFragment =
-        uri.hasFragment && _sensitiveFieldKey.hasMatch(uri.fragment);
-    var changed = uri.userInfo.isNotEmpty || privateFragment;
-    final cleanParams = <String, List<String>>{};
-    if (uri.queryParametersAll.isNotEmpty) {
-      for (final entry in uri.queryParametersAll.entries) {
-        if (_sensitiveWorkQueryKey.hasMatch(entry.key)) {
-          changed = true;
-        } else {
-          cleanParams[entry.key] = entry.value;
-        }
-      }
+        uri.hasFragment &&
+        (_sensitiveFieldKey.hasMatch(uri.fragment) ||
+            _sensitiveWorkQueryKey.hasMatch(uri.fragment.split('=').first));
+    final parts = uri.hasQuery ? uri.query.split('&') : const <String>[];
+    final kept = <String>[];
+    for (final part in parts) {
+      final rawKey = part.split('=').first;
+      final key = Uri.decodeQueryComponent(rawKey);
+      if (!_sensitiveWorkQueryKey.hasMatch(key)) kept.add(part);
     }
-    if (!changed) return raw;
-    final queryPart = cleanParams.isEmpty
-        ? ''
-        : '?${cleanParams.entries.expand((e) => e.value.map((v) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(v)}')).join('&')}';
-    final portPart = uri.hasPort ? ':${uri.port}' : '';
-    final fragPart = uri.hasFragment && !privateFragment
-        ? '#${uri.fragment}'
-        : '';
-    return '${uri.scheme}://${uri.host}$portPart${uri.path}$queryPart$fragPart'
+    if (uri.userInfo.isEmpty &&
+        !privateFragment &&
+        kept.length == parts.length) {
+      return raw;
+    }
+    final base = uri
+        .removeFragment()
+        .replace(userInfo: '', query: kept.join('&'))
+        .toString()
+        .replaceFirst(RegExp(r'\?$'), '');
+    return (uri.hasFragment && !privateFragment
+            ? '$base#${uri.fragment}'
+            : base)
         .replaceAll(RegExp('%7Bquery%7D', caseSensitive: false), '{query}');
   }
 
@@ -1365,7 +1367,9 @@ class LibraryBackupService {
             prefsMap['globalSearchPresetConfigured'] is bool;
         if (hasConfiguredFlag) {
           final configured = prefsMap['globalSearchPresetConfigured'] as bool;
-          await store.saveGlobalSearchSourceIds(configured ? globalIds : const []);
+          await store.saveGlobalSearchSourceIds(
+            configured ? globalIds : const [],
+          );
           await store.saveGlobalSearchPresetConfigured(configured);
         } else if (globalIds.isNotEmpty) {
           await store.saveGlobalSearchSourceIds(globalIds);

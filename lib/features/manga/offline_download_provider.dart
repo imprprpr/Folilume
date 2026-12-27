@@ -115,8 +115,7 @@ class OfflineDownloadState {
   /// explicit offline mode is true, preference hydration is still pending,
   /// or preference loading failed/timed out!
   bool get blocksNetwork =>
-      offlineModeOnly ||
-      offlineModePrefStatus != OfflineModePrefStatus.loaded;
+      offlineModeOnly || offlineModePrefStatus != OfflineModePrefStatus.loaded;
 
   int get completedChapterCount => manifests.values
       .where(
@@ -139,8 +138,7 @@ class OfflineDownloadState {
     tasks: tasks ?? this.tasks,
     manifests: manifests ?? this.manifests,
     offlineModeOnly: offlineModeOnly ?? this.offlineModeOnly,
-    offlineModePrefStatus:
-        offlineModePrefStatus ?? this.offlineModePrefStatus,
+    offlineModePrefStatus: offlineModePrefStatus ?? this.offlineModePrefStatus,
     hydrated: hydrated ?? this.hydrated,
   );
 }
@@ -173,10 +171,31 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
   Future<void> _loadOfflinePref() async {
     final store = ref.read(libraryStoreProvider);
     final timeout = ref.read(offlinePrefReadTimeoutProvider);
-    try {
-      final persisted = await store
+    final result = Completer<bool>();
+    final timer = Timer(timeout, () {
+      if (!result.isCompleted) {
+        result.completeError(TimeoutException('离线设置读取超时'));
+      }
+    });
+    ref.onDispose(() {
+      timer.cancel();
+      if (!result.isCompleted) result.complete(false);
+    });
+    unawaited(
+      store
           .loadOfflineModeOnly(throwOnError: true)
-          .timeout(timeout);
+          .then<void>(
+            (value) {
+              if (!result.isCompleted) result.complete(value);
+            },
+            onError: (Object error, StackTrace stack) {
+              if (!result.isCompleted) result.completeError(error, stack);
+            },
+          )
+          .whenComplete(timer.cancel),
+    );
+    try {
+      final persisted = await result.future;
       if (!ref.mounted || _userExplicitlyToggledOffline) return;
       state = state.copyWith(
         offlineModeOnly: persisted,
@@ -373,7 +392,8 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
   Future<OfflineDownloadTask> retryFailedTask(String taskKey) async {
     final mgr = ref.read(offlineDownloadManagerProvider);
     if (!await ensureNetworkAllowed()) {
-      final existing = state.tasks[taskKey] ?? (await mgr.queueStore.load()).tasks[taskKey];
+      final existing =
+          state.tasks[taskKey] ?? (await mgr.queueStore.load()).tasks[taskKey];
       if (existing != null) {
         return existing.copyWith(
           lastError: '当前处于离线模式，已禁止重试网络下载',
@@ -497,11 +517,7 @@ final offlineDownloadProvider =
 /// Bottom sheet showing offline download tasks, completed chapters, offline-only
 /// mode toggle, pause/resume/retry/cancel controls, and per-chapter/per-book cleanup (M3).
 class OfflineDownloadsSheet extends ConsumerWidget {
-  const OfflineDownloadsSheet({
-    super.key,
-    this.onOpenBook,
-    this.onOpenChapter,
-  });
+  const OfflineDownloadsSheet({super.key, this.onOpenBook, this.onOpenChapter});
 
   final ValueChanged<BookItem>? onOpenBook;
   final void Function(BookItem book, {String? chapterId, String? chapterKey})?
@@ -519,8 +535,7 @@ class OfflineDownloadsSheet extends ConsumerWidget {
     final completed = dlState.manifests.values
         .where(
           (m) =>
-              m.completed ||
-              m.integrityState == OfflineIntegrityState.partial,
+              m.completed || m.integrityState == OfflineIntegrityState.partial,
         )
         .toList();
 
@@ -561,6 +576,27 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                 ),
               ],
             ),
+            if (!dlState.blocksNetwork &&
+                tasks.any(
+                  (task) =>
+                      task.status == OfflineTaskStatus.queued &&
+                      !task.authFrozen,
+                ))
+              TextButton.icon(
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: const Text('继续排队下载'),
+                onPressed: () async {
+                  try {
+                    await notifier.resumePendingQueue();
+                  } catch (_) {
+                    if (ctx.mounted) {
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        const SnackBar(content: Text('暂时无法继续排队任务，请重试')),
+                      );
+                    }
+                  }
+                },
+              ),
             const SizedBox(height: 10),
             Expanded(
               child: (tasks.isEmpty && completed.isEmpty)
@@ -665,11 +701,10 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                             );
                                           } catch (e) {
                                             if (!context.mounted) return;
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              SnackBar(content: Text('$e')),
-                                            );
+                                            ScaffoldMessenger.of(context)
+                                                .showSnackBar(
+                                                  SnackBar(content: Text('$e')),
+                                                );
                                           }
                                         },
                                         icon: const Icon(
@@ -686,11 +721,10 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                             await notifier.resume(t.taskKey);
                                           } catch (e) {
                                             if (!context.mounted) return;
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              SnackBar(content: Text('$e')),
-                                            );
+                                            ScaffoldMessenger.of(context)
+                                                .showSnackBar(
+                                                  SnackBar(content: Text('$e')),
+                                                );
                                           }
                                         },
                                         icon: const Icon(
@@ -721,7 +755,9 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                 ?.copyWith(fontWeight: FontWeight.w700),
                           ),
                           const SizedBox(height: 6),
-                          for (final entry in _groupByBook(completed).entries) ...[
+                          for (final entry in _groupByBook(
+                            completed,
+                          ).entries) ...[
                             Builder(
                               builder: (ctx) {
                                 final bookId = entry.key;
@@ -758,13 +794,12 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                           visualDensity: VisualDensity.compact,
                                           foregroundColor: scheme.error,
                                         ),
-                                        onPressed: () =>
-                                            _confirmPerBookCleanup(
-                                              context,
-                                              notifier,
-                                              bookId,
-                                              bookTitle,
-                                            ),
+                                        onPressed: () => _confirmPerBookCleanup(
+                                          context,
+                                          notifier,
+                                          bookId,
+                                          bookTitle,
+                                        ),
                                         icon: const Icon(
                                           Icons.cleaning_services_outlined,
                                           size: 16,
@@ -793,13 +828,14 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                         !access.isAllowed
                                             ? '${m.totalPages} 页 · ${access.reason}'
                                             : (m.completed &&
-                                                    m.integrityState ==
-                                                        OfflineIntegrityState
-                                                            .complete
-                                                ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
-                                                : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）'),
+                                                      m.integrityState ==
+                                                          OfflineIntegrityState
+                                                              .complete
+                                                  ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
+                                                  : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）'),
                                       ),
-                                      onTap: byId[m.bookId] == null ||
+                                      onTap:
+                                          byId[m.bookId] == null ||
                                               (onOpenChapter == null &&
                                                   onOpenBook == null)
                                           ? null
@@ -838,7 +874,8 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                                   ).showSnackBar(
                                                     SnackBar(
                                                       content: Text(
-                                                        rep.repairedPages
+                                                        rep
+                                                                .repairedPages
                                                                 .isNotEmpty
                                                             ? '已修复 ${rep.repairedPages.length} 页'
                                                             : '修复未完成：${rep.failedPages.values.join('；')}',
@@ -847,13 +884,12 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                                   );
                                                 } catch (e) {
                                                   if (!context.mounted) return;
-                                                  ScaffoldMessenger.of(
-                                                    context,
-                                                  ).showSnackBar(
-                                                    SnackBar(
-                                                      content: Text('$e'),
-                                                    ),
-                                                  );
+                                                  ScaffoldMessenger.of(context)
+                                                      .showSnackBar(
+                                                        SnackBar(
+                                                          content: Text('$e'),
+                                                        ),
+                                                      );
                                                 }
                                               },
                                               icon: const Icon(

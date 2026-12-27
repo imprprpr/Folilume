@@ -23,17 +23,42 @@ class MediaCacheBudget {
   static void track(Directory dir) => _active.add(p.canonicalize(dir.path));
   static void release(Directory dir) =>
       _active.remove(p.canonicalize(dir.path));
+  static final _readers = <String, int>{};
+
+  static void Function() hold(Iterable<String> paths) {
+    final keys = paths.map(p.canonicalize).toSet();
+    for (final key in keys) {
+      _readers.update(key, (count) => count + 1, ifAbsent: () => 1);
+    }
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      for (final key in keys) {
+        final count = _readers[key]!;
+        if (count == 1) {
+          _readers.remove(key);
+        } else {
+          _readers[key] = count - 1;
+        }
+      }
+    };
+  }
+
   static bool busy(String path) {
     if (p.basename(path) == '.restore-undo') return true;
     final canon = p.canonicalize(path);
     if (_active.contains(canon)) return true;
-    for (final tracked in _active) {
-      if (p.isWithin(tracked, canon) || p.isWithin(canon, tracked)) {
+    for (final tracked in [..._active, ..._readers.keys]) {
+      if (tracked == canon ||
+          p.isWithin(tracked, canon) ||
+          p.isWithin(canon, tracked)) {
         return true;
       }
     }
     return false;
   }
+
   int maxDiskCacheBytes = 256 * 1024 * 1024; // 256 MB
 
   /// Extraction safety guards for TAR / CBR / CB7 archives.

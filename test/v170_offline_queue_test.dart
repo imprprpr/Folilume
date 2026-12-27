@@ -22,7 +22,7 @@ List<int> _makeValidPng(int seed, {int padBytes = 512}) {
   // Valid minimal PNG signature + IHDR + IDAT-like padding + IEND so
   // MediaFormatUtils.isLikelyImageBytes passes and SHA-256 is unique per page.
   final base = base64Decode(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   );
   final out = <int>[...base];
   for (var i = 0; i < padBytes; i++) {

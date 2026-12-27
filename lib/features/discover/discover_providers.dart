@@ -256,33 +256,36 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     if (incoming.isEmpty) return 0;
     final store = ref.read(libraryStoreProvider);
     final identityStore = SourceIdentityStore(store);
-    final aliasMap = store.usesSeparatedProgress
-        ? await identityStore.load()
-        : const SourceIdentityMap();
-    final plan = SourceImportPlanner.plan(
-      existing: state,
-      incoming: incoming,
-      aliasMap: aliasMap,
-    );
-    final applied = SourceImportPlanner.applyDecisions(
-      existing: state,
-      plan: plan,
-      overrides: decisionOverrides,
-      conflictTargetIds: conflictTargetIds,
-      fieldPolicies: fieldPolicies,
-      targetParentGroup: targetParentGroup,
-      aliasMap: aliasMap,
-    );
-    final changedCount =
-        applied.addedCount + applied.updatedCount + applied.savedAsNewCount;
-    if (changedCount == 0) return 0;
+    final (applied, changedCount) = await store.exclusive(() async {
+      final existing = store.usesSeparatedProgress
+          ? await store.loadBookSources()
+          : state;
+      final aliasMap = store.usesSeparatedProgress
+          ? await identityStore.load()
+          : const SourceIdentityMap();
+      final plan = SourceImportPlanner.plan(
+        existing: existing,
+        incoming: incoming,
+        aliasMap: aliasMap,
+      );
+      final applied = SourceImportPlanner.applyDecisions(
+        existing: existing,
+        plan: plan,
+        overrides: decisionOverrides,
+        conflictTargetIds: conflictTargetIds,
+        fieldPolicies: fieldPolicies,
+        targetParentGroup: targetParentGroup,
+        aliasMap: aliasMap,
+      );
+      final changedCount =
+          applied.addedCount + applied.updatedCount + applied.savedAsNewCount;
+      if (changedCount == 0) return (applied, 0);
 
-    final groupsToEnsure = applied.sources
-        .map((s) => s.effectiveParentGroup)
-        .toSet();
-    if (store.usesSeparatedProgress) {
-      // H12: Unified RestoreJournal transaction across alias table, sources & parent groups.
-      await store.exclusive(() async {
+      final groupsToEnsure = applied.sources
+          .map((s) => s.effectiveParentGroup)
+          .toSet();
+      if (store.usesSeparatedProgress) {
+        // H12: Unified RestoreJournal transaction across alias table, sources & parent groups.
         final vault = await store.vaultDirectory();
         final journal = await RestoreJournal.begin(vault);
         try {
@@ -307,13 +310,16 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
           }
           rethrow;
         }
-      });
-      state = applied.sources;
-      await ref.read(parentGroupsProvider.notifier).reload();
-    } else {
-      await ref.read(parentGroupsProvider.notifier).ensureGroups(groupsToEnsure);
-      await _save(applied.sources);
-    }
+      } else {
+        final groups = {...await store.loadParentGroups(), ...groupsToEnsure};
+        await store.saveParentGroups(groups.toList());
+        await store.saveBookSources(applied.sources);
+      }
+      return (applied, changedCount);
+    });
+    if (changedCount == 0) return 0;
+    state = await store.loadBookSources();
+    await ref.read(parentGroupsProvider.notifier).reload();
     for (final sid in applied.sessionInvalidatedSourceIds) {
       await _invalidateSourceRuntime(
         sid,
@@ -374,54 +380,54 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     return report;
   });
 
-  Future<void> updateSource(BookSource updated) => _commit<void>(
-    null,
-    () async {
-      final previous = state.cast<BookSource?>().firstWhere(
-        (s) => s?.id == updated.id,
-        orElse: () => null,
-      );
-      var effective = updated;
-      var originChanged = false;
-      var accountChanged = false;
-      var credentialChanged = false;
-
-      if (previous != null) {
-        final transition = SourceIdentity.sanitizeCredentialTransition(
-          previous: previous,
-          next: updated,
+  Future<void> updateSource(BookSource updated) =>
+      _commit<void>(null, () async {
+        final previous = state.cast<BookSource?>().firstWhere(
+          (s) => s?.id == updated.id,
+          orElse: () => null,
         );
-        effective = transition.source;
-        originChanged = transition.originChanged;
-        accountChanged = transition.accountChanged;
-        credentialChanged = transition.credentialChanged;
-      }
+        var effective = updated;
+        var originChanged = false;
+        var accountChanged = false;
+        var credentialChanged = false;
 
-      await ref
-          .read(parentGroupsProvider.notifier)
-          .ensureGroup(effective.effectiveParentGroup);
-      final next = state.map((s) => s.id == effective.id ? effective : s).toList();
-      await _save(next);
-      if (previous == null ||
-          originChanged ||
-          accountChanged ||
-          credentialChanged ||
-          previous.userAgent != effective.userAgent ||
-          (previous.enabled && !effective.enabled)) {
-        await _invalidateSourceRuntime(
-          effective.id,
-          freezeDownloads:
-              originChanged ||
-              accountChanged ||
-              credentialChanged ||
-              !effective.enabled,
-          freezeReason: !effective.enabled
-              ? '对应书源已停用，下载任务已暂停'
-              : '书源站点或凭据已变更，下载任务已冻结',
-        );
-      }
-    },
-  );
+        if (previous != null) {
+          final transition = SourceIdentity.sanitizeCredentialTransition(
+            previous: previous,
+            next: updated,
+          );
+          effective = transition.source;
+          originChanged = transition.originChanged;
+          accountChanged = transition.accountChanged;
+          credentialChanged = transition.credentialChanged;
+        }
+
+        await ref
+            .read(parentGroupsProvider.notifier)
+            .ensureGroup(effective.effectiveParentGroup);
+        final next = state
+            .map((s) => s.id == effective.id ? effective : s)
+            .toList();
+        await _save(next);
+        if (previous == null ||
+            originChanged ||
+            accountChanged ||
+            credentialChanged ||
+            previous.userAgent != effective.userAgent ||
+            (previous.enabled && !effective.enabled)) {
+          await _invalidateSourceRuntime(
+            effective.id,
+            freezeDownloads:
+                originChanged ||
+                accountChanged ||
+                credentialChanged ||
+                !effective.enabled,
+            freezeReason: !effective.enabled
+                ? '对应书源已停用，下载任务已暂停'
+                : '书源站点或凭据已变更，下载任务已冻结',
+          );
+        }
+      });
 
   Future<void> toggleEnabled(String id, bool enabled) =>
       _commit<void>(null, () async {
@@ -499,10 +505,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     await _save(next);
     await ref.read(parentGroupsProvider.notifier).removeGroup(groupName);
     if (removedIds.isNotEmpty) {
-      await _stopAndInvalidateSources(
-        removedIds,
-        reason: '所属父书源已删除，已停止关联下载',
-      );
+      await _stopAndInvalidateSources(removedIds, reason: '所属父书源已删除，已停止关联下载');
     }
     return before - next.length;
   });
@@ -573,7 +576,8 @@ class GlobalSearchPresetNotifier extends Notifier<Set<String>> {
     try {
       final store = ref.read(libraryStoreProvider);
       final loaded = await store.loadGlobalSearchSourceIds();
-      final persistedConfigured = await store.loadGlobalSearchPresetConfigured();
+      final persistedConfigured = await store
+          .loadGlobalSearchPresetConfigured();
       if (!ref.mounted) return;
       _configured =
           persistedConfigured == true ||

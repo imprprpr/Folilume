@@ -403,6 +403,7 @@ void main() {
       final diff = MangaChapterDiffEngine.applySnapshot(
         existing: init.record,
         incoming: withoutC09,
+        completeness: TocCompleteness.confirmedComplete,
         now: DateTime(2026, 2, 1, 11, 0),
       );
       expect(diff.removedChapterIds.length, 1);

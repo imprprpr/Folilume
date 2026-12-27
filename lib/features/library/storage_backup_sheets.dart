@@ -149,7 +149,7 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
     }
   }
 
-  Future<void> _exportBackup() async {
+  Future<void> _exportBackup({bool legacyV1Compatible = false}) async {
     if (_busyAction) return;
     setState(() => _busyAction = true);
     try {
@@ -161,12 +161,19 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
           .toIso8601String()
           .replaceAll(':', '-')
           .replaceAll('.', '-');
-      final outPath = p.join(backupsDir.path, 'LuminaRead_backup_$ts.lrbak');
+      final kind = legacyV1Compatible ? 'v1' : 'v2';
+      final outPath = p.join(
+        backupsDir.path,
+        'LuminaRead_backup_${kind}_$ts.lrbak',
+      );
 
       final res = await ref
           .read(libraryProvider.notifier)
           .maintenance(
-            () => LibraryBackupService(store).exportBackup(outputPath: outPath),
+            () => LibraryBackupService(store).exportBackup(
+              outputPath: outPath,
+              legacyV1Compatible: legacyV1Compatible,
+            ),
           );
       if (!mounted) return;
       _showSnack(
@@ -625,9 +632,15 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
                   label: const Text('重扫重绑'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: _busyAction ? null : _exportLegacyMergedIndex,
+                  onPressed: _busyAction
+                      ? null
+                      : () => _exportBackup(legacyV1Compatible: true),
                   icon: const Icon(Icons.history_rounded, size: 17),
                   label: const Text('旧版兼容导出'),
+                ),
+                OutlinedButton(
+                  onPressed: _busyAction ? null : _exportLegacyMergedIndex,
+                  child: const Text('回写旧版兼容索引'),
                 ),
               ],
             ),

@@ -292,7 +292,7 @@ void main() {
         addTearDown(() => server.close(force: true));
         final base = 'http://127.0.0.1:${server.port}';
         final png = base64Decode(
-          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
         );
         server.listen((req) async {
           getCount++;

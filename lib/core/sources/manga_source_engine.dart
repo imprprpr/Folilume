@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+
+import '../manga/manga_follow.dart' show MangaTocFetchResult, TocCompleteness;
 import '../models/book_source.dart';
 import '../models/manga.dart';
 import 'legado_rule_normalizer.dart';
@@ -22,8 +25,9 @@ class MangaSourceEngine {
   final String Function()? globalUserAgentProvider;
   final Future<bool> Function()? ensureNetworkAllowed;
 
-  static const MethodChannel _channel =
-      MethodChannel('lumina_read/source_engine');
+  static const MethodChannel _channel = MethodChannel(
+    'lumina_read/source_engine',
+  );
 
   Future<List<MangaSearchResult>> search(
     BookSource source,
@@ -33,10 +37,7 @@ class MangaSourceEngine {
   }) async {
     final raw = await _invokeList(
       'search',
-      {
-        'sourceJson': jsonEncode(_sourcePayload(source)),
-        'query': query,
-      },
+      {'sourceJson': jsonEncode(_sourcePayload(source)), 'query': query},
       token: token,
       priority: priority,
       defaultTimeoutMs: 16000,
@@ -55,9 +56,7 @@ class MangaSourceEngine {
   }) async {
     final raw = await _invokeList(
       'explore',
-      {
-        'sourceJson': jsonEncode(_sourcePayload(source)),
-      },
+      {'sourceJson': jsonEncode(_sourcePayload(source))},
       token: token,
       priority: priority,
       defaultTimeoutMs: 20000,
@@ -77,10 +76,7 @@ class MangaSourceEngine {
   }) async {
     final raw = await _invokeMap(
       'bookInfo',
-      {
-        'sourceJson': jsonEncode(_sourcePayload(source)),
-        'bookUrl': bookUrl,
-      },
+      {'sourceJson': jsonEncode(_sourcePayload(source)), 'bookUrl': bookUrl},
       token: token,
       priority: priority,
       defaultTimeoutMs: 25000,
@@ -111,6 +107,65 @@ class MangaSourceEngine {
         .map(MangaChapter.fromMap)
         .where((e) => e.title.isNotEmpty && e.url.isNotEmpty)
         .toList();
+  }
+
+  /// Production TOC fetch returning explicit pagination/completeness evidence
+  /// alongside parsed chapters (H10).
+  ///
+  /// - If the source's normalized `ruleToc` declares `nextTocUrl` / `nextUrl`,
+  ///   the current single-page native engine cannot prove pagination exhaustion,
+  ///   so this returns [TocCompleteness.partial] with `hasMorePages: true`.
+  /// - Otherwise, returns [TocCompleteness.unknown] (no server-side total proof),
+  ///   allowing new-chapter additions while holding any unverified chapter
+  ///   disappearances for review instead of silently marking them removed.
+  Future<MangaTocFetchResult> chaptersDetailed(
+    BookSource source,
+    String bookUrl, {
+    required Map<String, dynamic> book,
+    RequestToken? token,
+    RequestPriority priority = RequestPriority.interactive,
+  }) async {
+    final list = await chapters(
+      source,
+      bookUrl,
+      book: book,
+      token: token,
+      priority: priority,
+    );
+    final declaresPagination = _ruleDeclaresTocPagination(source.ruleJson);
+    if (declaresPagination && list.isNotEmpty) {
+      return MangaTocFetchResult(
+        chapters: list,
+        completeness: TocCompleteness.partial,
+        hasMorePages: true,
+        errorMessage: '书源目录规则含分页 (nextTocUrl)，当前单页抓取无法确认已返回全部章节',
+      );
+    }
+    return MangaTocFetchResult(
+      chapters: list,
+      completeness: TocCompleteness.unknown,
+    );
+  }
+
+  static bool _ruleDeclaresTocPagination(String rawRuleJson) {
+    final trimmed = rawRuleJson.trim();
+    if (trimmed.isEmpty) return false;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) {
+        final normalized = LegadoRuleNormalizer.normalize(
+          Map<String, dynamic>.from(decoded),
+        );
+        final toc = normalized['ruleToc'];
+        if (toc is Map) {
+          final nextToc = (toc['nextTocUrl'] ?? toc['nextUrl'] ?? '')
+              .toString()
+              .trim();
+          return nextToc.isNotEmpty;
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
   Future<MangaPageBundle> pages(
@@ -187,10 +242,8 @@ class MangaSourceEngine {
   Map<String, dynamic> buildSourcePayloadForTest(
     BookSource source, {
     String? globalUserAgentOverride,
-  }) => _sourcePayload(
-    source,
-    globalUserAgentOverride: globalUserAgentOverride,
-  );
+  }) =>
+      _sourcePayload(source, globalUserAgentOverride: globalUserAgentOverride);
 
   Map<String, dynamic> _sourcePayload(
     BookSource source, {
@@ -291,7 +344,8 @@ class MangaSourceEngine {
     token?.throwIfTimedOut();
 
     final effectiveToken =
-        token ?? RequestToken(timeout: Duration(milliseconds: defaultTimeoutMs));
+        token ??
+        RequestToken(timeout: Duration(milliseconds: defaultTimeoutMs));
     final enrichedArgs = <String, dynamic>{
       ...args,
       'taskId': effectiveToken.taskId,
