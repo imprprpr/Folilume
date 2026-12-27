@@ -8,6 +8,7 @@ import '../../../core/models/book_source.dart';
 import '../../../core/sources/image_request_headers.dart';
 import '../../../core/sources/scoped_network_image.dart';
 import '../../discover/discover_providers.dart';
+import '../../manga/offline_download_provider.dart';
 import '../../settings/settings_provider.dart';
 
 /// Displays an extracted cover image or a refined Google editorial typographic cover.
@@ -32,7 +33,17 @@ class BookCoverArt extends ConsumerWidget {
     final scheme = Theme.of(context).colorScheme;
     final localCover = book.coverPath;
     final remoteCover = book.remoteCoverUrl;
+    final offlineOnly = ref.watch(
+      offlineDownloadProvider.select((s) => s.offlineModeOnly),
+    );
+    final offlineHydrated = ref.watch(
+      offlineDownloadProvider.select((s) => s.hydrated),
+    );
+    // H09: In explicit offline mode (or while persisted offlineModeOnly is still
+    // hydrating on cold start), NEVER issue remote cover image requests!
     final needsRemote =
+        !offlineOnly &&
+        offlineHydrated &&
         (localCover == null || localCover.isEmpty) &&
         remoteCover != null &&
         remoteCover.trim().isNotEmpty;

@@ -156,12 +156,22 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     await _handleImportPaths(paths);
   }
 
-  Future<void> _openBook(BookItem book, [BookmarkEntry? target]) async {
+  Future<void> _openBook(
+    BookItem book, [
+    BookmarkEntry? target,
+    String? initialChapterId,
+    String? initialChapterKey,
+  ]) async {
     _dismissSearchFocus();
     ref.read(libraryProvider.notifier).markBookOpened(book.id);
     await Navigator.of(context).push(
       LuminaReaderRoute<void>(
-        builder: (_) => ReaderRouter(bookId: book.id, target: target),
+        builder: (_) => ReaderRouter(
+          bookId: book.id,
+          target: target,
+          initialChapterId: initialChapterId,
+          initialChapterKey: initialChapterKey,
+        ),
       ),
     );
     if (mounted) {
@@ -355,6 +365,16 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                                     onExitSelection: _exitSelectionMode,
                                     onImport: _pickAndImportFiles,
                                     onOpenBook: _openBook,
+                                    onOpenOfflineChapter: (
+                                      book, {
+                                      String? chapterId,
+                                      String? chapterKey,
+                                    }) => _openBook(
+                                      book,
+                                      null,
+                                      chapterId,
+                                      chapterKey,
+                                    ),
                                     onOpenDiscover: () => _onNavSelected(1),
                                   ),
                                 },

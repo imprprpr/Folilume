@@ -375,6 +375,76 @@ class StorageManagerService {
     );
   }
 
+  static DateTime? _lastSpaceProbeAt;
+  static int? _lastSpaceProbeBytes;
+
+  /// Probes actual free disk space in bytes on the volume hosting [dir] (H08).
+  /// Cached briefly (3s) so multi-page downloads don't spawn a subprocess per page.
+  /// Returns `null` when the host platform does not expose free-space probing.
+  static Future<int?> probeAvailableSpaceBytes(
+    Directory dir, {
+    bool forceRefresh = false,
+  }) async {
+    final now = DateTime.now();
+    if (!forceRefresh &&
+        _lastSpaceProbeAt != null &&
+        _lastSpaceProbeBytes != null &&
+        now.difference(_lastSpaceProbeAt!) < const Duration(seconds: 15)) {
+      return _lastSpaceProbeBytes;
+    }
+    try {
+      int? freeBytes;
+      if (Platform.isWindows) {
+        final driveMatch = RegExp(r'^([A-Za-z]):').firstMatch(dir.absolute.path);
+        final letter = driveMatch?.group(1);
+        if (letter != null) {
+          final res = await Process.run(
+            'powershell',
+            [
+              '-NoProfile',
+              '-Command',
+              '(Get-PSDrive -Name $letter).Free',
+            ],
+          ).timeout(const Duration(milliseconds: 1500));
+          if (res.exitCode == 0) {
+            freeBytes = int.tryParse(res.stdout.toString().trim());
+          }
+        }
+      } else {
+        final target = await dir.exists() ? dir.path : dir.parent.path;
+        final res = await Process.run(
+          'df',
+          ['-k', target],
+        ).timeout(const Duration(milliseconds: 1500));
+        if (res.exitCode == 0) {
+          final lines = res.stdout
+              .toString()
+              .split('\n')
+              .map((l) => l.trim())
+              .where((l) => l.isNotEmpty)
+              .toList();
+          if (lines.length >= 2) {
+            final cols = lines.last.split(RegExp(r'\s+'));
+            if (cols.length >= 4) {
+              final availKb = int.tryParse(cols[3]);
+              if (availKb != null && availKb >= 0) {
+                freeBytes = availKb * 1024;
+              }
+            }
+          }
+        }
+      }
+      if (freeBytes != null && freeBytes >= 0) {
+        _lastSpaceProbeAt = now;
+        _lastSpaceProbeBytes = freeBytes;
+        return freeBytes;
+      }
+    } catch (_) {
+      // Fail open on platforms/sandboxes where subprocess probe is unavailable.
+    }
+    return null;
+  }
+
   static Future<int> _dirSize(Directory dir) async {
     if (!await dir.exists()) return 0;
     var total = 0;

@@ -61,6 +61,118 @@ class MediaFormatUtils {
     return false;
   }
 
+  /// Strict structural image verification rejecting header-only fake payloads
+  /// (e.g., 8-byte PNG signature + zero padding) and truncated image streams (H05).
+  static bool isStructurallyValidImageBytes(Uint8List bytes) {
+    if (bytes.length < 14) return false;
+
+    // 1. PNG / APNG: 8-byte sig + valid IHDR (len 13, 1..65535 dims) + >=1 IDAT + IEND.
+    if (bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47 &&
+        bytes[4] == 0x0D &&
+        bytes[5] == 0x0A &&
+        bytes[6] == 0x1A &&
+        bytes[7] == 0x0A) {
+      if (bytes.length < 45) return false;
+      final bd = ByteData.sublistView(bytes);
+      var pos = 8;
+      var sawIhdr = false;
+      var sawIdat = false;
+      var sawIend = false;
+      while (pos + 12 <= bytes.length) {
+        final chunkLen = bd.getUint32(pos, Endian.big);
+        final next = pos + 12 + chunkLen;
+        if (next < pos + 12 || next > bytes.length) return false;
+        final type = String.fromCharCodes(bytes.sublist(pos + 4, pos + 8));
+        if (!sawIhdr) {
+          if (type != 'IHDR' || chunkLen != 13) return false;
+          final w = bd.getUint32(pos + 8, Endian.big);
+          final h = bd.getUint32(pos + 12, Endian.big);
+          final bitDepth = bytes[pos + 16];
+          final colorType = bytes[pos + 17];
+          const validDepths = {1, 2, 4, 8, 16};
+          const validColorTypes = {0, 2, 3, 4, 6};
+          if (w <= 0 ||
+              h <= 0 ||
+              w > 65535 ||
+              h > 65535 ||
+              !validDepths.contains(bitDepth) ||
+              !validColorTypes.contains(colorType)) {
+            return false;
+          }
+          sawIhdr = true;
+        } else if (type == 'IDAT') {
+          if (chunkLen > 0) sawIdat = true;
+        } else if (type == 'IEND') {
+          if (chunkLen != 0) return false;
+          sawIend = true;
+          break;
+        }
+        pos = next;
+      }
+      return sawIhdr && sawIdat && sawIend;
+    }
+
+    // 2. JPEG: SOI (FF D8 FF) + valid SOF dimensions + EOI (FF D9).
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+      if (probeImageSize(bytes) == null) return false;
+      // Search for EOI marker FF D9 near end (allowing trailing padding).
+      for (var i = bytes.length - 2; i >= 2; i--) {
+        if (bytes[i] == 0xFF && bytes[i + 1] == 0xD9) return true;
+      }
+      return false;
+    }
+
+    // 3. GIF87a / GIF89a: valid header + dimensions + trailer 0x3B.
+    if (bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38 &&
+        (bytes[4] == 0x37 || bytes[4] == 0x39) &&
+        bytes[5] == 0x61) {
+      if (probeImageSize(bytes) == null) return false;
+      for (var i = bytes.length - 1; i >= 13; i--) {
+        if (bytes[i] == 0x3B) return true;
+      }
+      return false;
+    }
+
+    // 4. WebP: RIFF....WEBP + valid dimensions + non-truncated RIFF length.
+    if (bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      if (bytes.length < 30 || probeImageSize(bytes) == null) return false;
+      final bd = ByteData.sublistView(bytes);
+      final riffSize = bd.getUint32(4, Endian.little);
+      return riffSize >= 20 && riffSize + 8 <= bytes.length + 1;
+    }
+
+    // 5. BMP: BM header + DIB info + valid dimensions.
+    if (bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      return bytes.length >= 54 && probeImageSize(bytes) != null;
+    }
+
+    // 6. ISO BMFF (AVIF / HEIC / HEIF): valid ftyp box header.
+    if (bytes.length >= 24 &&
+        bytes[4] == 0x66 &&
+        bytes[5] == 0x74 &&
+        bytes[6] == 0x79 &&
+        bytes[7] == 0x70) {
+      final bd = ByteData.sublistView(bytes);
+      final boxSize = bd.getUint32(0, Endian.big);
+      return boxSize >= 16 && boxSize <= bytes.length;
+    }
+
+    return false;
+  }
+
   /// Accurately detects animated image containers (GIF, Animated WebP, APNG)
   /// so readers skip `cacheWidth` resizing and preserve full-FPS playback.
   static bool isAnimatedImageBytes(Uint8List bytes) {

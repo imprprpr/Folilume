@@ -13,8 +13,16 @@ import 'reflowable_reader_screen.dart';
 /// Reads book existence via [select] so frequent page-progress saves never
 /// rebuild the active reader screen.
 class ReaderRouter extends ConsumerStatefulWidget {
-  const ReaderRouter({super.key, required this.bookId, this.target});
+  const ReaderRouter({
+    super.key,
+    required this.bookId,
+    this.target,
+    this.initialChapterId,
+    this.initialChapterKey,
+  });
   final BookmarkEntry? target;
+  final String? initialChapterId;
+  final String? initialChapterKey;
 
   final String bookId;
 
@@ -123,6 +131,8 @@ class _ReaderRouterState extends ConsumerState<ReaderRouter> {
           key: ObjectKey(_session),
           session: _session,
           book: book,
+          initialChapterId: widget.initialChapterId,
+          initialChapterKey: widget.initialChapterKey,
         );
     }
   }

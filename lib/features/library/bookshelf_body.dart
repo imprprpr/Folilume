@@ -28,6 +28,7 @@ class BookshelfBody extends ConsumerWidget {
     required this.searchFocus,
     required this.onImport,
     required this.onOpenBook,
+    this.onOpenOfflineChapter,
     required this.onOpenDiscover,
     this.isSelectionMode = false,
     this.selectedIds = const <String>{},
@@ -48,6 +49,8 @@ class BookshelfBody extends ConsumerWidget {
   final FocusNode searchFocus;
   final VoidCallback onImport;
   final ValueChanged<BookItem> onOpenBook;
+  final void Function(BookItem book, {String? chapterId, String? chapterKey})?
+  onOpenOfflineChapter;
   final VoidCallback onOpenDiscover;
   final bool isSelectionMode;
   final Set<String> selectedIds;
@@ -556,6 +559,7 @@ class BookshelfBody extends ConsumerWidget {
                                       showDragHandle: true,
                                       builder: (_) => OfflineDownloadsSheet(
                                         onOpenBook: onOpenBook,
+                                        onOpenChapter: onOpenOfflineChapter,
                                       ),
                                     );
                                   },

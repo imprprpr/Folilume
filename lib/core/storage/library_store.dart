@@ -164,6 +164,7 @@ class LibraryStore {
   static const _globalSearchSourcesKey = 'lumina_global_search_sources_v1';
   static const _globalSearchPresetConfiguredKey =
       'lumina_global_search_preset_configured_v1';
+  static const _offlineModeOnlyKey = 'lumina_offline_mode_only_v1';
 
   static const List<int> _coverPalette = [
     0xFF274060,
@@ -429,6 +430,28 @@ class LibraryStore {
       }
     },
   );
+
+  /// Persisted explicit offline-only mode flag (H09).
+  Future<bool> loadOfflineModeOnly() => serial(() async {
+    try {
+      final prefs = await _preferences();
+      return prefs.getBool(_offlineModeOnlyKey) ?? false;
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+      return false;
+    }
+  });
+
+  Future<void> saveOfflineModeOnly(bool enabled) => serial(() async {
+    try {
+      final prefs = await _preferences();
+      if (!await prefs.setBool(_offlineModeOnlyKey, enabled)) {
+        throw StateError('离线模式设置写入失败');
+      }
+    } catch (_) {
+      if (RestoreJournal.active) rethrow;
+    }
+  });
 
   /// Stores a user-picked wallpaper safely inside the app vault so it persists
   /// even if the original photo is moved or Android clears FilePicker cache.

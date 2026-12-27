@@ -12,11 +12,18 @@ import '../library/library_providers.dart';
 import 'manga_follow_provider.dart';
 
 final offlineDownloadManagerProvider = Provider<OfflineDownloadManager>((ref) {
+  final store = ref.read(libraryStoreProvider);
   final mgr = OfflineDownloadManager(
-    store: ref.read(libraryStoreProvider),
+    store: store,
     scheduler: ref.read(sourceRequestSchedulerProvider),
     cookieStore: ref.read(sourceCookieStoreProvider),
     globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
+    // H08: Production disk-free space budget probe wired directly into manager!
+    availableSpaceProvider: () async {
+      if (!store.usesSeparatedProgress) return null;
+      final dir = await store.vaultDirectory();
+      return StorageManagerService.probeAvailableSpaceBytes(dir);
+    },
     sourceLookup: (sourceId) {
       final list = ref.read(bookSourcesProvider);
       return list.cast<BookSource?>().firstWhere(
@@ -76,14 +83,20 @@ class OfflineDownloadState {
     this.tasks = const <String, OfflineDownloadTask>{},
     this.manifests = const <String, OfflineChapterManifest>{},
     this.offlineModeOnly = false,
+    this.hydrated = false,
   });
 
   final Map<String, OfflineDownloadTask> tasks;
   final Map<String, OfflineChapterManifest> manifests;
   final bool offlineModeOnly;
+  final bool hydrated;
 
-  int get completedChapterCount =>
-      manifests.values.where((m) => m.completed).length;
+  int get completedChapterCount => manifests.values
+      .where(
+        (m) =>
+            m.completed && m.integrityState == OfflineIntegrityState.complete,
+      )
+      .length;
 
   int get totalOfflineBytes => manifests.values
       .where((m) => m.completed)
@@ -93,10 +106,12 @@ class OfflineDownloadState {
     Map<String, OfflineDownloadTask>? tasks,
     Map<String, OfflineChapterManifest>? manifests,
     bool? offlineModeOnly,
+    bool? hydrated,
   }) => OfflineDownloadState(
     tasks: tasks ?? this.tasks,
     manifests: manifests ?? this.manifests,
     offlineModeOnly: offlineModeOnly ?? this.offlineModeOnly,
+    hydrated: hydrated ?? this.hydrated,
   );
 }
 
@@ -111,27 +126,40 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
 
   Future<void> _hydrate({bool recover = false}) async {
     final mgr = ref.read(offlineDownloadManagerProvider);
+    final store = ref.read(libraryStoreProvider);
     try {
+      final persistedOfflineMode = await store.loadOfflineModeOnly();
       if (recover) {
         await mgr.recoverOnStartup();
       }
       final q = await mgr.queueStore.load();
       final m = await mgr.manifestStore.load();
       if (!ref.mounted) return;
-      state = state.copyWith(tasks: q.tasks, manifests: m.manifests);
-    } catch (_) {}
+      state = state.copyWith(
+        tasks: q.tasks,
+        manifests: m.manifests,
+        offlineModeOnly: persistedOfflineMode,
+        hydrated: true,
+      );
+    } catch (_) {
+      if (ref.mounted) state = state.copyWith(hydrated: true);
+    }
   }
 
   Future<void> reload() => _hydrate();
 
-  void setOfflineModeOnly(bool enabled) {
-    state = state.copyWith(offlineModeOnly: enabled);
+  /// Persists explicit offline-only mode to disk so cold starts honor zero-network
+  /// guarantees immediately (H09).
+  Future<void> setOfflineModeOnly(bool enabled) async {
+    state = state.copyWith(offlineModeOnly: enabled, hydrated: true);
+    await ref.read(libraryStoreProvider).saveOfflineModeOnly(enabled);
   }
 
   Future<OfflineDownloadTask> downloadChapter({
     required BookItem book,
     required MangaChapter chapter,
     required int orderIndex,
+    int? totalBookChapters,
     String? chapterId,
     String? chapterKey,
     int contentVersion = 1,
@@ -156,6 +184,7 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
       chapterKey: chapterKey,
       contentVersion: contentVersion,
       orderIndex: orderIndex,
+      totalBookChapters: totalBookChapters,
       forceContentRefresh: forceContentRefresh,
       accessPolicy: accessPolicy,
     );
@@ -163,6 +192,33 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     final done = await mgr.runTask(task.taskKey);
     await _hydrate();
     return done;
+  }
+
+  /// Repairs only missing/corrupted pages of a downloaded chapter (H05).
+  /// Strictly blocked when explicit offline mode is active (0 network requests!).
+  Future<OfflineRepairReport> repairChapter({
+    required String bookId,
+    required String chapterId,
+  }) async {
+    await ready;
+    if (state.offlineModeOnly) {
+      throw StateError('当前处于离线模式，已禁止发起修复请求');
+    }
+    final report = await ref
+        .read(offlineDownloadManagerProvider)
+        .repairChapter(bookId: bookId, chapterId: chapterId);
+    await _hydrate();
+    return report;
+  }
+
+  /// Resumes only queued tasks allowed to run (never user-paused or frozen, H08).
+  Future<List<OfflineDownloadTask>> resumePendingQueue() async {
+    await ready;
+    final res = await ref
+        .read(offlineDownloadManagerProvider)
+        .runPendingQueue(offlineModeOnly: state.offlineModeOnly);
+    await _hydrate();
+    return res;
   }
 
   Future<void> pause(String taskKey) async {
@@ -208,9 +264,15 @@ final offlineDownloadProvider =
 /// Bottom sheet showing offline download tasks, completed chapters, offline-only
 /// mode toggle, pause/resume/retry/cancel controls, and per-chapter/per-book cleanup (M3).
 class OfflineDownloadsSheet extends ConsumerWidget {
-  const OfflineDownloadsSheet({super.key, this.onOpenBook});
+  const OfflineDownloadsSheet({
+    super.key,
+    this.onOpenBook,
+    this.onOpenChapter,
+  });
 
   final ValueChanged<BookItem>? onOpenBook;
+  final void Function(BookItem book, {String? chapterId, String? chapterKey})?
+  onOpenChapter;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -222,7 +284,11 @@ class OfflineDownloadsSheet extends ConsumerWidget {
     final tasks = dlState.tasks.values.toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     final completed = dlState.manifests.values
-        .where((m) => m.completed)
+        .where(
+          (m) =>
+              m.completed ||
+              m.integrityState == OfflineIntegrityState.partial,
+        )
         .toList();
 
     return DraggableScrollableSheet(
@@ -357,26 +423,59 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                   overflow: TextOverflow.ellipsis,
                                 ),
                                 subtitle: Text(
-                                  '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读',
+                                  m.completed &&
+                                          m.integrityState ==
+                                              OfflineIntegrityState.complete
+                                      ? '${m.totalPages} 页 · ${StorageUsageBreakdown.formatBytes(m.totalBytes)} · 断网可读'
+                                      : '${m.totalPages} 页 · 部分缺失或损坏（其余页可读，联网可修复）',
                                 ),
-                                onTap:
-                                    onOpenBook == null || byId[m.bookId] == null
+                                onTap: byId[m.bookId] == null ||
+                                        (onOpenChapter == null &&
+                                            onOpenBook == null)
                                     ? null
                                     : () {
                                         Navigator.pop(ctx);
-                                        onOpenBook!(byId[m.bookId]!);
+                                        final book = byId[m.bookId]!;
+                                        if (onOpenChapter != null) {
+                                          onOpenChapter!(
+                                            book,
+                                            chapterId: m.chapterId,
+                                            chapterKey: m.chapterKey,
+                                          );
+                                        } else {
+                                          onOpenBook!(book);
+                                        }
                                       },
-                                trailing: IconButton(
-                                  tooltip: '删除此章离线文件',
-                                  onPressed: () => notifier.deleteChapter(
-                                    m.bookId,
-                                    m.chapterId,
-                                  ),
-                                  icon: Icon(
-                                    Icons.delete_outline_rounded,
-                                    size: 19,
-                                    color: scheme.error,
-                                  ),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (!m.completed && !dlState.offlineModeOnly)
+                                      IconButton(
+                                        tooltip: '修复损坏页',
+                                        onPressed: () async {
+                                          await notifier.repairChapter(
+                                            bookId: m.bookId,
+                                            chapterId: m.chapterId,
+                                          );
+                                        },
+                                        icon: const Icon(
+                                          Icons.build_circle_outlined,
+                                          size: 19,
+                                        ),
+                                      ),
+                                    IconButton(
+                                      tooltip: '删除此章离线文件',
+                                      onPressed: () => notifier.deleteChapter(
+                                        m.bookId,
+                                        m.chapterId,
+                                      ),
+                                      icon: Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 19,
+                                        color: scheme.error,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),

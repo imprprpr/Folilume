@@ -21,6 +21,7 @@ class RestoreJournal {
     LibraryStore._collectionsKey,
     LibraryStore._globalSearchSourcesKey,
     LibraryStore._globalSearchPresetConfiguredKey,
+    LibraryStore._offlineModeOnlyKey,
   ];
   static bool get active => Zone.current[RestoreJournal] == true;
   static Iterable<String> get names sync* {
