@@ -627,6 +627,8 @@ class OfflineDownloadManager {
   late final OfflineQueueStore queueStore = OfflineQueueStore(store);
 
   final Map<String, RequestToken> _activeTokens = <String, RequestToken>{};
+  final Map<String, Future<OfflineDownloadTask>> _runningTasks =
+      <String, Future<OfflineDownloadTask>>{};
   final Set<String> _cancelledKeys = <String>{};
 
   /// Reconciles persisted queue & manifests against actual files on disk on startup:
@@ -699,6 +701,7 @@ class OfflineDownloadManager {
   }
 
   /// Idempotently enqueues a chapter download (deduped by bookId+sourceId+chapterId+contentVersion).
+  /// Runs inside `store.serial` so concurrent enqueues never clobber each other (H03).
   Future<OfflineDownloadTask> enqueueChapter({
     required String bookId,
     required String bookTitle,
@@ -709,7 +712,7 @@ class OfflineDownloadManager {
     String? chapterKey,
     int contentVersion = 1,
     int orderIndex = 0,
-  }) async {
+  }) => store.serial(() async {
     final taskKey = OfflineDownloadTask.computeTaskKey(
       bookId: bookId,
       sourceId: sourceId,
@@ -750,9 +753,9 @@ class OfflineDownloadManager {
       ..[taskKey] = task;
     await queueStore.save(OfflineQueueSnapshot(tasks: next));
     return task;
-  }
+  });
 
-  Future<void> pauseTask(String taskKey) async {
+  Future<void> pauseTask(String taskKey) => store.serial(() async {
     _activeTokens.remove(taskKey)?.cancel(reason: 'user_paused');
     final snap = await queueStore.load();
     final task = snap.tasks[taskKey];
@@ -762,9 +765,9 @@ class OfflineDownloadManager {
       updatedAt: DateTime.now(),
     );
     await _saveTask(updated);
-  }
+  });
 
-  Future<void> resumeTask(String taskKey) async {
+  Future<void> resumeTask(String taskKey) => store.serial(() async {
     _cancelledKeys.remove(taskKey);
     final snap = await queueStore.load();
     final task = snap.tasks[taskKey];
@@ -775,9 +778,9 @@ class OfflineDownloadManager {
       updatedAt: DateTime.now(),
     );
     await _saveTask(updated);
-  }
+  });
 
-  Future<void> cancelTask(String taskKey) async {
+  Future<void> cancelTask(String taskKey) => store.serial(() async {
     _cancelledKeys.add(taskKey);
     _activeTokens.remove(taskKey)?.cancel(reason: 'user_cancelled');
     final vault = await store.vaultDirectory();
@@ -796,12 +799,32 @@ class OfflineDownloadManager {
         updatedAt: DateTime.now(),
       ),
     );
+  });
+
+  /// Executes [taskKey] single-flight (concurrent calls for the same [taskKey]
+  /// coalesce onto the active future so pages are never downloaded twice, H03).
+  Future<OfflineDownloadTask> runTask(
+    String taskKey, {
+    RequestToken? parentToken,
+    @visibleForTesting int? abortAfterPageWithPartialNext,
+  }) {
+    final inFlight = _runningTasks[taskKey];
+    if (inFlight != null) return inFlight;
+    final future = _runTaskImpl(
+      taskKey,
+      parentToken: parentToken,
+      abortAfterPageWithPartialNext: abortAfterPageWithPartialNext,
+    );
+    _runningTasks[taskKey] = future;
+    future.whenComplete(() {
+      if (identical(_runningTasks[taskKey], future)) {
+        _runningTasks.remove(taskKey);
+      }
+    });
+    return future;
   }
 
-  /// Executes [taskKey] downloading only unverified pages, validating every
-  /// response, supporting conditional Range resume, and atomically publishing
-  /// the completed manifest only after every page is verified on disk.
-  Future<OfflineDownloadTask> runTask(
+  Future<OfflineDownloadTask> _runTaskImpl(
     String taskKey, {
     RequestToken? parentToken,
     @visibleForTesting int? abortAfterPageWithPartialNext,
@@ -1588,12 +1611,12 @@ class OfflineDownloadManager {
     }
   }
 
-  Future<void> _saveTask(OfflineDownloadTask task) async {
+  Future<void> _saveTask(OfflineDownloadTask task) => store.serial(() async {
     final snap = await queueStore.load();
     final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
       ..[task.taskKey] = task;
     await queueStore.save(OfflineQueueSnapshot(tasks: next));
-  }
+  });
 
   Directory _tempDirFor(Directory vault, String taskKey) =>
       Directory(p.join(vault.path, 'offline', '.tmp-$taskKey'));

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/book_source.dart';
+import '../../core/storage/library_store.dart';
 import '../../core/storage/safe_index.dart';
 import '../../core/sources/book_source_service.dart';
 import '../../core/sources/image_request_headers.dart';
@@ -273,12 +274,40 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     final groupsToEnsure = applied.sources
         .map((s) => s.effectiveParentGroup)
         .toSet();
-    await ref.read(parentGroupsProvider.notifier).ensureGroups(groupsToEnsure);
-    if (store.usesSeparatedProgress &&
-        applied.aliasMap.aliases.length != aliasMap.aliases.length) {
-      await identityStore.save(applied.aliasMap);
+    if (store.usesSeparatedProgress) {
+      // H12: Unified RestoreJournal transaction across alias table, sources & parent groups.
+      await store.exclusive(() async {
+        final vault = await store.vaultDirectory();
+        final journal = await RestoreJournal.begin(vault);
+        try {
+          if (!applied.aliasMap.sameAliasesAs(aliasMap)) {
+            await identityStore.save(applied.aliasMap);
+          }
+          await store.saveBookSources(applied.sources);
+          final existingGroups = await store.loadParentGroups();
+          final mergedGroups = <String>{
+            ...existingGroups,
+            ...groupsToEnsure,
+          }.toList(growable: false);
+          if (mergedGroups.length != existingGroups.length) {
+            await store.saveParentGroups(mergedGroups);
+          }
+          await journal.commit();
+        } catch (_) {
+          try {
+            await journal.rollback();
+          } catch (_) {
+            store.blockUntilRecovery();
+          }
+          rethrow;
+        }
+      });
+      state = applied.sources;
+      await ref.read(parentGroupsProvider.notifier).reload();
+    } else {
+      await ref.read(parentGroupsProvider.notifier).ensureGroups(groupsToEnsure);
+      await _save(applied.sources);
     }
-    await _save(applied.sources);
     for (final sid in applied.sessionInvalidatedSourceIds) {
       ref.read(sourceCookieStoreProvider).clearSession(sid);
       await ref.read(mangaSourceEngineProvider).clearSession(sid);

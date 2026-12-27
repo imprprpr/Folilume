@@ -254,11 +254,15 @@ class DiagnosticSanitizer {
     caseSensitive: false,
   );
   static final RegExp _headerSecretRegex = RegExp(
-    r'(Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\s*:\s*[^\r\n,;]+',
+    r'(Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\s*:\s*[^\r\n]+',
     caseSensitive: false,
   );
   static final RegExp _bearerBasicRegex = RegExp(
     r'\b(Basic|Bearer)\s+[A-Za-z0-9\-._~+/]+=*',
+    caseSensitive: false,
+  );
+  static final RegExp _quotedKvSecretRegex = RegExp(
+    r'''(["']?[A-Za-z0-9_-]*(?:password|passwd|pwd|token|access_token|refresh_token|api[_-]?key|apikey|secret|cookie|session|sid|auth|sig|sign|ticket|credential)[A-Za-z0-9_-]*["']?\s*[:=]\s*)(["'])([^"'\r\n]+)\2''',
     caseSensitive: false,
   );
   static final RegExp _kvSecretRegex = RegExp(
@@ -388,7 +392,7 @@ class DiagnosticSanitizer {
       }
     }
 
-    // 4. Redact header/token patterns generically.
+    // 4. Redact header/token patterns generically (H02: includes quoted JSON tokens & multi-cookie headers).
     out = out.replaceAllMapped(
       _headerSecretRegex,
       (m) => '${m.group(1)}: [已脱敏]',
@@ -396,6 +400,10 @@ class DiagnosticSanitizer {
     out = out.replaceAllMapped(
       _bearerBasicRegex,
       (m) => '${m.group(1)} [已脱敏]',
+    );
+    out = out.replaceAllMapped(
+      _quotedKvSecretRegex,
+      (m) => '${m.group(1)}${m.group(2)}[已脱敏]${m.group(2)}',
     );
     out = out.replaceAllMapped(
       _kvSecretRegex,

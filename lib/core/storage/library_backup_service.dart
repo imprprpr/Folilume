@@ -193,6 +193,11 @@ class LibraryBackupService {
     caseSensitive: false,
   );
 
+  static final RegExp _sensitiveWorkQueryKey = RegExp(
+    r'^(token|access_token|refresh_token|auth|authorization|api[_-]?key|apikey|secret|cookie|session|sid|sig|signature|password|pwd|pass|ticket|credential)$',
+    caseSensitive: false,
+  );
+
   static final RegExp _sensitiveFieldKey = RegExp(
     r'(cookie|authorization|proxy-authorization|password|pwd|token|secret|api[_-]?key|loginheader|loginurl|logincheckjs|session)',
     caseSensitive: false,
@@ -362,15 +367,88 @@ class LibraryBackupService {
       collections: book.collections,
       bookmarks: book.bookmarks,
       remoteBookUrl: book.remoteBookUrl != null
-          ? _redactUrlSecrets(book.remoteBookUrl!)
+          ? _redactWorkUrlSecrets(book.remoteBookUrl!)
           : null,
       sourceId: book.sourceId,
       sourceName: book.sourceName,
       remoteCoverUrl: book.remoteCoverUrl != null
-          ? _redactUrlSecrets(book.remoteCoverUrl!)
+          ? _redactWorkUrlSecrets(book.remoteCoverUrl!)
           : null,
       remoteHeaders: cleanHeaders,
+      remoteWorkId: book.remoteWorkId != null
+          ? _redactWorkUrlSecrets(book.remoteWorkId!)
+          : null,
+      urlAliases: book.urlAliases
+          .map(_redactWorkUrlSecrets)
+          .toList(growable: false),
+      compatRevisions: book.compatRevisions,
+      legacyChapterKeys: book.legacyChapterKeys,
     );
+  }
+
+  /// Strips sensitive credentials & query tokens from follow records before
+  /// writing `data/manga_follows.json` into a `.lrbak` archive (H02).
+  static MangaFollowSnapshot _sanitizeFollowSnapshotForBackup(
+    MangaFollowSnapshot snap,
+  ) {
+    final cleanRecords = <String, MangaFollowRecord>{};
+    snap.records.forEach((bookId, rec) {
+      cleanRecords[bookId] = rec.copyWith(
+        remoteBookUrl: _redactWorkUrlSecrets(rec.remoteBookUrl),
+        chapters: rec.chapters
+            .map(
+              (c) => c.copyWith(
+                url: _redactWorkUrlSecrets(c.url),
+                urlAliases: c.urlAliases
+                    .map(_redactWorkUrlSecrets)
+                    .toList(growable: false),
+              ),
+            )
+            .toList(growable: false),
+        removedChapters: rec.removedChapters
+            .map(
+              (c) => c.copyWith(
+                url: _redactWorkUrlSecrets(c.url),
+                urlAliases: c.urlAliases
+                    .map(_redactWorkUrlSecrets)
+                    .toList(growable: false),
+              ),
+            )
+            .toList(growable: false),
+      );
+    });
+    return MangaFollowSnapshot(
+      schemaVersion: snap.schemaVersion,
+      records: cleanRecords,
+    );
+  }
+
+  static String _redactWorkUrlSecrets(String raw) {
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !uri.hasScheme) return raw;
+    final privateFragment =
+        uri.hasFragment && _sensitiveFieldKey.hasMatch(uri.fragment);
+    var changed = uri.userInfo.isNotEmpty || privateFragment;
+    final cleanParams = <String, List<String>>{};
+    if (uri.queryParametersAll.isNotEmpty) {
+      for (final entry in uri.queryParametersAll.entries) {
+        if (_sensitiveWorkQueryKey.hasMatch(entry.key)) {
+          changed = true;
+        } else {
+          cleanParams[entry.key] = entry.value;
+        }
+      }
+    }
+    if (!changed) return raw;
+    final queryPart = cleanParams.isEmpty
+        ? ''
+        : '?${cleanParams.entries.expand((e) => e.value.map((v) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(v)}')).join('&')}';
+    final portPart = uri.hasPort ? ':${uri.port}' : '';
+    final fragPart = uri.hasFragment && !privateFragment
+        ? '#${uri.fragment}'
+        : '';
+    return '${uri.scheme}://${uri.host}$portPart${uri.path}$queryPart$fragPart'
+        .replaceAll(RegExp('%7Bquery%7D', caseSensitive: false), '{query}');
   }
 
   static String _redactUrlSecrets(String raw) {
@@ -409,6 +487,7 @@ class LibraryBackupService {
     required String outputPath,
     Future<dynamic> Function()? flushPending,
     BackupCancelToken? cancelToken,
+    bool legacyV1Compatible = false,
   }) async {
     if (flushPending != null) {
       if (await flushPending() == false) throw StateError('未能保存最新进度，备份已中止');
@@ -531,19 +610,26 @@ class LibraryBackupService {
           'data/sources_sanitized.json',
           Uint8List.fromList(utf8.encode(jsonEncode(sanitizedSources))),
         );
-        final identityMap = await SourceIdentityStore(store).load();
-        if (identityMap.aliases.isNotEmpty) {
-          await addBytesEntry(
-            'data/source_identity.json',
-            Uint8List.fromList(utf8.encode(jsonEncode(identityMap.toJson()))),
-          );
-        }
-        final followSnap = await MangaFollowStore(store).load();
-        if (followSnap.records.isNotEmpty) {
-          await addBytesEntry(
-            'data/manga_follows.json',
-            Uint8List.fromList(utf8.encode(jsonEncode(followSnap.toJson()))),
-          );
+        if (!legacyV1Compatible) {
+          final identityMap = await SourceIdentityStore(store).load();
+          if (identityMap.aliases.isNotEmpty) {
+            await addBytesEntry(
+              'data/source_identity.json',
+              Uint8List.fromList(utf8.encode(jsonEncode(identityMap.toJson()))),
+            );
+          }
+          final followSnap = await MangaFollowStore(store).load();
+          if (followSnap.records.isNotEmpty) {
+            final sanitizedFollows = _sanitizeFollowSnapshotForBackup(
+              followSnap,
+            );
+            await addBytesEntry(
+              'data/manga_follows.json',
+              Uint8List.fromList(
+                utf8.encode(jsonEncode(sanitizedFollows.toJson())),
+              ),
+            );
+          }
         }
         final presetConfigured = await store.loadGlobalSearchPresetConfigured();
         await addBytesEntry(
@@ -555,7 +641,8 @@ class LibraryBackupService {
                 'collections': collections,
                 'parentGroups': parentGroups,
                 'globalSearchSourceIds': globalSearchIds,
-                'globalSearchPresetConfigured': ?presetConfigured,
+                if (!legacyV1Compatible)
+                  'globalSearchPresetConfigured': ?presetConfigured,
               }),
             ),
           ),
@@ -609,7 +696,7 @@ class LibraryBackupService {
 
         // 4. Write manifest.json last
         final manifest = <String, dynamic>{
-          'formatVersion': currentFormatVersion,
+          'formatVersion': legacyV1Compatible ? 1 : currentFormatVersion,
           'appVersion':
               '${AppUpdateService.fallbackVersionName}+${AppUpdateService.fallbackBuildNumber}',
           'createdAt': DateTime.now().toIso8601String(),
@@ -928,6 +1015,7 @@ class LibraryBackupService {
       var added = 0;
       var updated = 0;
       var skipped = 0;
+      final backupToFinalBookId = <String, String>{};
       final progressToUpsert = <String, ReadingProgressRecord>{};
 
       for (final rawBook in backupBooks) {
@@ -1017,7 +1105,12 @@ class LibraryBackupService {
           sourceName: candidate.sourceName,
           remoteCoverUrl: candidate.remoteCoverUrl,
           remoteHeaders: candidate.remoteHeaders,
+          remoteWorkId: candidate.remoteWorkId,
+          urlAliases: candidate.urlAliases,
+          compatRevisions: candidate.compatRevisions,
+          legacyChapterKeys: candidate.legacyChapterKeys,
         );
+        backupToFinalBookId[candidate.id] = remapped.id;
 
         if (existingId == null) {
           mergedById[remapped.id] = remapped;
@@ -1094,6 +1187,19 @@ class LibraryBackupService {
                   isFavorite: existing.isFavorite || remapped.isFavorite,
                   collections: mergedCollections,
                   bookmarks: mergedBookmarks,
+                  remoteWorkId: existing.remoteWorkId ?? remapped.remoteWorkId,
+                  urlAliases: <String>{
+                    ...existing.urlAliases,
+                    ...remapped.urlAliases,
+                  }.toList(growable: false),
+                  compatRevisions: <String>{
+                    ...existing.compatRevisions,
+                    ...remapped.compatRevisions,
+                  }.toList(growable: false),
+                  legacyChapterKeys: <String, String>{
+                    ...remapped.legacyChapterKeys,
+                    ...existing.legacyChapterKeys,
+                  },
                 );
             mergedById[existingId] = merged;
             if (useBackupProgress) {
@@ -1173,8 +1279,23 @@ class LibraryBackupService {
         final mergedFollows = Map<String, MangaFollowRecord>.from(
           existingFollows.records,
         );
-        backupFollows.records.forEach((bookId, rec) {
-          mergedFollows.putIfAbsent(bookId, () => rec);
+        backupFollows.records.forEach((backupBookId, rec) {
+          // H01: Remap backup bookId to actual persisted local bookId & respect policy.
+          final targetBookId =
+              backupToFinalBookId[backupBookId] ?? backupBookId;
+          final remappedRec = rec.copyWith(bookId: targetBookId);
+          final existingRec = mergedFollows[targetBookId];
+          if (existingRec == null) {
+            mergedFollows[targetBookId] = remappedRec;
+          } else if (policy == RestoreConflictPolicy.overwrite) {
+            mergedFollows[targetBookId] = remappedRec;
+          } else if (policy == RestoreConflictPolicy.keepNewer) {
+            final exMs = existingRec.lastSuccessAt?.millisecondsSinceEpoch ?? 0;
+            final bkMs = remappedRec.lastSuccessAt?.millisecondsSinceEpoch ?? 0;
+            if (bkMs > exMs) {
+              mergedFollows[targetBookId] = remappedRec;
+            }
+          }
         });
         await followStore.save(MangaFollowSnapshot(records: mergedFollows));
       }

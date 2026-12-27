@@ -122,6 +122,14 @@ class BulkSourceImportReport {
   bool get hasFailures => failedItemIndices.isNotEmpty;
 }
 
+/// Fault injection points inside a transactional bulk import batch (H12).
+enum BulkBatchFaultPoint {
+  beforeWrite,
+  afterAliasWrite,
+  afterSourcesWrite,
+  afterGroupsWrite,
+}
+
 /// Large source pack preview, cross-batch deduplicating commit, cooperative
 /// cancellation, and failed-batch-only retry engine (M4-D / M4-E).
 class BulkSourceImportExecutor {
@@ -167,6 +175,8 @@ class BulkSourceImportExecutor {
     BulkImportCancelToken? cancelToken,
     void Function(int batchIndex, int committedSoFar)? onBatchCommitted,
     @visibleForTesting int? injectFailureAtBatch,
+    @visibleForTesting BulkBatchFaultPoint injectFaultPoint =
+        BulkBatchFaultPoint.beforeWrite,
   }) async {
     final sw = Stopwatch()..start();
     final effectiveBatchSize = batchSize.clamp(1, 500);
@@ -244,23 +254,59 @@ class BulkSourceImportExecutor {
           applied.addedCount + applied.updatedCount + applied.savedAsNewCount;
 
       try {
-        if (injectFailureAtBatch != null && batchIdx == injectFailureAtBatch) {
+        final shouldFault =
+            injectFailureAtBatch != null && batchIdx == injectFailureAtBatch;
+        if (shouldFault &&
+            injectFaultPoint == BulkBatchFaultPoint.beforeWrite) {
           throw StateError('Simulated write failure at batch #$batchIdx');
         }
         if (batchChanged > 0) {
-          if (store.usesSeparatedProgress &&
-              applied.aliasMap.aliases.length !=
-                  currentAliasMap.aliases.length) {
-            await identityStore.save(applied.aliasMap);
-          }
-          await store.saveBookSources(applied.sources);
-          final groupsBefore = knownGroups.length;
-          for (final s in applied.sources) {
-            knownGroups.add(s.effectiveParentGroup);
-          }
-          if (knownGroups.length != groupsBefore) {
-            await store.saveParentGroups(knownGroups.toList(growable: false));
-          }
+          // H12: Wrap alias, source list, and parent groups in a single
+          // RestoreJournal transaction so any mid-batch failure rolls back
+          // atomically with zero dangling aliases or half-committed batches.
+          await store.exclusive(() async {
+            final vault = await store.vaultDirectory();
+            final journal = await RestoreJournal.begin(vault);
+            try {
+              if (store.usesSeparatedProgress &&
+                  !applied.aliasMap.sameAliasesAs(currentAliasMap)) {
+                await identityStore.save(applied.aliasMap);
+              }
+              if (shouldFault &&
+                  injectFaultPoint == BulkBatchFaultPoint.afterAliasWrite) {
+                throw StateError('Simulated fault after alias write');
+              }
+              await store.saveBookSources(applied.sources);
+              if (shouldFault &&
+                  injectFaultPoint == BulkBatchFaultPoint.afterSourcesWrite) {
+                throw StateError('Simulated fault after sources write');
+              }
+              final nextGroups = <String>{
+                ...knownGroups,
+                for (final s in applied.sources) s.effectiveParentGroup,
+              };
+              if (nextGroups.length != knownGroups.length) {
+                await store.saveParentGroups(
+                  nextGroups.toList(growable: false),
+                );
+              }
+              if (shouldFault &&
+                  injectFaultPoint == BulkBatchFaultPoint.afterGroupsWrite) {
+                throw StateError('Simulated fault after groups write');
+              }
+              await journal.commit();
+              knownGroups
+                ..clear()
+                ..addAll(nextGroups);
+            } catch (_) {
+              try {
+                await journal.rollback();
+              } catch (_) {
+                store.blockUntilRecovery();
+              }
+              rethrow;
+            }
+          });
           currentSources = applied.sources;
           currentAliasMap = applied.aliasMap;
           for (final sid in applied.sessionInvalidatedSourceIds) {

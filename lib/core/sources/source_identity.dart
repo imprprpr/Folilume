@@ -365,6 +365,16 @@ class SourceIdentityMap {
     return SourceIdentityMap(schemaVersion: schemaVersion, aliases: next);
   }
 
+  /// Value-equal comparison of the complete alias table (H12).
+  /// Never compare only `.length`, which misses equal-length repointing.
+  bool sameAliasesAs(SourceIdentityMap other) {
+    if (aliases.length != other.aliases.length) return false;
+    for (final entry in aliases.entries) {
+      if (other.aliases[entry.key] != entry.value) return false;
+    }
+    return true;
+  }
+
   Map<String, dynamic> toJson() => {'v': schemaVersion, 'aliases': aliases};
 
   factory SourceIdentityMap.fromJson(Map<String, dynamic> json) {

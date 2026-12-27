@@ -473,6 +473,17 @@ class SourcePackPipeline {
       }
 
       // Stage 6: Export filtering (share vs private)
+      final safeDiffs = mode == SourcePackExportMode.share
+          ? _sanitizeDiffsForShare(norm.semanticDiffs)
+          : norm.semanticDiffs;
+      final safeName = mode == SourcePackExportMode.share
+          ? redactSensitiveText(name)
+          : name;
+      List<String> sanitizeReasons(List<String> list) =>
+          mode == SourcePackExportMode.share
+          ? list.map(redactSensitiveText).toList(growable: false)
+          : list;
+
       if (mode == SourcePackExportMode.share) {
         final shareRes = _prepareForShare(sourceMap);
         if (shareRes.excludedReason != null) {
@@ -482,11 +493,14 @@ class SourcePackPipeline {
               index: i,
               id: id,
               matchKey: matchKey,
-              name: name,
+              name: safeName,
               type: type,
               status: 'share_excluded',
-              reasons: [shareRes.excludedReason!, ...conflictReasons],
-              semanticDiffs: norm.semanticDiffs,
+              reasons: sanitizeReasons([
+                shareRes.excludedReason!,
+                ...conflictReasons,
+              ]),
+              semanticDiffs: safeDiffs,
               preservedUnknownFields: norm.unknownFields,
               hasScripts: norm.hasScripts,
               replay: replayOutcome,
@@ -504,13 +518,15 @@ class SourcePackPipeline {
           index: i,
           id: id,
           matchKey: matchKey,
-          name: name,
+          name: safeName,
           type: type,
           status: conflictReasons.isNotEmpty ? 'conflict' : 'exported',
-          reasons: conflictReasons.isEmpty
-              ? const ['已通过规范化与结构校验']
-              : conflictReasons,
-          semanticDiffs: norm.semanticDiffs,
+          reasons: sanitizeReasons(
+            conflictReasons.isEmpty
+                ? const ['已通过规范化与结构校验']
+                : conflictReasons,
+          ),
+          semanticDiffs: safeDiffs,
           preservedUnknownFields: norm.unknownFields,
           hasScripts: norm.hasScripts,
           replay: replayOutcome,
@@ -1060,6 +1076,75 @@ class SourcePackPipeline {
     return errors;
   }
 
+  /// Redacts credentials, tokens, cookies, and sensitive query parameters from
+  /// share-mode report text while preserving search placeholders (`{query}`, `{{key}}`) (H02).
+  static String redactSensitiveText(String raw) {
+    if (raw.isEmpty) return raw;
+    var out = raw;
+    out = out.replaceAllMapped(
+      RegExp(r'https?://[^\s\)\]\}\"\x27<>]+', caseSensitive: false),
+      (m) => _redactUrlPreservingPlaceholders(m.group(0) ?? ''),
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        r'(Authorization|Cookie|Set-Cookie|X-Api-Key|X-Auth-Token)\s*:\s*[^\r\n]+',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}: [已脱敏]',
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        r'''(["']?[A-Za-z0-9_-]*(?:password|passwd|pwd|token|access_token|refresh_token|api[_-]?key|apikey|secret|cookie|session|sid|auth|sig|sign|ticket|credential)[A-Za-z0-9_-]*["']?\s*[:=]\s*)(["'])([^"'\r\n]+)\2''',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}${m.group(2)}[已脱敏]${m.group(2)}',
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        r'\b([A-Za-z0-9_]*(?:password|passwd|pwd|token|access_token|refresh_token|api[_-]?key|apikey|secret|cookie|session|sid|auth|sig|sign|ticket|credential)[A-Za-z0-9_]*)\s*[:=]\s*[^&\s,;\"\x27\)\]]+',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}=[已脱敏]',
+    );
+    return out;
+  }
+
+  static String _redactUrlPreservingPlaceholders(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return rawUrl;
+    }
+    final kept = <String, List<String>>{};
+    var changed = uri.userInfo.isNotEmpty;
+    uri.queryParametersAll.forEach((k, vals) {
+      if (_privateKey.hasMatch(k)) {
+        changed = true;
+      } else {
+        kept[k] = vals;
+      }
+    });
+    if (!changed) return rawUrl;
+    final queryPart = kept.isEmpty
+        ? ''
+        : '?${kept.entries.expand((e) => e.value.map((v) => '${e.key}=$v')).join('&')}';
+    final portPart = uri.hasPort ? ':${uri.port}' : '';
+    return '${uri.scheme}://${uri.host}$portPart${uri.path}$queryPart';
+  }
+
+  static List<SourcePackSemanticDiff> _sanitizeDiffsForShare(
+    List<SourcePackSemanticDiff> diffs,
+  ) {
+    return diffs
+        .map(
+          (d) => SourcePackSemanticDiff(
+            field: d.field,
+            before: redactSensitiveText(d.before),
+            after: redactSensitiveText(d.after),
+          ),
+        )
+        .toList(growable: false);
+  }
+
   static bool _requiresShareReview(String value) {
     if (RegExp(
       r'https?://[^/\s]*@|@js:|<js>|javascript:|\bfunction\s*\(|=>|/api/opds/[^/?]+/',
@@ -1165,7 +1250,10 @@ class SourcePackPipeline {
     final baseUri = Uri.tryParse(baseUrl);
     if (baseUri != null && !clean.startsWith('http')) {
       try {
-        return baseUri.resolve(clean).toString();
+        return baseUri
+            .resolve(clean)
+            .toString()
+            .replaceAll(RegExp('%7Bquery%7D', caseSensitive: false), '{query}');
       } catch (_) {
         return clean;
       }

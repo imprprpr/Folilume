@@ -9,6 +9,8 @@ import 'package:path/path.dart' as p;
 import '../../core/storage/library_backup_service.dart';
 import '../../core/storage/storage_manager_service.dart';
 import '../discover/discover_providers.dart';
+import '../manga/manga_follow_provider.dart';
+import '../manga/offline_download_provider.dart';
 import 'library_providers.dart';
 
 /// Glassmorphic「存储、缓存与备份」card embedded in [AppearanceTab] (P5 & P6).
@@ -349,6 +351,10 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
         }
         if (!mounted) return;
         await ref.read(globalSearchPresetProvider.notifier).reload();
+        if (!mounted) return;
+        await ref.read(mangaFollowProvider.notifier).reload();
+        if (!mounted) return;
+        await ref.read(offlineDownloadProvider.notifier).reload();
         if (!mounted) return;
         _showSnack(
           '恢复完成：新增 ${res.addedBooks} 本，更新 ${res.updatedBooks} 本，跳过 ${res.skippedBooks} 本',

@@ -374,7 +374,10 @@ class SourceImportExport {
     final baseUri = Uri.tryParse(baseUrl);
     if (baseUri != null && !clean.startsWith('http')) {
       try {
-        return baseUri.resolve(clean).toString();
+        return baseUri
+            .resolve(clean)
+            .toString()
+            .replaceAll(RegExp('%7Bquery%7D', caseSensitive: false), '{query}');
       } catch (_) {
         // Search templates may start with JSON bodies or `{{key}}` and are
         // not relative URIs; keep the original template instead of aborting

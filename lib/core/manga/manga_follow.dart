@@ -379,6 +379,7 @@ class MangaFollowRecord {
   }
 
   MangaFollowRecord copyWith({
+    String? bookId,
     String? sourceId,
     String? bookTitle,
     String? remoteBookUrl,
@@ -397,7 +398,7 @@ class MangaFollowRecord {
     bool? notificationsEnabled,
   }) {
     return MangaFollowRecord(
-      bookId: bookId,
+      bookId: bookId ?? this.bookId,
       sourceId: sourceId ?? this.sourceId,
       bookTitle: bookTitle ?? this.bookTitle,
       remoteBookUrl: remoteBookUrl ?? this.remoteBookUrl,
@@ -1002,7 +1003,7 @@ class MangaFollowService {
   Future<MangaFollowRecord> followBook(
     BookItem book, {
     bool notificationsEnabled = false,
-  }) async {
+  }) => store.serial(() async {
     final snap = await followStore.load();
     final existing = snap.records[book.id];
     final nextRecord = existing != null
@@ -1024,26 +1025,27 @@ class MangaFollowService {
       ..[book.id] = nextRecord;
     await followStore.save(MangaFollowSnapshot(records: updated));
     return nextRecord;
-  }
+  });
 
   /// Stops following [bookId] without touching books, bookmarks, or offline files.
-  Future<void> unfollowBook(String bookId) async {
+  Future<void> unfollowBook(String bookId) => store.serial(() async {
     final snap = await followStore.load();
     final existing = snap.records[bookId];
     if (existing == null) return;
     final updated = Map<String, MangaFollowRecord>.from(snap.records)
       ..[bookId] = existing.copyWith(following: false);
     await followStore.save(MangaFollowSnapshot(records: updated));
-  }
+  });
 
-  Future<void> setNotificationsEnabled(String bookId, bool enabled) async {
-    final snap = await followStore.load();
-    final existing = snap.records[bookId];
-    if (existing == null) return;
-    final updated = Map<String, MangaFollowRecord>.from(snap.records)
-      ..[bookId] = existing.copyWith(notificationsEnabled: enabled);
-    await followStore.save(MangaFollowSnapshot(records: updated));
-  }
+  Future<void> setNotificationsEnabled(String bookId, bool enabled) =>
+      store.serial(() async {
+        final snap = await followStore.load();
+        final existing = snap.records[bookId];
+        if (existing == null) return;
+        final updated = Map<String, MangaFollowRecord>.from(snap.records)
+          ..[bookId] = existing.copyWith(notificationsEnabled: enabled);
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
 
   /// Refreshes a single followed manga's TOC with generation protection so slow
   /// stale responses never overwrite newer successful snapshots (M2-E).
@@ -1230,58 +1232,55 @@ class MangaFollowService {
   }
 
   /// Marks a chapter as actively opened (`reading`), never downgrading `read`.
-  Future<void> markChapterOpened(
-    String bookId,
-    String chapterInternalId,
-  ) async {
-    final snap = await followStore.load();
-    final rec = snap.records[bookId];
-    if (rec == null) return;
-    final next = rec.setChapterReadState(
-      chapterInternalId,
-      ChapterReadState.reading,
-      allowDowngradeFromRead: false,
-    );
-    final updated = Map<String, MangaFollowRecord>.from(snap.records)
-      ..[bookId] = next;
-    await followStore.save(MangaFollowSnapshot(records: updated));
-  }
+  Future<void> markChapterOpened(String bookId, String chapterInternalId) =>
+      store.serial(() async {
+        final snap = await followStore.load();
+        final rec = snap.records[bookId];
+        if (rec == null) return;
+        final next = rec.setChapterReadState(
+          chapterInternalId,
+          ChapterReadState.reading,
+          allowDowngradeFromRead: false,
+        );
+        final updated = Map<String, MangaFollowRecord>.from(snap.records)
+          ..[bookId] = next;
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
 
-  Future<void> markChapterRead(String bookId, String chapterInternalId) async {
-    final snap = await followStore.load();
-    final rec = snap.records[bookId];
-    if (rec == null) return;
-    final next = rec.setChapterReadState(
-      chapterInternalId,
-      ChapterReadState.read,
-    );
-    final updated = Map<String, MangaFollowRecord>.from(snap.records)
-      ..[bookId] = next;
-    await followStore.save(MangaFollowSnapshot(records: updated));
-  }
+  Future<void> markChapterRead(String bookId, String chapterInternalId) =>
+      store.serial(() async {
+        final snap = await followStore.load();
+        final rec = snap.records[bookId];
+        if (rec == null) return;
+        final next = rec.setChapterReadState(
+          chapterInternalId,
+          ChapterReadState.read,
+        );
+        final updated = Map<String, MangaFollowRecord>.from(snap.records)
+          ..[bookId] = next;
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
 
-  Future<void> markChapterUnread(
-    String bookId,
-    String chapterInternalId,
-  ) async {
-    final snap = await followStore.load();
-    final rec = snap.records[bookId];
-    if (rec == null) return;
-    final next = rec.setChapterReadState(
-      chapterInternalId,
-      ChapterReadState.unread,
-    );
-    final updated = Map<String, MangaFollowRecord>.from(snap.records)
-      ..[bookId] = next;
-    await followStore.save(MangaFollowSnapshot(records: updated));
-  }
+  Future<void> markChapterUnread(String bookId, String chapterInternalId) =>
+      store.serial(() async {
+        final snap = await followStore.load();
+        final rec = snap.records[bookId];
+        if (rec == null) return;
+        final next = rec.setChapterReadState(
+          chapterInternalId,
+          ChapterReadState.unread,
+        );
+        final updated = Map<String, MangaFollowRecord>.from(snap.records)
+          ..[bookId] = next;
+        await followStore.save(MangaFollowSnapshot(records: updated));
+      });
 
   /// Resolves an ambiguous chapter match explicitly chosen by the user (M2-D).
   Future<void> resolveAmbiguity({
     required String bookId,
     required String existingChapterId,
     required MangaChapter chosenCandidate,
-  }) async {
+  }) => store.serial(() async {
     final snap = await followStore.load();
     final rec = snap.records[bookId];
     if (rec == null) return;
@@ -1316,13 +1315,13 @@ class MangaFollowService {
         ambiguousMatches: remainingAmbig,
       );
     await followStore.save(MangaFollowSnapshot(records: updated));
-  }
+  });
 
   /// M1 cross-store migration hook: updates follow records when a source is rebound.
   Future<void> migrateSourceReferences(
     String fromSourceId,
     BookSource toSource,
-  ) async {
+  ) => store.serial(() async {
     final snap = await followStore.load();
     if (snap.records.isEmpty) return;
     var changed = false;
@@ -1346,7 +1345,7 @@ class MangaFollowService {
     if (changed) {
       await followStore.save(MangaFollowSnapshot(records: next));
     }
-  }
+  });
 
   Future<int> countFollowedBySources(Set<String> sourceIds) async {
     final snap = await followStore.load();
@@ -1359,13 +1358,55 @@ class MangaFollowService {
     String bookId,
     int gen,
     MangaFollowRecord record,
-  ) async {
+  ) => store.serial(() async {
     if (gen != _refreshGeneration[bookId]) return false;
     final snap = await followStore.load();
     if (gen != _refreshGeneration[bookId]) return false;
+    final existing = snap.records[bookId];
+    // Preserve any concurrent user read-state edits that occurred during network fetch!
+    final mergedRecord = existing == null
+        ? record
+        : _mergeConcurrentReadStates(latestOnDisk: existing, incoming: record);
     final next = Map<String, MangaFollowRecord>.from(snap.records)
-      ..[bookId] = record;
+      ..[bookId] = mergedRecord;
     await followStore.save(MangaFollowSnapshot(records: next));
     return true;
+  });
+
+  static MangaFollowRecord _mergeConcurrentReadStates({
+    required MangaFollowRecord latestOnDisk,
+    required MangaFollowRecord incoming,
+  }) {
+    final diskById = {
+      for (final c in latestOnDisk.chapters) c.internalId: c.readState,
+    };
+    final mergedChapters = incoming.chapters
+        .map((c) {
+          final diskState = diskById[c.internalId];
+          if (diskState == ChapterReadState.read &&
+              c.readState != ChapterReadState.read) {
+            return c.copyWith(readState: ChapterReadState.read);
+          }
+          if (diskState == ChapterReadState.reading &&
+              (c.readState == ChapterReadState.unknown ||
+                  c.readState == ChapterReadState.unread)) {
+            return c.copyWith(readState: ChapterReadState.reading);
+          }
+          return c;
+        })
+        .toList(growable: false);
+    final readIds = {
+      for (final c in mergedChapters)
+        if (c.readState == ChapterReadState.read) c.internalId,
+    };
+    final mergedNew = incoming.newChapterIds
+        .where((id) => !readIds.contains(id))
+        .toList(growable: false);
+    return incoming.copyWith(
+      following: latestOnDisk.following,
+      notificationsEnabled: latestOnDisk.notificationsEnabled,
+      chapters: mergedChapters,
+      newChapterIds: mergedNew,
+    );
   }
 }
