@@ -1,0 +1,1709 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+
+import '../models/book_source.dart';
+import '../models/manga.dart';
+import '../parsers/media_format_utils.dart';
+import '../sources/image_request_headers.dart';
+import '../sources/request_scheduler.dart';
+import '../sources/source_cookie_store.dart';
+import '../storage/library_store.dart';
+import '../storage/media_cache_budget.dart';
+import '../storage/safe_index.dart';
+
+enum OfflineTaskStatus {
+  queued('queued', '等待中'),
+  running('running', '下载中'),
+  pausedByUser('paused', '已暂停'),
+  waitingNetwork('waiting_network', '等待网络'),
+  waitingAuth('waiting_auth', '等待重新授权'),
+  waitingSpace('waiting_space', '存储空间不足'),
+  failed('failed', '下载失败'),
+  completed('completed', '已完成'),
+  cancelled('cancelled', '已取消');
+
+  const OfflineTaskStatus(this.id, this.label);
+  final String id;
+  final String label;
+
+  static OfflineTaskStatus fromId(String? id) => OfflineTaskStatus.values
+      .firstWhere((s) => s.id == id, orElse: () => OfflineTaskStatus.queued);
+
+  bool get isActive =>
+      this == OfflineTaskStatus.queued || this == OfflineTaskStatus.running;
+}
+
+/// Thrown only when tests request a simulated mid-download process crash (M3-B).
+class OfflineSimulatedCrashException implements Exception {
+  const OfflineSimulatedCrashException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// One verified physical comic page stored under `vault/offline/...`.
+/// Never persists credentials, cookies, authorization headers, or signed URLs.
+@immutable
+class OfflinePageRecord {
+  const OfflinePageRecord({
+    required this.pageIndex,
+    required this.relativePath,
+    required this.sizeBytes,
+    required this.sha256Hex,
+    this.mimeType = 'image/png',
+    this.etag,
+    this.verified = true,
+  });
+
+  final int pageIndex;
+  final String relativePath;
+  final int sizeBytes;
+  final String sha256Hex;
+  final String mimeType;
+  final String? etag;
+  final bool verified;
+
+  Map<String, dynamic> toJson() => {
+    'pageIndex': pageIndex,
+    'relativePath': relativePath,
+    'sizeBytes': sizeBytes,
+    'sha256Hex': sha256Hex,
+    'mimeType': mimeType,
+    if (etag != null && etag!.isNotEmpty) 'etag': etag,
+    'verified': verified,
+  };
+
+  factory OfflinePageRecord.fromJson(Map<String, dynamic> json) =>
+      OfflinePageRecord(
+        pageIndex: (json['pageIndex'] as num?)?.toInt() ?? 0,
+        relativePath: json['relativePath'] as String? ?? '',
+        sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+        sha256Hex: json['sha256Hex'] as String? ?? '',
+        mimeType: json['mimeType'] as String? ?? 'image/png',
+        etag: (json['etag'] as String?)?.trim().isNotEmpty == true
+            ? (json['etag'] as String).trim()
+            : null,
+        verified: json['verified'] as bool? ?? false,
+      );
+}
+
+@immutable
+class OfflineIntegrityReport {
+  const OfflineIntegrityReport({
+    required this.healthyPages,
+    required this.missingPages,
+    required this.corruptedPages,
+  });
+
+  final List<int> healthyPages;
+  final List<int> missingPages;
+  final List<int> corruptedPages;
+
+  bool get isHealthy => missingPages.isEmpty && corruptedPages.isEmpty;
+}
+
+/// Completed offline chapter manifest persisted in `offline_manifests.json`.
+@immutable
+class OfflineChapterManifest {
+  const OfflineChapterManifest({
+    required this.bookId,
+    required this.sourceId,
+    required this.chapterId,
+    required this.chapterTitle,
+    required this.chapterUrl,
+    required this.chapterKey,
+    required this.contentVersion,
+    this.orderIndex = 0,
+    required this.totalPages,
+    required this.totalBytes,
+    required this.completedAt,
+    required this.pages,
+    this.completed = true,
+  });
+
+  final String bookId;
+  final String sourceId;
+  final String chapterId;
+  final String chapterTitle;
+  final String chapterUrl;
+  final String chapterKey;
+  final int contentVersion;
+  final int orderIndex;
+  final int totalPages;
+  final int totalBytes;
+  final DateTime completedAt;
+  final List<OfflinePageRecord> pages;
+  final bool completed;
+
+  String get manifestKey => '$bookId|$chapterId';
+
+  Future<OfflineIntegrityReport> verifyFilesOnDisk(Directory vaultRoot) async {
+    final healthy = <int>[];
+    final missing = <int>[];
+    final corrupted = <int>[];
+
+    for (final page in pages) {
+      final abs = _safeResolve(vaultRoot, page.relativePath);
+      if (abs == null) {
+        corrupted.add(page.pageIndex);
+        continue;
+      }
+      final f = File(abs);
+      if (!await f.exists()) {
+        missing.add(page.pageIndex);
+        continue;
+      }
+      final len = await f.length();
+      if (len <= 0 || (page.sizeBytes > 0 && len != page.sizeBytes)) {
+        corrupted.add(page.pageIndex);
+        continue;
+      }
+      final hash = await LibraryStore.computeFileSha256(f);
+      if (page.sha256Hex.isNotEmpty && hash != page.sha256Hex) {
+        corrupted.add(page.pageIndex);
+        continue;
+      }
+      healthy.add(page.pageIndex);
+    }
+
+    return OfflineIntegrityReport(
+      healthyPages: healthy,
+      missingPages: missing,
+      corruptedPages: corrupted,
+    );
+  }
+
+  OfflineChapterManifest copyWith({
+    String? sourceId,
+    String? chapterTitle,
+    String? chapterUrl,
+    int? orderIndex,
+    int? totalBytes,
+    List<OfflinePageRecord>? pages,
+    bool? completed,
+  }) => OfflineChapterManifest(
+    bookId: bookId,
+    sourceId: sourceId ?? this.sourceId,
+    chapterId: chapterId,
+    chapterTitle: chapterTitle ?? this.chapterTitle,
+    chapterUrl: chapterUrl ?? this.chapterUrl,
+    chapterKey: chapterKey,
+    contentVersion: contentVersion,
+    orderIndex: orderIndex ?? this.orderIndex,
+    totalPages: totalPages,
+    totalBytes: totalBytes ?? this.totalBytes,
+    completedAt: completedAt,
+    pages: pages ?? this.pages,
+    completed: completed ?? this.completed,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'bookId': bookId,
+    'sourceId': sourceId,
+    'chapterId': chapterId,
+    'chapterTitle': chapterTitle,
+    'chapterUrl': chapterUrl,
+    'chapterKey': chapterKey,
+    'contentVersion': contentVersion,
+    'orderIndex': orderIndex,
+    'totalPages': totalPages,
+    'totalBytes': totalBytes,
+    'completedAt': completedAt.toIso8601String(),
+    'pages': pages.map((p) => p.toJson()).toList(),
+    'completed': completed,
+  };
+
+  factory OfflineChapterManifest.fromJson(Map<String, dynamic> json) =>
+      OfflineChapterManifest(
+        bookId: json['bookId'] as String? ?? '',
+        sourceId: json['sourceId'] as String? ?? '',
+        chapterId: json['chapterId'] as String? ?? '',
+        chapterTitle: json['chapterTitle'] as String? ?? '',
+        chapterUrl: json['chapterUrl'] as String? ?? '',
+        chapterKey: json['chapterKey'] as String? ?? '',
+        contentVersion: (json['contentVersion'] as num?)?.toInt() ?? 1,
+        orderIndex: (json['orderIndex'] as num?)?.toInt() ?? 0,
+        totalPages: (json['totalPages'] as num?)?.toInt() ?? 0,
+        totalBytes: (json['totalBytes'] as num?)?.toInt() ?? 0,
+        completedAt:
+            DateTime.tryParse(json['completedAt'] as String? ?? '') ??
+            DateTime.now(),
+        pages: (json['pages'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .map(OfflinePageRecord.fromJson)
+            .toList(growable: false),
+        completed: json['completed'] as bool? ?? false,
+      );
+}
+
+@immutable
+class OfflineManifestSnapshot {
+  const OfflineManifestSnapshot({
+    this.schemaVersion = currentSchemaVersion,
+    this.manifests = const <String, OfflineChapterManifest>{},
+  });
+
+  static const int currentSchemaVersion = 1;
+
+  final int schemaVersion;
+  final Map<String, OfflineChapterManifest> manifests;
+
+  OfflineChapterManifest? find(String bookId, String chapterId) =>
+      manifests['$bookId|$chapterId'];
+
+  List<OfflineChapterManifest> chaptersForBook(String bookId) {
+    final list = manifests.values
+        .where((m) => m.bookId == bookId && m.completed)
+        .toList();
+    list.sort((a, b) {
+      final ord = a.orderIndex.compareTo(b.orderIndex);
+      return ord != 0 ? ord : a.chapterId.compareTo(b.chapterId);
+    });
+    return list;
+  }
+
+  Map<String, dynamic> toJson() => {
+    'v': schemaVersion,
+    'manifests': {for (final e in manifests.entries) e.key: e.value.toJson()},
+  };
+
+  factory OfflineManifestSnapshot.fromJson(Map<String, dynamic> json) {
+    final v = (json['v'] as num?)?.toInt() ?? 1;
+    if (v > currentSchemaVersion) {
+      throw FormatException('不支持的离线清单格式版本：$v');
+    }
+    final raw = json['manifests'];
+    final map = <String, OfflineChapterManifest>{};
+    if (raw is Map) {
+      raw.forEach((k, value) {
+        if (value is Map) {
+          final m = OfflineChapterManifest.fromJson(
+            Map<String, dynamic>.from(value),
+          );
+          if (m.bookId.isNotEmpty && m.chapterId.isNotEmpty) {
+            map[m.manifestKey] = m;
+          }
+        }
+      });
+    }
+    return OfflineManifestSnapshot(schemaVersion: v, manifests: map);
+  }
+}
+
+class OfflineManifestStore {
+  OfflineManifestStore(this.store);
+
+  final LibraryStore store;
+
+  late final _index = SafeIndex<OfflineManifestSnapshot>(
+    _file,
+    (raw) => [
+      OfflineManifestSnapshot.fromJson(jsonDecode(raw) as Map<String, dynamic>),
+    ],
+  );
+
+  bool get recovered => _index.recovered;
+
+  Future<File> _file() async {
+    final vault = await store.vaultDirectory();
+    return File(p.join(vault.path, 'offline_manifests.json'));
+  }
+
+  Future<OfflineManifestSnapshot> load() => store.serial(() async {
+    final rows = await _index.read();
+    return rows.isEmpty ? const OfflineManifestSnapshot() : rows.first;
+  });
+
+  Future<void> save(OfflineManifestSnapshot snapshot) =>
+      store.serial(() => _index.write(jsonEncode(snapshot.toJson())));
+}
+
+/// Persistent download task record (`offline_queue.json`).
+/// Never stores passwords, cookies, authorization headers, or signed image URLs.
+@immutable
+class OfflineDownloadTask {
+  const OfflineDownloadTask({
+    required this.taskKey,
+    required this.bookId,
+    required this.bookTitle,
+    required this.sourceId,
+    required this.chapterId,
+    required this.chapterTitle,
+    required this.chapterUrl,
+    required this.chapterKey,
+    this.contentVersion = 1,
+    this.orderIndex = 0,
+    this.status = OfflineTaskStatus.queued,
+    this.totalPages,
+    this.verifiedPages = const <int, OfflinePageRecord>{},
+    this.failedPageReasons = const <int, String>{},
+    this.retryCount = 0,
+    this.lastError,
+    required this.updatedAt,
+  });
+
+  final String taskKey;
+  final String bookId;
+  final String bookTitle;
+  final String sourceId;
+  final String chapterId;
+  final String chapterTitle;
+  final String chapterUrl;
+  final String chapterKey;
+  final int contentVersion;
+  final int orderIndex;
+  final OfflineTaskStatus status;
+
+  /// Null when total page count is not yet known so UI never renders fake 100%.
+  final int? totalPages;
+  final Map<int, OfflinePageRecord> verifiedPages;
+  final Map<int, String> failedPageReasons;
+  final int retryCount;
+  final String? lastError;
+  final DateTime updatedAt;
+
+  static String computeTaskKey({
+    required String bookId,
+    required String sourceId,
+    required String chapterId,
+    int contentVersion = 1,
+  }) => sha256
+      .convert(utf8.encode('$bookId|$sourceId|$chapterId|v$contentVersion'))
+      .toString()
+      .substring(0, 20);
+
+  /// Returns null when total page count is unknown rather than faking 100%.
+  double? get progressFraction {
+    final total = totalPages;
+    if (total == null || total <= 0) return null;
+    if (status == OfflineTaskStatus.completed) return 1.0;
+    return (verifiedPages.length / total).clamp(0.0, 0.99);
+  }
+
+  int get verifiedBytes =>
+      verifiedPages.values.fold<int>(0, (sum, p) => sum + p.sizeBytes);
+
+  OfflineDownloadTask copyWith({
+    String? sourceId,
+    OfflineTaskStatus? status,
+    int? totalPages,
+    Map<int, OfflinePageRecord>? verifiedPages,
+    Map<int, String>? failedPageReasons,
+    int? retryCount,
+    String? lastError,
+    bool clearLastError = false,
+    DateTime? updatedAt,
+  }) => OfflineDownloadTask(
+    taskKey: taskKey,
+    bookId: bookId,
+    bookTitle: bookTitle,
+    sourceId: sourceId ?? this.sourceId,
+    chapterId: chapterId,
+    chapterTitle: chapterTitle,
+    chapterUrl: chapterUrl,
+    chapterKey: chapterKey,
+    contentVersion: contentVersion,
+    orderIndex: orderIndex,
+    status: status ?? this.status,
+    totalPages: totalPages ?? this.totalPages,
+    verifiedPages: verifiedPages ?? this.verifiedPages,
+    failedPageReasons: failedPageReasons ?? this.failedPageReasons,
+    retryCount: retryCount ?? this.retryCount,
+    lastError: clearLastError ? null : (lastError ?? this.lastError),
+    updatedAt: updatedAt ?? this.updatedAt,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'taskKey': taskKey,
+    'bookId': bookId,
+    'bookTitle': bookTitle,
+    'sourceId': sourceId,
+    'chapterId': chapterId,
+    'chapterTitle': chapterTitle,
+    'chapterUrl': _stripSensitiveQuery(chapterUrl),
+    'chapterKey': chapterKey,
+    'contentVersion': contentVersion,
+    'orderIndex': orderIndex,
+    'status': status.id,
+    if (totalPages != null) 'totalPages': totalPages,
+    'verifiedPages': {
+      for (final e in verifiedPages.entries) e.key.toString(): e.value.toJson(),
+    },
+    if (failedPageReasons.isNotEmpty)
+      'failedPageReasons': {
+        for (final e in failedPageReasons.entries) e.key.toString(): e.value,
+      },
+    'retryCount': retryCount,
+    if (lastError != null && lastError!.isNotEmpty) 'lastError': lastError,
+    'updatedAt': updatedAt.toIso8601String(),
+  };
+
+  factory OfflineDownloadTask.fromJson(Map<String, dynamic> json) {
+    final verified = <int, OfflinePageRecord>{};
+    final rawVer = json['verifiedPages'];
+    if (rawVer is Map) {
+      rawVer.forEach((k, v) {
+        final idx = int.tryParse(k.toString());
+        if (idx != null && v is Map) {
+          verified[idx] = OfflinePageRecord.fromJson(
+            Map<String, dynamic>.from(v),
+          );
+        }
+      });
+    }
+    final failed = <int, String>{};
+    final rawFail = json['failedPageReasons'];
+    if (rawFail is Map) {
+      rawFail.forEach((k, v) {
+        final idx = int.tryParse(k.toString());
+        if (idx != null && v != null) failed[idx] = v.toString();
+      });
+    }
+    return OfflineDownloadTask(
+      taskKey: json['taskKey'] as String? ?? '',
+      bookId: json['bookId'] as String? ?? '',
+      bookTitle: json['bookTitle'] as String? ?? '',
+      sourceId: json['sourceId'] as String? ?? '',
+      chapterId: json['chapterId'] as String? ?? '',
+      chapterTitle: json['chapterTitle'] as String? ?? '',
+      chapterUrl: json['chapterUrl'] as String? ?? '',
+      chapterKey: json['chapterKey'] as String? ?? '',
+      contentVersion: (json['contentVersion'] as num?)?.toInt() ?? 1,
+      orderIndex: (json['orderIndex'] as num?)?.toInt() ?? 0,
+      status: OfflineTaskStatus.fromId(json['status'] as String?),
+      totalPages: (json['totalPages'] as num?)?.toInt(),
+      verifiedPages: verified,
+      failedPageReasons: failed,
+      retryCount: (json['retryCount'] as num?)?.toInt() ?? 0,
+      lastError: json['lastError'] as String?,
+      updatedAt:
+          DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
+          DateTime.now(),
+    );
+  }
+}
+
+@immutable
+class OfflineQueueSnapshot {
+  const OfflineQueueSnapshot({
+    this.schemaVersion = currentSchemaVersion,
+    this.tasks = const <String, OfflineDownloadTask>{},
+  });
+
+  static const int currentSchemaVersion = 1;
+
+  final int schemaVersion;
+  final Map<String, OfflineDownloadTask> tasks;
+
+  Map<String, dynamic> toJson() => {
+    'v': schemaVersion,
+    'tasks': {for (final e in tasks.entries) e.key: e.value.toJson()},
+  };
+
+  factory OfflineQueueSnapshot.fromJson(Map<String, dynamic> json) {
+    final v = (json['v'] as num?)?.toInt() ?? 1;
+    if (v > currentSchemaVersion) {
+      throw FormatException('不支持的下载队列格式版本：$v');
+    }
+    final raw = json['tasks'];
+    final map = <String, OfflineDownloadTask>{};
+    if (raw is Map) {
+      raw.forEach((k, value) {
+        if (value is Map) {
+          final task = OfflineDownloadTask.fromJson(
+            Map<String, dynamic>.from(value),
+          );
+          if (task.taskKey.isNotEmpty) map[task.taskKey] = task;
+        }
+      });
+    }
+    return OfflineQueueSnapshot(schemaVersion: v, tasks: map);
+  }
+}
+
+class OfflineQueueStore {
+  OfflineQueueStore(this.store);
+
+  final LibraryStore store;
+
+  late final _index = SafeIndex<OfflineQueueSnapshot>(
+    _file,
+    (raw) => [
+      OfflineQueueSnapshot.fromJson(jsonDecode(raw) as Map<String, dynamic>),
+    ],
+  );
+
+  bool get recovered => _index.recovered;
+
+  Future<File> _file() async {
+    final vault = await store.vaultDirectory();
+    return File(p.join(vault.path, 'offline_queue.json'));
+  }
+
+  Future<OfflineQueueSnapshot> load() => store.serial(() async {
+    final rows = await _index.read();
+    return rows.isEmpty ? const OfflineQueueSnapshot() : rows.first;
+  });
+
+  Future<void> save(OfflineQueueSnapshot snapshot) =>
+      store.serial(() => _index.write(jsonEncode(snapshot.toJson())));
+}
+
+@immutable
+class OfflineRepairReport {
+  const OfflineRepairReport({
+    required this.repairedPages,
+    required this.failedPages,
+  });
+
+  final List<int> repairedPages;
+  final Map<int, String> failedPages;
+}
+
+typedef OfflinePageListResolver = Future<List<MangaImage>> Function(
+  OfflineDownloadTask task,
+  RequestToken token,
+);
+
+/// Persistent offline manga download queue, chunked verified storage,
+/// conditional HTTP Range resume, single-page repair, and capacity accounting.
+class OfflineDownloadManager {
+  OfflineDownloadManager({
+    required this.store,
+    required this.pageListResolver,
+    required this.sourceLookup,
+    http.Client? httpClient,
+    SourceRequestScheduler? scheduler,
+    this.cookieStore,
+    String Function()? globalUserAgentProvider,
+    this.availableSpaceProvider,
+    this.minFreeSpaceMarginBytes = 64 * 1024,
+    this.maxRetriesPerPage = 2,
+  }) : _http = httpClient ?? http.Client(),
+       _scheduler = scheduler ?? SourceRequestScheduler(),
+       _globalUa = globalUserAgentProvider;
+
+  final LibraryStore store;
+  final OfflinePageListResolver pageListResolver;
+  final BookSource? Function(String sourceId) sourceLookup;
+  final http.Client _http;
+  final SourceRequestScheduler _scheduler;
+  final SourceCookieStore? cookieStore;
+  final String Function()? _globalUa;
+  final Future<int> Function()? availableSpaceProvider;
+  final int minFreeSpaceMarginBytes;
+  final int maxRetriesPerPage;
+
+  late final OfflineManifestStore manifestStore = OfflineManifestStore(store);
+  late final OfflineQueueStore queueStore = OfflineQueueStore(store);
+
+  final Map<String, RequestToken> _activeTokens = <String, RequestToken>{};
+  final Set<String> _cancelledKeys = <String>{};
+
+  /// Reconciles persisted queue & manifests against actual files on disk on startup:
+  /// - Running tasks become queued with all verified pages retained (zero re-download).
+  /// - User-paused tasks stay pausedByUser until explicitly resumed.
+  /// - Manifests whose files disappeared are marked incomplete so no false "downloaded" badge exists.
+  Future<void> recoverOnStartup() async {
+    final vault = await store.vaultDirectory();
+
+    // 1. Reconcile queue tasks.
+    final qSnap = await queueStore.load();
+    var qChanged = false;
+    final nextTasks = <String, OfflineDownloadTask>{};
+    for (final entry in qSnap.tasks.entries) {
+      var task = entry.value;
+      final keptVerified = <int, OfflinePageRecord>{};
+      for (final pe in task.verifiedPages.entries) {
+        final abs = _safeResolve(vault, pe.value.relativePath);
+        if (abs == null) continue;
+        final f = File(abs);
+        if (await f.exists()) {
+          final hash = await LibraryStore.computeFileSha256(f);
+          if (hash == pe.value.sha256Hex) {
+            keptVerified[pe.key] = pe.value;
+          }
+        }
+      }
+      if (keptVerified.length != task.verifiedPages.length) {
+        task = task.copyWith(verifiedPages: keptVerified);
+        qChanged = true;
+      }
+      if (task.status == OfflineTaskStatus.running) {
+        task = task.copyWith(
+          status: OfflineTaskStatus.queued,
+          updatedAt: DateTime.now(),
+        );
+        qChanged = true;
+      }
+      nextTasks[entry.key] = task;
+    }
+    if (qChanged) {
+      await queueStore.save(OfflineQueueSnapshot(tasks: nextTasks));
+    }
+
+    // 2. Reconcile manifests against actual files on disk.
+    final mSnap = await manifestStore.load();
+    var mChanged = false;
+    final nextManifests = <String, OfflineChapterManifest>{};
+    for (final entry in mSnap.manifests.entries) {
+      final m = entry.value;
+      var anyExists = false;
+      for (final page in m.pages) {
+        final abs = _safeResolve(vault, page.relativePath);
+        if (abs != null && await File(abs).exists()) {
+          anyExists = true;
+          break;
+        }
+      }
+      if (!anyExists && m.pages.isNotEmpty) {
+        mChanged = true;
+        continue; // Drop ghost manifest with zero files on disk.
+      }
+      nextManifests[entry.key] = m;
+    }
+    if (mChanged) {
+      await manifestStore.save(
+        OfflineManifestSnapshot(manifests: nextManifests),
+      );
+    }
+  }
+
+  /// Idempotently enqueues a chapter download (deduped by bookId+sourceId+chapterId+contentVersion).
+  Future<OfflineDownloadTask> enqueueChapter({
+    required String bookId,
+    required String bookTitle,
+    required String sourceId,
+    required String chapterId,
+    required String chapterTitle,
+    required String chapterUrl,
+    String? chapterKey,
+    int contentVersion = 1,
+    int orderIndex = 0,
+  }) async {
+    final taskKey = OfflineDownloadTask.computeTaskKey(
+      bookId: bookId,
+      sourceId: sourceId,
+      chapterId: chapterId,
+      contentVersion: contentVersion,
+    );
+    _cancelledKeys.remove(taskKey);
+    final snap = await queueStore.load();
+    final existing = snap.tasks[taskKey];
+    if (existing != null &&
+        (existing.status.isActive ||
+            existing.status == OfflineTaskStatus.completed)) {
+      return existing;
+    }
+    final effKey = (chapterKey != null && chapterKey.isNotEmpty)
+        ? chapterKey
+        : sha256
+              .convert(
+                utf8.encode(chapterUrl.isNotEmpty ? chapterUrl : chapterTitle),
+              )
+              .toString();
+    final task = OfflineDownloadTask(
+      taskKey: taskKey,
+      bookId: bookId,
+      bookTitle: bookTitle,
+      sourceId: sourceId,
+      chapterId: chapterId,
+      chapterTitle: chapterTitle,
+      chapterUrl: chapterUrl,
+      chapterKey: effKey,
+      contentVersion: contentVersion,
+      orderIndex: orderIndex,
+      status: OfflineTaskStatus.queued,
+      verifiedPages: existing?.verifiedPages ?? const {},
+      updatedAt: DateTime.now(),
+    );
+    final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
+      ..[taskKey] = task;
+    await queueStore.save(OfflineQueueSnapshot(tasks: next));
+    return task;
+  }
+
+  Future<void> pauseTask(String taskKey) async {
+    _activeTokens.remove(taskKey)?.cancel(reason: 'user_paused');
+    final snap = await queueStore.load();
+    final task = snap.tasks[taskKey];
+    if (task == null || task.status == OfflineTaskStatus.completed) return;
+    final updated = task.copyWith(
+      status: OfflineTaskStatus.pausedByUser,
+      updatedAt: DateTime.now(),
+    );
+    await _saveTask(updated);
+  }
+
+  Future<void> resumeTask(String taskKey) async {
+    _cancelledKeys.remove(taskKey);
+    final snap = await queueStore.load();
+    final task = snap.tasks[taskKey];
+    if (task == null || task.status == OfflineTaskStatus.completed) return;
+    final updated = task.copyWith(
+      status: OfflineTaskStatus.queued,
+      clearLastError: true,
+      updatedAt: DateTime.now(),
+    );
+    await _saveTask(updated);
+  }
+
+  Future<void> cancelTask(String taskKey) async {
+    _cancelledKeys.add(taskKey);
+    _activeTokens.remove(taskKey)?.cancel(reason: 'user_cancelled');
+    final vault = await store.vaultDirectory();
+    final tmpDir = _tempDirFor(vault, taskKey);
+    if (await tmpDir.exists() && !MediaCacheBudget.busy(tmpDir.path)) {
+      try {
+        await tmpDir.delete(recursive: true);
+      } catch (_) {}
+    }
+    final snap = await queueStore.load();
+    final task = snap.tasks[taskKey];
+    if (task == null) return;
+    await _saveTask(
+      task.copyWith(
+        status: OfflineTaskStatus.cancelled,
+        updatedAt: DateTime.now(),
+      ),
+    );
+  }
+
+  /// Executes [taskKey] downloading only unverified pages, validating every
+  /// response, supporting conditional Range resume, and atomically publishing
+  /// the completed manifest only after every page is verified on disk.
+  Future<OfflineDownloadTask> runTask(
+    String taskKey, {
+    RequestToken? parentToken,
+    @visibleForTesting int? abortAfterPageWithPartialNext,
+  }) async {
+    final snap = await queueStore.load();
+    final initial = snap.tasks[taskKey];
+    if (initial == null) throw StateError('未找到下载任务：$taskKey');
+    var task = initial;
+    if (task.status == OfflineTaskStatus.cancelled ||
+        _cancelledKeys.contains(taskKey)) {
+      return task;
+    }
+
+    final token =
+        parentToken?.createChild(suffix: taskKey) ??
+        RequestToken(
+          taskId: 'offline_$taskKey',
+          groupId: 'source_${task.sourceId}',
+        );
+    _activeTokens[taskKey] = token;
+
+    final vault = await store.vaultDirectory();
+    final tmpDir = _tempDirFor(vault, taskKey);
+    final finalDir = _finalDirFor(vault, task);
+    await tmpDir.create(recursive: true);
+    await finalDir.create(recursive: true);
+    MediaCacheBudget.track(tmpDir);
+
+    try {
+      task = task.copyWith(
+        status: OfflineTaskStatus.running,
+        clearLastError: true,
+        updatedAt: DateTime.now(),
+      );
+      await _saveTask(task);
+
+      final images = await _scheduler.run<List<MangaImage>>(
+        sourceId: task.sourceId.isEmpty ? '_offline' : task.sourceId,
+        priority: RequestPriority.background,
+        token: token,
+        action: () => pageListResolver(task, token),
+      );
+      if (token.isCancelled || _cancelledKeys.contains(taskKey)) {
+        return (await queueStore.load()).tasks[taskKey] ?? task;
+      }
+      if (images.isEmpty) {
+        task = task.copyWith(
+          status: OfflineTaskStatus.failed,
+          lastError: '章节未解析到图片',
+          updatedAt: DateTime.now(),
+        );
+        await _saveTask(task);
+        return task;
+      }
+
+      task = task.copyWith(
+        totalPages: images.length,
+        updatedAt: DateTime.now(),
+      );
+      await _saveTask(task);
+
+      final verified = Map<int, OfflinePageRecord>.from(task.verifiedPages);
+      final failedReasons = Map<int, String>.from(task.failedPageReasons);
+      var retryCount = task.retryCount;
+
+      for (var i = 0; i < images.length; i++) {
+        if (token.isCancelled || _cancelledKeys.contains(taskKey)) {
+          return (await queueStore.load()).tasks[taskKey] ?? task;
+        }
+        // Already verified on disk -> ZERO extra downloads!
+        final existingPage = verified[i];
+        if (existingPage != null) {
+          final abs = _safeResolve(vault, existingPage.relativePath);
+          if (abs != null && await File(abs).exists()) {
+            failedReasons.remove(i);
+            continue;
+          }
+          verified.remove(i);
+        }
+
+        // Check space budget before writing next page.
+        if (availableSpaceProvider != null) {
+          final avail = await availableSpaceProvider!();
+          if (avail < minFreeSpaceMarginBytes) {
+            task = task.copyWith(
+              status: OfflineTaskStatus.waitingSpace,
+              verifiedPages: verified,
+              failedPageReasons: failedReasons,
+              lastError: '可用存储空间不足，请清理缓存后继续',
+              updatedAt: DateTime.now(),
+            );
+            await _saveTask(task);
+            return task;
+          }
+        }
+
+        // Simulated abrupt crash after N verified pages + half-written page N (M3-B).
+        if (abortAfterPageWithPartialNext != null &&
+            i == abortAfterPageWithPartialNext) {
+          await _writePartialForCrashSimulation(
+            image: images[i],
+            source: sourceLookup(task.sourceId),
+            partFile: File(p.join(tmpDir.path, 'p${_pad(i)}.part')),
+            token: token,
+          );
+          task = task.copyWith(
+            verifiedPages: verified,
+            updatedAt: DateTime.now(),
+          );
+          await _saveTask(task);
+          throw OfflineSimulatedCrashException('模拟在第 ${i + 1} 页写入一半时进程中断');
+        }
+
+        final pageOutcome = await _downloadSinglePage(
+          task: task,
+          pageIndex: i,
+          image: images[i],
+          vault: vault,
+          tmpDir: tmpDir,
+          finalDir: finalDir,
+          token: token,
+        );
+
+        retryCount += pageOutcome.retriesUsed;
+
+        if (token.isCancelled || _cancelledKeys.contains(taskKey)) {
+          return (await queueStore.load()).tasks[taskKey] ?? task;
+        }
+
+        if (pageOutcome.authRequired) {
+          task = task.copyWith(
+            status: OfflineTaskStatus.waitingAuth,
+            verifiedPages: verified,
+            failedPageReasons: {...failedReasons, i: pageOutcome.error!},
+            retryCount: retryCount,
+            lastError: pageOutcome.error,
+            updatedAt: DateTime.now(),
+          );
+          await _saveTask(task);
+          return task;
+        }
+        if (pageOutcome.spaceExhausted) {
+          task = task.copyWith(
+            status: OfflineTaskStatus.waitingSpace,
+            verifiedPages: verified,
+            failedPageReasons: {...failedReasons, i: pageOutcome.error!},
+            retryCount: retryCount,
+            lastError: pageOutcome.error,
+            updatedAt: DateTime.now(),
+          );
+          await _saveTask(task);
+          return task;
+        }
+        if (pageOutcome.record != null) {
+          verified[i] = pageOutcome.record!;
+          failedReasons.remove(i);
+          task = task.copyWith(
+            verifiedPages: verified,
+            failedPageReasons: failedReasons,
+            retryCount: retryCount,
+            updatedAt: DateTime.now(),
+          );
+          await _saveTask(task);
+        } else {
+          failedReasons[i] = pageOutcome.error ?? '下载失败';
+        }
+      }
+
+      if (failedReasons.isNotEmpty || verified.length != images.length) {
+        task = task.copyWith(
+          status: OfflineTaskStatus.failed,
+          verifiedPages: verified,
+          failedPageReasons: failedReasons,
+          retryCount: retryCount,
+          lastError: '有 ${failedReasons.length} 页下载失败，可单独重试失败项',
+          updatedAt: DateTime.now(),
+        );
+        await _saveTask(task);
+        return task;
+      }
+
+      // Final existence + digest verification before publishing manifest!
+      final orderedPages = [
+        for (var i = 0; i < images.length; i++) verified[i]!,
+      ];
+      final totalBytes = orderedPages.fold<int>(0, (s, p) => s + p.sizeBytes);
+      final manifest = OfflineChapterManifest(
+        bookId: task.bookId,
+        sourceId: task.sourceId,
+        chapterId: task.chapterId,
+        chapterTitle: task.chapterTitle,
+        chapterUrl: _stripSensitiveQuery(task.chapterUrl),
+        chapterKey: task.chapterKey,
+        contentVersion: task.contentVersion,
+        orderIndex: task.orderIndex,
+        totalPages: orderedPages.length,
+        totalBytes: totalBytes,
+        completedAt: DateTime.now(),
+        pages: orderedPages,
+        completed: true,
+      );
+      final integrity = await manifest.verifyFilesOnDisk(vault);
+      if (!integrity.isHealthy) {
+        task = task.copyWith(
+          status: OfflineTaskStatus.failed,
+          verifiedPages: verified,
+          lastError:
+              '落盘复核失败，缺少或损坏页：${integrity.missingPages + integrity.corruptedPages}',
+          updatedAt: DateTime.now(),
+        );
+        await _saveTask(task);
+        return task;
+      }
+
+      // Guard against late publish after cancellation!
+      if (_cancelledKeys.contains(taskKey) || token.isCancelled) {
+        return (await queueStore.load()).tasks[taskKey] ?? task;
+      }
+
+      final mSnap = await manifestStore.load();
+      final nextManifests = Map<String, OfflineChapterManifest>.from(
+        mSnap.manifests,
+      )..[manifest.manifestKey] = manifest;
+      await manifestStore.save(
+        OfflineManifestSnapshot(manifests: nextManifests),
+      );
+
+      task = task.copyWith(
+        status: OfflineTaskStatus.completed,
+        verifiedPages: verified,
+        failedPageReasons: const {},
+        retryCount: retryCount,
+        clearLastError: true,
+        updatedAt: DateTime.now(),
+      );
+      await _saveTask(task);
+
+      // Clean temp dir after successful publish.
+      try {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      } catch (_) {}
+
+      return task;
+    } on RequestCancelledException {
+      return (await queueStore.load()).tasks[taskKey] ?? task;
+    } finally {
+      MediaCacheBudget.release(tmpDir);
+      if (identical(_activeTokens[taskKey], token)) {
+        _activeTokens.remove(taskKey);
+      }
+    }
+  }
+
+  /// Repairs ONLY missing or corrupted pages of a previously downloaded chapter (M3-D).
+  Future<OfflineRepairReport> repairChapter({
+    required String bookId,
+    required String chapterId,
+    RequestToken? token,
+  }) async {
+    final vault = await store.vaultDirectory();
+    final mSnap = await manifestStore.load();
+    final manifest = mSnap.find(bookId, chapterId);
+    if (manifest == null) {
+      throw StateError('未找到离线章节清单');
+    }
+    final integrity = await manifest.verifyFilesOnDisk(vault);
+    final toFix = <int>{
+      ...integrity.missingPages,
+      ...integrity.corruptedPages,
+    }.toList()..sort();
+    if (toFix.isEmpty) {
+      return const OfflineRepairReport(repairedPages: [], failedPages: {});
+    }
+
+    final reqToken =
+        token ?? RequestToken(timeout: const Duration(seconds: 45));
+    final stubTask = OfflineDownloadTask(
+      taskKey: OfflineDownloadTask.computeTaskKey(
+        bookId: bookId,
+        sourceId: manifest.sourceId,
+        chapterId: chapterId,
+        contentVersion: manifest.contentVersion,
+      ),
+      bookId: bookId,
+      bookTitle: '',
+      sourceId: manifest.sourceId,
+      chapterId: chapterId,
+      chapterTitle: manifest.chapterTitle,
+      chapterUrl: manifest.chapterUrl,
+      chapterKey: manifest.chapterKey,
+      contentVersion: manifest.contentVersion,
+      updatedAt: DateTime.now(),
+    );
+    final images = await pageListResolver(stubTask, reqToken);
+    final tmpDir = _tempDirFor(vault, '${stubTask.taskKey}_repair');
+    final finalDir = _finalDirFor(vault, stubTask);
+    await tmpDir.create(recursive: true);
+    await finalDir.create(recursive: true);
+    MediaCacheBudget.track(tmpDir);
+
+    final repaired = <int>[];
+    final failed = <int, String>{};
+    final updatedPages = List<OfflinePageRecord>.from(manifest.pages);
+
+    try {
+      for (final idx in toFix) {
+        if (idx < 0 || idx >= images.length) {
+          failed[idx] = '页码超出目录范围';
+          continue;
+        }
+        final res = await _downloadSinglePage(
+          task: stubTask,
+          pageIndex: idx,
+          image: images[idx],
+          vault: vault,
+          tmpDir: tmpDir,
+          finalDir: finalDir,
+          token: reqToken,
+        );
+        if (res.record != null) {
+          final slot = updatedPages.indexWhere((p) => p.pageIndex == idx);
+          if (slot >= 0) {
+            updatedPages[slot] = res.record!;
+          } else {
+            updatedPages.add(res.record!);
+          }
+          repaired.add(idx);
+        } else {
+          failed[idx] = res.error ?? '修复失败';
+        }
+      }
+      updatedPages.sort((a, b) => a.pageIndex.compareTo(b.pageIndex));
+      final nextTotalBytes = updatedPages.fold<int>(
+        0,
+        (sum, item) => sum + item.sizeBytes,
+      );
+      final nextManifest = manifest.copyWith(
+        pages: updatedPages,
+        totalBytes: nextTotalBytes,
+      );
+      final nextMap = Map<String, OfflineChapterManifest>.from(mSnap.manifests)
+        ..[manifest.manifestKey] = nextManifest;
+      await manifestStore.save(OfflineManifestSnapshot(manifests: nextMap));
+      return OfflineRepairReport(repairedPages: repaired, failedPages: failed);
+    } finally {
+      MediaCacheBudget.release(tmpDir);
+      try {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  /// Removes a single offline chapter's files and manifest without touching book records.
+  Future<int> deleteOfflineChapter(String bookId, String chapterId) async {
+    final vault = await store.vaultDirectory();
+    final mSnap = await manifestStore.load();
+    final key = '$bookId|$chapterId';
+    final manifest = mSnap.manifests[key];
+    var reclaimed = 0;
+
+    // Cancel any active queue task for this chapter first.
+    final qSnap = await queueStore.load();
+    final nextTasks = Map<String, OfflineDownloadTask>.from(qSnap.tasks);
+    final matchingTaskKeys = qSnap.tasks.values
+        .where((t) => t.bookId == bookId && t.chapterId == chapterId)
+        .map((t) => t.taskKey)
+        .toList();
+    for (final tk in matchingTaskKeys) {
+      _cancelledKeys.add(tk);
+      _activeTokens.remove(tk)?.cancel(reason: 'chapter_deleted');
+      nextTasks.remove(tk);
+      final tmp = _tempDirFor(vault, tk);
+      if (await tmp.exists()) {
+        try {
+          await tmp.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
+    if (matchingTaskKeys.isNotEmpty) {
+      await queueStore.save(OfflineQueueSnapshot(tasks: nextTasks));
+    }
+
+    if (manifest != null) {
+      for (final page in manifest.pages) {
+        final abs = _safeResolve(vault, page.relativePath);
+        if (abs == null) continue;
+        final f = File(abs);
+        if (await f.exists()) {
+          reclaimed += await f.length();
+          await f.delete();
+        }
+      }
+      final nextManifests = Map<String, OfflineChapterManifest>.from(
+        mSnap.manifests,
+      )..remove(key);
+      await manifestStore.save(
+        OfflineManifestSnapshot(manifests: nextManifests),
+      );
+    }
+    return reclaimed;
+  }
+
+  /// Removes all offline chapters belonging to [bookId] without touching the book itself.
+  Future<int> deleteOfflineBook(String bookId) async {
+    final mSnap = await manifestStore.load();
+    final chapterIds = mSnap.manifests.values
+        .where((m) => m.bookId == bookId)
+        .map((m) => m.chapterId)
+        .toList();
+    var reclaimed = 0;
+    for (final cid in chapterIds) {
+      reclaimed += await deleteOfflineChapter(bookId, cid);
+    }
+    return reclaimed;
+  }
+
+  Future<void> migrateSourceReferences(
+    String fromSourceId,
+    BookSource toSource,
+  ) async {
+    final mSnap = await manifestStore.load();
+    var mChanged = false;
+    final nextM = <String, OfflineChapterManifest>{};
+    mSnap.manifests.forEach((k, m) {
+      if (m.sourceId == fromSourceId) {
+        mChanged = true;
+        nextM[k] = m.copyWith(sourceId: toSource.id);
+      } else {
+        nextM[k] = m;
+      }
+    });
+    if (mChanged) {
+      await manifestStore.save(OfflineManifestSnapshot(manifests: nextM));
+    }
+
+    final qSnap = await queueStore.load();
+    var qChanged = false;
+    final nextQ = <String, OfflineDownloadTask>{};
+    qSnap.tasks.forEach((k, t) {
+      if (t.sourceId == fromSourceId) {
+        qChanged = true;
+        nextQ[k] = t.copyWith(
+          sourceId: toSource.id,
+          status: t.status.isActive ? OfflineTaskStatus.waitingAuth : t.status,
+          lastError: t.status.isActive ? '书源已重绑，请重新授权后继续下载' : t.lastError,
+        );
+      } else {
+        nextQ[k] = t;
+      }
+    });
+    if (qChanged) {
+      await queueStore.save(OfflineQueueSnapshot(tasks: nextQ));
+    }
+  }
+
+  Future<({int chapterCount, int bytes})> countImpactBySources(
+    Set<String> sourceIds,
+  ) async {
+    final mSnap = await manifestStore.load();
+    var count = 0;
+    var bytes = 0;
+    for (final m in mSnap.manifests.values) {
+      if (m.completed && sourceIds.contains(m.sourceId)) {
+        count++;
+        bytes += m.totalBytes;
+      }
+    }
+    return (chapterCount: count, bytes: bytes);
+  }
+
+  Future<void> _writePartialForCrashSimulation({
+    required MangaImage image,
+    required BookSource? source,
+    required File partFile,
+    required RequestToken token,
+  }) async {
+    final resolved = ImageRequestHeaders.resolve(
+      imageUrl: image.url,
+      source: source,
+      perImageHeaders: image.headers,
+      cookieStore: cookieStore,
+      globalDefaultUserAgent: _globalUa?.call() ?? '',
+    );
+    final req = http.Request('GET', Uri.parse(resolved.url))
+      ..headers.addAll(resolved.headers);
+    final resp = await http.Response.fromStream(await _http.send(req));
+    final half = (resp.bodyBytes.length ~/ 2).clamp(1, resp.bodyBytes.length);
+    await partFile.writeAsBytes(resp.bodyBytes.sublist(0, half), flush: true);
+    final etag = resp.headers['etag'];
+    if (etag != null && etag.isNotEmpty) {
+      await File('${partFile.path}.etag').writeAsString(etag, flush: true);
+    }
+  }
+
+  Future<_SinglePageDownloadResult> _downloadSinglePage({
+    required OfflineDownloadTask task,
+    required int pageIndex,
+    required MangaImage image,
+    required Directory vault,
+    required Directory tmpDir,
+    required Directory finalDir,
+    required RequestToken token,
+  }) async {
+    final source = sourceLookup(task.sourceId);
+    final resolved = ImageRequestHeaders.resolve(
+      imageUrl: image.url,
+      source: source,
+      perImageHeaders: image.headers,
+      cookieStore: cookieStore,
+      globalDefaultUserAgent: _globalUa?.call() ?? '',
+    );
+
+    final partFile = File(p.join(tmpDir.path, 'p${_pad(pageIndex)}.part'));
+    final etagFile = File('${partFile.path}.etag');
+
+    var attempts = 0;
+    while (true) {
+      attempts++;
+      try {
+        final result = await _scheduler.run<_SinglePageDownloadResult>(
+          sourceId: task.sourceId.isEmpty ? '_offline' : task.sourceId,
+          priority: RequestPriority.background,
+          rateLimited: source?.rateLimitDownload ?? false,
+          token: token,
+          action: () async {
+            final existingPartLen = await partFile.exists()
+                ? await partFile.length()
+                : 0;
+            final savedEtag = await etagFile.exists()
+                ? (await etagFile.readAsString()).trim()
+                : '';
+
+            final req = http.AbortableRequest(
+              'GET',
+              Uri.parse(resolved.url),
+              abortTrigger: token.onCancelled,
+            )..headers.addAll(resolved.headers);
+            if (existingPartLen > 0) {
+              req.headers['Range'] = 'bytes=$existingPartLen-';
+              if (savedEtag.isNotEmpty) {
+                req.headers['If-Range'] = savedEtag;
+              }
+            }
+
+            final streamed = await _http
+                .send(req)
+                .timeout(const Duration(seconds: 25));
+            final code = streamed.statusCode;
+
+            if (code == 401 || code == 403) {
+              await streamed.stream.drain<void>();
+              return _SinglePageDownloadResult.auth(
+                'HTTP $code 授权失效，请重新登录',
+                retriesUsed: attempts - 1,
+              );
+            }
+            if (code == 429 || (code >= 500 && code < 600)) {
+              await streamed.stream.drain<void>();
+              return _SinglePageDownloadResult.retryable(
+                'HTTP $code 服务端限流或异常',
+                retriesUsed: attempts - 1,
+              );
+            }
+            if (code != 200 && code != 206) {
+              await streamed.stream.drain<void>();
+              return _SinglePageDownloadResult.fatal(
+                'HTTP $code 下载失败',
+                retriesUsed: attempts - 1,
+              );
+            }
+
+            final appendMode = code == 206 && existingPartLen > 0;
+            final sink = partFile.openWrite(
+              mode: appendMode ? FileMode.append : FileMode.writeOnly,
+            );
+            var receivedThisHop = 0;
+            try {
+              await for (final chunk in streamed.stream) {
+                if (token.isCancelled) {
+                  throw RequestCancelledException(
+                    taskId: token.taskId,
+                    reason: token.cancelReason,
+                  );
+                }
+                sink.add(chunk);
+                receivedThisHop += chunk.length;
+              }
+              await sink.flush();
+            } finally {
+              await sink.close();
+            }
+
+            final expectedHopLen = streamed.contentLength;
+            if (expectedHopLen != null &&
+                expectedHopLen >= 0 &&
+                receivedThisHop != expectedHopLen) {
+              return _SinglePageDownloadResult.retryable(
+                '响应长度不完整 ($receivedThisHop / $expectedHopLen)',
+                retriesUsed: attempts - 1,
+              );
+            }
+
+            final bytes = await partFile.readAsBytes();
+            if (bytes.isEmpty) {
+              await partFile.delete();
+              return _SinglePageDownloadResult.fatal(
+                '返回空字节，拒绝落盘',
+                retriesUsed: attempts - 1,
+              );
+            }
+            final contentType = (streamed.headers['content-type'] ?? '')
+                .toLowerCase();
+            if (contentType.contains('text/html') ||
+                !MediaFormatUtils.isLikelyImageBytes(bytes)) {
+              await partFile.delete();
+              return _SinglePageDownloadResult.fatal(
+                '响应内容非图片格式（疑似登录页或错误页）',
+                retriesUsed: attempts - 1,
+              );
+            }
+
+            final ext = _extFromBytesOrMime(bytes, contentType);
+            final targetFile = File(
+              p.join(finalDir.path, 'p${_pad(pageIndex)}.$ext'),
+            );
+            final hash = sha256.convert(bytes).toString();
+            try {
+              if (await targetFile.exists()) await targetFile.delete();
+              await partFile.rename(targetFile.path);
+              if (await etagFile.exists()) await etagFile.delete();
+            } catch (e) {
+              return _SinglePageDownloadResult.fatal(
+                '写入或重命名失败：$e',
+                retriesUsed: attempts - 1,
+              );
+            }
+
+            final relPath = p.relative(targetFile.path, from: vault.path);
+            return _SinglePageDownloadResult.ok(
+              OfflinePageRecord(
+                pageIndex: pageIndex,
+                relativePath: relPath,
+                sizeBytes: bytes.length,
+                sha256Hex: hash,
+                mimeType: contentType.isEmpty ? 'image/$ext' : contentType,
+                etag: streamed.headers['etag'],
+                verified: true,
+              ),
+              retriesUsed: attempts - 1,
+            );
+          },
+        );
+
+        if (!result.shouldRetry || attempts > maxRetriesPerPage) {
+          return result;
+        }
+        await Future<void>.delayed(Duration(milliseconds: 50 * attempts));
+      } on RequestCancelledException {
+        rethrow;
+      } on FileSystemException catch (e) {
+        final msg = e.toString().toLowerCase();
+        if (msg.contains('no space') || msg.contains('disk full')) {
+          return _SinglePageDownloadResult.space(
+            '磁盘空间不足：$e',
+            retriesUsed: attempts - 1,
+          );
+        }
+        if (attempts > maxRetriesPerPage) {
+          return _SinglePageDownloadResult.fatal(
+            '存储异常：$e',
+            retriesUsed: attempts - 1,
+          );
+        }
+      } catch (e) {
+        if (attempts > maxRetriesPerPage) {
+          return _SinglePageDownloadResult.fatal(
+            '网络异常：$e',
+            retriesUsed: attempts - 1,
+          );
+        }
+        await Future<void>.delayed(Duration(milliseconds: 50 * attempts));
+      }
+    }
+  }
+
+  Future<void> _saveTask(OfflineDownloadTask task) async {
+    final snap = await queueStore.load();
+    final next = Map<String, OfflineDownloadTask>.from(snap.tasks)
+      ..[task.taskKey] = task;
+    await queueStore.save(OfflineQueueSnapshot(tasks: next));
+  }
+
+  Directory _tempDirFor(Directory vault, String taskKey) =>
+      Directory(p.join(vault.path, 'offline', '.tmp-$taskKey'));
+
+  Directory _finalDirFor(Directory vault, OfflineDownloadTask task) =>
+      Directory(
+        p.join(
+          vault.path,
+          'offline',
+          _safeSeg(task.bookId),
+          _safeSeg(task.chapterId),
+          'v${task.contentVersion}',
+        ),
+      );
+
+  static String _pad(int i) => i.toString().padLeft(4, '0');
+
+  static String _safeSeg(String raw) =>
+      raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+
+  static String _extFromBytesOrMime(Uint8List bytes, String mime) {
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return 'png';
+    }
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return 'jpg';
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46) {
+      return 'gif';
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45) {
+      return 'webp';
+    }
+    if (mime.contains('jpeg') || mime.contains('jpg')) return 'jpg';
+    if (mime.contains('webp')) return 'webp';
+    if (mime.contains('gif')) return 'gif';
+    return 'png';
+  }
+}
+
+class _SinglePageDownloadResult {
+  const _SinglePageDownloadResult._({
+    this.record,
+    this.error,
+    this.shouldRetry = false,
+    this.authRequired = false,
+    this.spaceExhausted = false,
+    required this.retriesUsed,
+  });
+
+  factory _SinglePageDownloadResult.ok(
+    OfflinePageRecord record, {
+    required int retriesUsed,
+  }) => _SinglePageDownloadResult._(record: record, retriesUsed: retriesUsed);
+
+  factory _SinglePageDownloadResult.auth(
+    String error, {
+    required int retriesUsed,
+  }) => _SinglePageDownloadResult._(
+    error: error,
+    authRequired: true,
+    retriesUsed: retriesUsed,
+  );
+
+  factory _SinglePageDownloadResult.space(
+    String error, {
+    required int retriesUsed,
+  }) => _SinglePageDownloadResult._(
+    error: error,
+    spaceExhausted: true,
+    retriesUsed: retriesUsed,
+  );
+
+  factory _SinglePageDownloadResult.retryable(
+    String error, {
+    required int retriesUsed,
+  }) => _SinglePageDownloadResult._(
+    error: error,
+    shouldRetry: true,
+    retriesUsed: retriesUsed,
+  );
+
+  factory _SinglePageDownloadResult.fatal(
+    String error, {
+    required int retriesUsed,
+  }) => _SinglePageDownloadResult._(error: error, retriesUsed: retriesUsed);
+
+  final OfflinePageRecord? record;
+  final String? error;
+  final bool shouldRetry;
+  final bool authRequired;
+  final bool spaceExhausted;
+  final int retriesUsed;
+}
+
+enum OfflinePageReadStatus { readable, missing, corrupted }
+
+@immutable
+class OfflinePageReadResult {
+  const OfflinePageReadResult({required this.status, this.bytes, this.message});
+
+  final OfflinePageReadStatus status;
+  final Uint8List? bytes;
+  final String? message;
+
+  bool get isReadable => status == OfflinePageReadStatus.readable;
+}
+
+/// Strictly local-first offline reader loader. Guarantees ZERO network calls
+/// when reading downloaded chapters in offline / airplane mode (M3-C).
+class OfflineReaderResolver {
+  OfflineReaderResolver(this.store);
+
+  final LibraryStore store;
+  late final OfflineManifestStore _manifestStore = OfflineManifestStore(store);
+
+  Future<List<OfflineChapterManifest>> loadOfflineChapters(
+    String bookId,
+  ) async {
+    final snap = await _manifestStore.load();
+    return snap.chaptersForBook(bookId);
+  }
+
+  int resolveOfflineChapterIndex(
+    List<OfflineChapterManifest> chapters, {
+    required String? savedChapterKey,
+    required int fallbackIndex,
+  }) {
+    if (chapters.isEmpty) return 0;
+    final key = savedChapterKey?.trim() ?? '';
+    if (key.isNotEmpty) {
+      for (var i = 0; i < chapters.length; i++) {
+        if (chapters[i].chapterKey == key || chapters[i].chapterId == key) {
+          return i;
+        }
+      }
+    }
+    return fallbackIndex.clamp(0, chapters.length - 1);
+  }
+
+  Future<OfflinePageReadResult> readOfflinePage(
+    OfflineChapterManifest manifest,
+    int pageIndex,
+  ) async {
+    final page = manifest.pages.cast<OfflinePageRecord?>().firstWhere(
+      (p) => p?.pageIndex == pageIndex,
+      orElse: () => null,
+    );
+    if (page == null) {
+      return const OfflinePageReadResult(
+        status: OfflinePageReadStatus.missing,
+        message: '该页未在离线清单中',
+      );
+    }
+    final vault = await store.vaultDirectory();
+    final abs = _safeResolve(vault, page.relativePath);
+    if (abs == null) {
+      return const OfflinePageReadResult(
+        status: OfflinePageReadStatus.corrupted,
+        message: '离线路径越界或损坏',
+      );
+    }
+    final f = File(abs);
+    if (!await f.exists()) {
+      return const OfflinePageReadResult(
+        status: OfflinePageReadStatus.missing,
+        message: '该页离线文件缺失，可跳过或联网修复',
+      );
+    }
+    final bytes = await f.readAsBytes();
+    if (bytes.isEmpty || !MediaFormatUtils.isLikelyImageBytes(bytes)) {
+      return const OfflinePageReadResult(
+        status: OfflinePageReadStatus.corrupted,
+        message: '该页图片已损坏，可跳过或联网修复',
+      );
+    }
+    if (page.sha256Hex.isNotEmpty &&
+        sha256.convert(bytes).toString() != page.sha256Hex) {
+      return const OfflinePageReadResult(
+        status: OfflinePageReadStatus.corrupted,
+        message: '该页摘要校验不符，可跳过或联网修复',
+      );
+    }
+    return OfflinePageReadResult(
+      status: OfflinePageReadStatus.readable,
+      bytes: bytes,
+    );
+  }
+}
+
+String? _safeResolve(Directory vaultRoot, String relativePath) {
+  final normRoot = p.normalize(vaultRoot.absolute.path);
+  final resolved = p.normalize(p.join(normRoot, relativePath));
+  if (!p.isWithin(normRoot, resolved)) return null;
+  return resolved;
+}
+
+String _stripSensitiveQuery(String rawUrl) {
+  final uri = Uri.tryParse(rawUrl.trim());
+  if (uri == null || !uri.hasScheme || uri.host.isEmpty) return rawUrl;
+  final secretParam = RegExp(
+    r'^(token|access_token|auth|signature|sig|sign|key|api[_-]?key|cookie|session|sid|expires|password|pwd)$',
+    caseSensitive: false,
+  );
+  final kept = <String, String>{};
+  var stripped = uri.userInfo.isNotEmpty;
+  uri.queryParameters.forEach((k, v) {
+    if (secretParam.hasMatch(k)) {
+      stripped = true;
+    } else {
+      kept[k] = v;
+    }
+  });
+  if (!stripped) return rawUrl;
+  return Uri(
+    scheme: uri.scheme,
+    host: uri.host,
+    port: uri.hasPort ? uri.port : null,
+    path: uri.path,
+    queryParameters: kept.isEmpty ? null : kept,
+  ).toString();
+}

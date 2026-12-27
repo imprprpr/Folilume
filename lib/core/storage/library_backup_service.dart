@@ -6,8 +6,10 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../manga/manga_follow.dart';
 import '../models/book.dart';
 import '../models/book_source.dart';
+import '../sources/source_identity.dart';
 import '../update/app_update_service.dart';
 import 'library_store.dart';
 import 'media_cache_budget.dart';
@@ -181,7 +183,7 @@ class RescanRebindResult {
 class LibraryBackupService {
   LibraryBackupService(this.store);
 
-  static const int currentFormatVersion = 1;
+  static const int currentFormatVersion = 2;
   static const String backupExtension = '.lrbak';
 
   final LibraryStore store;
@@ -428,7 +430,7 @@ class LibraryBackupService {
       final reauthSources = <String>[];
       final excludedNotices = <String>[
         '已默认排除密码、Cookie、Authorization、会话凭据与带私密参数的链接。',
-        '已排除可重建的解码缓存与临时解压目录。',
+        '已排除可重建的解码缓存、临时解压目录、离线漫画图片与运行期下载队列。',
       ];
 
       final sanitizedSources = <Map<String, dynamic>>[];
@@ -529,6 +531,21 @@ class LibraryBackupService {
           'data/sources_sanitized.json',
           Uint8List.fromList(utf8.encode(jsonEncode(sanitizedSources))),
         );
+        final identityMap = await SourceIdentityStore(store).load();
+        if (identityMap.aliases.isNotEmpty) {
+          await addBytesEntry(
+            'data/source_identity.json',
+            Uint8List.fromList(utf8.encode(jsonEncode(identityMap.toJson()))),
+          );
+        }
+        final followSnap = await MangaFollowStore(store).load();
+        if (followSnap.records.isNotEmpty) {
+          await addBytesEntry(
+            'data/manga_follows.json',
+            Uint8List.fromList(utf8.encode(jsonEncode(followSnap.toJson()))),
+          );
+        }
+        final presetConfigured = await store.loadGlobalSearchPresetConfigured();
         await addBytesEntry(
           'data/preferences.json',
           Uint8List.fromList(
@@ -538,6 +555,7 @@ class LibraryBackupService {
                 'collections': collections,
                 'parentGroups': parentGroups,
                 'globalSearchSourceIds': globalSearchIds,
+                'globalSearchPresetConfigured': ?presetConfigured,
               }),
             ),
           ),
@@ -1126,6 +1144,41 @@ class LibraryBackupService {
         }
       }
 
+      // 5b. Merge source identity aliases & manga follow snapshots (v2+)
+      final stagedIdentityFile = File(
+        p.join(stagingCanonical, 'data/source_identity.json'),
+      );
+      if (restoreSources && await stagedIdentityFile.exists()) {
+        final identityStore = SourceIdentityStore(store);
+        var mergedAliases = await identityStore.load();
+        final backupAliases = SourceIdentityMap.fromJson(
+          jsonDecode(await stagedIdentityFile.readAsString())
+              as Map<String, dynamic>,
+        );
+        backupAliases.aliases.forEach((oldId, permId) {
+          mergedAliases = mergedAliases.withAlias(oldId, permId);
+        });
+        await identityStore.save(mergedAliases);
+      }
+      final stagedFollowsFile = File(
+        p.join(stagingCanonical, 'data/manga_follows.json'),
+      );
+      if (await stagedFollowsFile.exists()) {
+        final followStore = MangaFollowStore(store);
+        final existingFollows = await followStore.load();
+        final backupFollows = MangaFollowSnapshot.fromJson(
+          jsonDecode(await stagedFollowsFile.readAsString())
+              as Map<String, dynamic>,
+        );
+        final mergedFollows = Map<String, MangaFollowRecord>.from(
+          existingFollows.records,
+        );
+        backupFollows.records.forEach((bookId, rec) {
+          mergedFollows.putIfAbsent(bookId, () => rec);
+        });
+        await followStore.save(MangaFollowSnapshot(records: mergedFollows));
+      }
+
       // 6. Restore preferences & wallpaper
       var didRestoreSettings = false;
       final stagedPrefsFile = File(
@@ -1185,6 +1238,12 @@ class LibraryBackupService {
                 .toList();
         if (globalIds.isNotEmpty) {
           await store.saveGlobalSearchSourceIds(globalIds);
+        }
+        if (prefsMap.containsKey('globalSearchPresetConfigured') &&
+            prefsMap['globalSearchPresetConfigured'] is bool) {
+          await store.saveGlobalSearchPresetConfigured(
+            prefsMap['globalSearchPresetConfigured'] as bool,
+          );
         }
       }
 

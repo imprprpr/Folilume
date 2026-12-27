@@ -31,6 +31,7 @@ class StorageUsageBreakdown {
     required this.rebuildableCacheBytes,
     required this.tempFilesBytes,
     required this.backupsBytes,
+    this.offlineDownloadsBytes = 0,
   });
 
   final int originalBooksBytes;
@@ -40,6 +41,7 @@ class StorageUsageBreakdown {
   final int rebuildableCacheBytes;
   final int tempFilesBytes;
   final int backupsBytes;
+  final int offlineDownloadsBytes;
 
   int get totalBytes =>
       originalBooksBytes +
@@ -48,7 +50,8 @@ class StorageUsageBreakdown {
       wallpapersBytes +
       rebuildableCacheBytes +
       tempFilesBytes +
-      backupsBytes;
+      backupsBytes +
+      offlineDownloadsBytes;
 
   static String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
@@ -153,6 +156,19 @@ class StorageManagerService {
     final backupsBytes = await _dirSize(
       Directory(p.join(vault.path, 'backups')),
     );
+    final offlineDir = Directory(p.join(vault.path, 'offline'));
+    var offlineBytes = 0;
+    if (await offlineDir.exists()) {
+      await for (final entity in offlineDir.list(followLinks: false)) {
+        final base = p.basename(entity.path);
+        if (base.startsWith('.tmp-')) continue;
+        if (entity is Directory) {
+          offlineBytes += await _dirSize(entity);
+        } else if (entity is File) {
+          offlineBytes += await _safeFileLen(entity);
+        }
+      }
+    }
 
     var indexBytes = 0;
     if (await vault.exists()) {
@@ -161,7 +177,11 @@ class StorageManagerService {
           final name = p.basename(entity.path);
           if (name.startsWith('library_index.json') ||
               name.startsWith('reading_progress.json') ||
-              name.startsWith('book_sources.json')) {
+              name.startsWith('book_sources.json') ||
+              name.startsWith('source_identity.json') ||
+              name.startsWith('manga_follows.json') ||
+              name.startsWith('offline_manifests.json') ||
+              name.startsWith('offline_queue.json')) {
             indexBytes += await _safeFileLen(entity);
           }
         }
@@ -185,6 +205,7 @@ class StorageManagerService {
       rebuildableCacheBytes: cachePreview.estimatedReclaimBytes,
       tempFilesBytes: tempPreview.estimatedReclaimBytes,
       backupsBytes: backupsBytes,
+      offlineDownloadsBytes: offlineBytes,
     );
   }
 

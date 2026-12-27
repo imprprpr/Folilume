@@ -1,15 +1,18 @@
 import 'widgets/comic_viewport.dart';
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
 
 import '../../core/models/book.dart';
 import '../../core/models/book_source.dart';
 import '../../core/models/manga.dart';
 import '../../core/motion/lumina_motion.dart';
+import '../../core/offline/offline_download.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/platform/media_save_service.dart';
 import '../../core/sources/image_request_headers.dart';
@@ -19,6 +22,7 @@ import '../../core/sources/source_identity.dart';
 import '../../core/theme/paper_theme.dart';
 import '../discover/discover_providers.dart';
 import '../library/library_providers.dart';
+import '../manga/offline_download_provider.dart';
 import 'reader_session.dart';
 import 'widgets/reader_control_panel.dart';
 
@@ -48,6 +52,10 @@ class _OnlineMangaReaderScreenState
   String? _error;
   bool _showChrome = false;
   bool _savingImage = false;
+  bool _downloadingChapter = false;
+  bool _usingOfflineChapters = false;
+  Map<String, OfflineChapterManifest> _offlineByChapterKey = const {};
+  String? _offlineVaultPath;
   String? _chapterToast;
   Timer? _toastTimer;
   bool _boundaryJumpPending = false;
@@ -137,10 +145,109 @@ class _OnlineMangaReaderScreenState
     });
   }
 
+  Future<void> _downloadCurrentChapterOffline() async {
+    if (_downloadingChapter ||
+        _chapters.isEmpty ||
+        _chapterIndex < 0 ||
+        _chapterIndex >= _chapters.length) {
+      return;
+    }
+    final chapter = _chapters[_chapterIndex];
+    setState(() => _downloadingChapter = true);
+    try {
+      final res = await ref
+          .read(offlineDownloadProvider.notifier)
+          .downloadChapter(
+            book: widget.book,
+            chapter: chapter,
+            orderIndex: _chapterIndex,
+            chapterKey: ReaderSession.key(
+              chapter.url.isEmpty ? chapter.title : chapter.url,
+            ),
+          );
+      if (!mounted) return;
+      final resolver = ref.read(offlineReaderResolverProvider);
+      final updatedOffline = await resolver.loadOfflineChapters(widget.book.id);
+      if (!mounted) return;
+      _offlineByChapterKey = {for (final m in updatedOffline) m.chapterKey: m};
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            res.status == OfflineTaskStatus.completed
+                ? '已离线保存《${chapter.title}》（${res.verifiedPages.length} 页）'
+                : '离线下载状态：${res.status.label}${res.lastError != null ? ' · ${res.lastError}' : ''}',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _downloadingChapter = false);
+    }
+  }
+
   Future<void> _loadChapters() async {
+    final store = ref.read(libraryStoreProvider);
+    final resolver = ref.read(offlineReaderResolverProvider);
+    final offlineOnly = ref.read(offlineDownloadProvider).offlineModeOnly;
+    final offlineChapters = await resolver.loadOfflineChapters(widget.book.id);
+    if (!mounted) return;
+    _offlineByChapterKey = {for (final m in offlineChapters) m.chapterKey: m};
+    if (offlineChapters.isNotEmpty) {
+      _offlineVaultPath = (await store.vaultDirectory()).path;
+    }
+
+    Future<bool> openOfflineFallback() async {
+      if (offlineChapters.isEmpty) return false;
+      final chapters = offlineChapters
+          .map(
+            (m) => MangaChapter(
+              id: m.chapterId,
+              title: m.chapterTitle,
+              url: m.chapterUrl,
+            ),
+          )
+          .toList(growable: false);
+      final saved = _session.location;
+      final target = resolver.resolveOfflineChapterIndex(
+        offlineChapters,
+        savedChapterKey: saved?.chapterKey,
+        fallbackIndex: _session.chapter,
+      );
+      final targetPage =
+          target == _session.chapter ||
+              offlineChapters[target].chapterKey == saved?.chapterKey
+          ? _session.page
+          : 0;
+      setState(() {
+        _chapters = chapters;
+        _chapterIndex = target;
+        _usingOfflineChapters = true;
+        _loadingChapters = false;
+        _error = null;
+      });
+      await _loadChapter(
+        target,
+        targetPage: targetPage,
+        fraction: saved?.fraction ?? 0,
+      );
+      return true;
+    }
+
+    // Strict offline mode: NEVER issue any network call!
+    if (offlineOnly) {
+      if (await openOfflineFallback()) return;
+      if (!mounted) return;
+      setState(() {
+        _loadingChapters = false;
+        _error = '当前处于离线模式，且本书暂无已下载章节';
+      });
+      return;
+    }
+
     final sourceId = widget.book.sourceId;
     final bookUrl = widget.book.remoteBookUrl;
     if (sourceId == null || bookUrl == null || bookUrl.isEmpty) {
+      if (await openOfflineFallback()) return;
       if (!mounted) return;
       setState(() {
         _loadingChapters = false;
@@ -152,6 +259,7 @@ class _OnlineMangaReaderScreenState
     final loaded = await ref.read(bookSourcesProvider.notifier).ready;
     if (!mounted) return;
     if (!loaded) {
+      if (await openOfflineFallback()) return;
       setState(() {
         _loadingChapters = false;
         _error = '书源读取失败，请检查本地存储后重试';
@@ -159,7 +267,6 @@ class _OnlineMangaReaderScreenState
       return;
     }
     final sources = ref.read(bookSourcesProvider);
-    final store = ref.read(libraryStoreProvider);
     var resolvedSourceId = sourceId;
     if (store.usesSeparatedProgress) {
       try {
@@ -177,10 +284,11 @@ class _OnlineMangaReaderScreenState
       orElse: () => null,
     );
     if (source == null) {
+      if (await openOfflineFallback()) return;
       if (!mounted) return;
       setState(() {
         _loadingChapters = false;
-        _error = '原书源已被删除，请在“发现”中重新添加书源';
+        _error = '原书源已被删除，请在“发现”中重新添加书源或重绑书源';
       });
       return;
     }
@@ -260,6 +368,7 @@ class _OnlineMangaReaderScreenState
       return;
     } catch (e) {
       if (!mounted || token.isCancelled) return;
+      if (await openOfflineFallback()) return;
       setState(() {
         _loadingChapters = false;
         _error = '加载漫画目录失败：$e';
@@ -277,10 +386,47 @@ class _OnlineMangaReaderScreenState
     double fraction = 0,
     bool startAtLastPage = false,
   }) async {
-    final source = _source;
-    if (source == null || _chapters.isEmpty) return;
+    if (_chapters.isEmpty) return;
     final safeIndex = index.clamp(0, _chapters.length - 1).toInt();
     final chapter = _chapters[safeIndex];
+    final chapterKey = ReaderSession.key(
+      chapter.url.isEmpty ? chapter.title : chapter.url,
+    );
+    final offlineManifest = _offlineByChapterKey[chapterKey];
+    if (offlineManifest != null && _offlineVaultPath != null) {
+      final offlineImages = offlineManifest.pages
+          .map(
+            (pg) => MangaImage(
+              url: 'offline://${p.join(_offlineVaultPath!, pg.relativePath)}',
+            ),
+          )
+          .toList(growable: false);
+      if (offlineImages.isNotEmpty) {
+        final desiredPage = startAtLastPage
+            ? (offlineImages.length - 1)
+            : targetPage;
+        final safePage = desiredPage.clamp(0, offlineImages.length - 1).toInt();
+        _layout = null;
+        _imageOffset = fraction;
+        setState(() {
+          _chapterIndex = safeIndex;
+          _images = offlineImages;
+          _pageIndex = safePage;
+          _loadingPages = false;
+          _error = null;
+        });
+        _saveProgress(safePage);
+        return;
+      }
+    }
+    final source = _source;
+    if (source == null) {
+      setState(() {
+        _loadingPages = false;
+        _error = '本章暂无离线副本，且当前无法连接原书源';
+      });
+      return;
+    }
     final gen = ++_chapterLoadGeneration;
     _pagesToken?.cancel(reason: 'chapter_switched');
     final token = RequestToken(timeout: const Duration(seconds: 30));
@@ -396,6 +542,7 @@ class _OnlineMangaReaderScreenState
     for (int offset = 1; offset <= 3; offset++) {
       final nextIdx = index + offset;
       if (nextIdx >= _images.length) break;
+      if (_images[nextIdx].url.startsWith('offline://')) continue;
       final resolved = _resolvePageImage(_images[nextIdx]);
       precacheImage(
         ScopedNetworkImage.fromResolved(resolved),
@@ -948,6 +1095,26 @@ class _OnlineMangaReaderScreenState
                                 ),
                               ),
                               IconButton(
+                                tooltip: '离线下载本章',
+                                onPressed:
+                                    (_chapters.isEmpty ||
+                                        _downloadingChapter ||
+                                        _usingOfflineChapters)
+                                    ? null
+                                    : _downloadCurrentChapterOffline,
+                                icon: _downloadingChapter
+                                    ? const SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.download_for_offline_outlined,
+                                      ),
+                              ),
+                              IconButton(
                                 tooltip: '保存当前页图片',
                                 onPressed: (images.isEmpty || _savingImage)
                                     ? null
@@ -1243,12 +1410,46 @@ class _OnlineMangaReaderScreenState
         _saveProgress(index);
         _prefetchAround(isDouble ? index + 1 : index);
       },
-      imageBuilder: (index, fit) => _RemotePageImage(
-        image: images[index],
-        fit: fit,
-        resolveRequest: (attempt) =>
-            _resolvePageImage(images[index], retryAttempt: attempt),
-      ),
+      imageBuilder: (index, fit) {
+        final img = images[index];
+        if (img.url.startsWith('offline://')) {
+          final filePath = img.url.substring('offline://'.length);
+          return Image.file(
+            File(filePath),
+            fit: fit,
+            errorBuilder: (ctx, err, stack) => Center(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.broken_image_outlined,
+                      color: Colors.white54,
+                      size: 36,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      '第 ${index + 1} 页离线图片缺失或损坏，可跳过或联网后修复',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 13,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+        return _RemotePageImage(
+          image: img,
+          fit: fit,
+          resolveRequest: (attempt) =>
+              _resolvePageImage(img, retryAttempt: attempt),
+        );
+      },
       footer: (context) {
         return Padding(
           padding: const EdgeInsets.fromLTRB(20, 24, 20, 40),

@@ -14,6 +14,7 @@ import '../../core/sources/source_diagnostics.dart';
 import '../../core/sources/source_identity.dart';
 import '../library/library_providers.dart';
 import '../manga/manga_follow_provider.dart';
+import '../manga/offline_download_provider.dart';
 
 final sourceCookieStoreProvider = Provider<SourceCookieStore>(
   (ref) => SourceCookieStore(
@@ -89,12 +90,22 @@ final sourceMigrationServiceProvider = Provider<SourceMigrationService>(
       (fromId, toSource) => ref
           .read(mangaFollowServiceProvider)
           .migrateSourceReferences(fromId, toSource),
+      (fromId, toSource) => ref
+          .read(offlineDownloadManagerProvider)
+          .migrateSourceReferences(fromId, toSource),
     ],
     extraImpactProvider: (sourceIds) async {
       final follows = await ref
           .read(mangaFollowServiceProvider)
           .countFollowedBySources(sourceIds);
-      return (followCount: follows, offlineChapters: 0, offlineBytes: 0);
+      final offline = await ref
+          .read(offlineDownloadManagerProvider)
+          .countImpactBySources(sourceIds);
+      return (
+        followCount: follows,
+        offlineChapters: offline.chapterCount,
+        offlineBytes: offline.bytes,
+      );
     },
   ),
 );
@@ -299,6 +310,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
       await ref.read(libraryProvider.notifier).reloadFromStore();
       await ref.read(globalSearchPresetProvider.notifier).reload();
       await ref.read(mangaFollowProvider.notifier).reload();
+      await ref.read(offlineDownloadProvider.notifier).reload();
     }
     return report;
   });

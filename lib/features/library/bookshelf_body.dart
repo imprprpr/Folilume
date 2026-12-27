@@ -8,6 +8,7 @@ import '../../core/motion/lumina_motion.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/paper_theme.dart';
 import '../manga/manga_follow_provider.dart';
+import '../manga/offline_download_provider.dart';
 import 'library_providers.dart';
 
 import 'bookshelf_cards.dart';
@@ -497,10 +498,15 @@ class BookshelfBody extends ConsumerWidget {
                       Builder(
                         builder: (ctx) {
                           final followState = ref.watch(mangaFollowProvider);
+                          final offlineState = ref.watch(
+                            offlineDownloadProvider,
+                          );
                           final followedCount = followState.records.values
                               .where((r) => r.following)
                               .length;
                           final updates = followState.totalNewUpdates;
+                          final offlineCount =
+                              offlineState.completedChapterCount;
                           return SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             child: Row(
@@ -524,6 +530,31 @@ class BookshelfBody extends ConsumerWidget {
                                       isScrollControlled: true,
                                       showDragHandle: true,
                                       builder: (_) => MangaFollowsSheet(
+                                        onOpenBook: onOpenBook,
+                                      ),
+                                    );
+                                  },
+                                ),
+                                const SizedBox(width: 8),
+                                ActionChip(
+                                  visualDensity: VisualDensity.compact,
+                                  avatar: Icon(
+                                    offlineState.offlineModeOnly
+                                        ? Icons.airplanemode_active_rounded
+                                        : Icons.download_for_offline_outlined,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    offlineCount > 0
+                                        ? '离线 ($offlineCount章)'
+                                        : '离线下载',
+                                  ),
+                                  onPressed: () {
+                                    showModalBottomSheet<void>(
+                                      context: context,
+                                      isScrollControlled: true,
+                                      showDragHandle: true,
+                                      builder: (_) => OfflineDownloadsSheet(
                                         onOpenBook: onOpenBook,
                                       ),
                                     );

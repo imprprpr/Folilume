@@ -87,3 +87,12 @@
   - `flutter test --no-pub -r compact test/v170_chapter_diff_test.dart test/v170_source_identity_test.dart test/bookshelf_batch_selection_test.dart test/widget_test.dart` → **34 passed / 0 failed**（退出码 `0`）
   - 覆盖：M2-A..M2-F 全部目录回放、已读状态机、取消关注保书目、并发慢响应乱序拒绝、单源退避隔离与漫画页追更入口。
 - **缺口**：系统后台定时推送受 Android Doze / OEM 限制，采用应用内主动/手动刷新 + 用户自愿开关与去重事件表，不承诺精确到点后台唤醒。
+
+### 批次 3 / M3（授权内容离线下载与零外网阅读）
+- **状态**：已完成
+- **变更文件**：`lib/core/offline/offline_download.dart`、`lib/features/manga/offline_download_provider.dart`、`lib/core/storage/storage_manager_service.dart`、`lib/core/storage/library_backup_service.dart`、`lib/features/discover/discover_providers.dart`、`lib/features/library/bookshelf_body.dart`、`lib/features/reader/online_manga_reader_screen.dart`、`test/v170_offline_queue_test.dart`、`test/v170_offline_reader_test.dart`
+- **执行命令与结果**：
+  - `flutter analyze --no-pub` → `No issues found!`（退出码 `0`）
+  - `flutter test --no-pub -r compact test/v170_offline_queue_test.dart test/v170_offline_reader_test.dart test/v160_p5_backup_restore_rebind_test.dart test/v161_storage_test.dart` → **21 passed / 0 failed**（退出码 `0`）
+  - 覆盖：M3-A 连点三次仅 1 任务 12 成品、单图仅请求 1 次且队列/清单零凭据明文；M3-B 前 5 页落盘第 6 页写一半中断后重启，前 5 页重下 = 0 且第 6 页走 HTTP `Range` 续传；M3-C 飞行模式冷启动读取 2 章 24 页与书签定位，外网请求数严格 = **0**，清普通缓存后仍可读；M3-D 破坏第 4 页仅修复第 4 页（1 次 GET）、401 暂停鉴权、200 误返 HTML 拒落盘、空间不足暂停、无 `Content-Length` 兼容；M3-E/M3-F 暂停重启不自动续跑、取消清理不复活、2 本书旧备份恢复至 3 本书库保留第 3 本及其有效离线成品。
+- **缺口**：真机飞行模式实测将在批次 7（V2454A `.qa170`）经用户确认或可控断网条件下执行。
