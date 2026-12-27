@@ -18,6 +18,7 @@ import 'package:lumina_read/core/storage/media_cache_budget.dart';
 import 'package:lumina_read/features/library/library_providers.dart';
 import 'package:lumina_read/features/library/storage_backup_sheets.dart';
 import 'package:lumina_read/features/manga/manga_follow_provider.dart';
+import 'package:lumina_read/features/manga/offline_download_provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -264,47 +265,62 @@ void main() {
     });
   });
 
-  test(
+  testWidgets(
     'M02 production delivery persists and deduplicates alerts across restart',
-    () async {
-      const bookId = 'book';
-      final event = FollowNotificationEvent(
-        eventId: 'event',
-        bookId: bookId,
-        bookTitle: 'Book',
-        chapterInternalId: 'ch',
-        chapterTitle: 'New chapter',
-        createdAt: DateTime(2026),
-      );
-      final first = ProviderContainer(
-        overrides: [libraryStoreProvider.overrideWithValue(store)],
-      );
-      try {
+    (tester) async {
+      await tester.runAsync(() async {
+        const bookId = 'book';
+        final event = FollowNotificationEvent(
+          eventId: 'event',
+          bookId: bookId,
+          bookTitle: 'Book',
+          chapterInternalId: 'ch',
+          chapterTitle: 'New chapter',
+          createdAt: DateTime(2026),
+        );
+        final first = ProviderContainer(
+          overrides: [libraryStoreProvider.overrideWithValue(store)],
+        );
+        try {
+          expect(
+            await first.read(followNotificationDelivererProvider)([event]),
+            isTrue,
+          );
+        } finally {
+          first.dispose();
+        }
+        final second = ProviderContainer(
+          overrides: [
+            libraryStoreProvider.overrideWithValue(
+              LibraryStore(directory: vault),
+            ),
+          ],
+        );
+        addTearDown(second.dispose);
+        await second.read(followNotificationInboxProvider.notifier).ready;
         expect(
-          await first.read(followNotificationDelivererProvider)([event]),
+          second.read(followNotificationInboxProvider).single.chapterTitle,
+          'New chapter',
+        );
+        expect(
+          await second.read(followNotificationDelivererProvider)([event]),
           isTrue,
         );
-      } finally {
-        first.dispose();
-      }
-      final second = ProviderContainer(
-        overrides: [
-          libraryStoreProvider.overrideWithValue(
-            LibraryStore(directory: vault),
+        expect(second.read(followNotificationInboxProvider), hasLength(1));
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: second,
+            child: MaterialApp(
+              home: Scaffold(body: MangaFollowsSheet(onOpenBook: (_) {})),
+            ),
           ),
-        ],
-      );
-      addTearDown(second.dispose);
-      await second.read(followNotificationInboxProvider.notifier).ready;
-      expect(
-        second.read(followNotificationInboxProvider).single.chapterTitle,
-        'New chapter',
-      );
-      expect(
-        await second.read(followNotificationDelivererProvider)([event]),
-        isTrue,
-      );
-      expect(second.read(followNotificationInboxProvider), hasLength(1));
+        );
+      });
+      await tester.pump();
+      await tester.tap(find.text('追更提醒'));
+      await tester.pumpAndSettle();
+      expect(find.text('New chapter'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
     },
   );
   testWidgets('H01 compatibility export button writes a v1 archive', (
@@ -362,6 +378,89 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 5));
   });
+  testWidgets(
+    'H08 queue button resumes queued work and holds when space is unknown',
+    (tester) async {
+      late HttpServer server;
+      late OfflineDownloadManager manager;
+      late OfflineDownloadTask task;
+      late ProviderContainer container;
+      var hits = 0;
+      int? bytesAvailable;
+      await tester.runAsync(() async {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        server.listen((req) async {
+          hits++;
+          req.response.headers.contentType = ContentType('image', 'png');
+          req.response.add(_png);
+          await req.response.close();
+        });
+        final source = _source('source', 'http://127.0.0.1:${server.port}');
+        final client = IOClient(_RealHttpOverrides().createHttpClient(null));
+        addTearDown(client.close);
+        manager = OfflineDownloadManager(
+          store: store,
+          httpClient: client,
+          availableSpaceProvider: () async => bytesAvailable,
+          pageListResolver: (_, _) async => [
+            MangaImage(url: '${source.baseUrl}/page'),
+          ],
+          sourceLookup: (_) => source,
+        );
+        task = await manager.enqueueChapter(
+          bookId: 'book',
+          bookTitle: 'Book',
+          sourceId: source.id,
+          chapterId: 'one',
+          chapterTitle: 'One',
+          chapterUrl: '${source.baseUrl}/one',
+        );
+        container = ProviderContainer(
+          overrides: [
+            libraryStoreProvider.overrideWithValue(store),
+            offlineDownloadManagerProvider.overrideWithValue(manager),
+          ],
+        );
+        await container.read(offlineDownloadProvider.notifier).ready;
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: Scaffold(body: OfflineDownloadsSheet()),
+            ),
+          ),
+        );
+      });
+      addTearDown(() => tester.runAsync(() => server.close(force: true)));
+      addTearDown(container.dispose);
+      await tester.pump();
+      final continueButton = find.text('继续排队下载');
+      expect(continueButton, findsOneWidget);
+      await tester.runAsync(() => tester.tap(continueButton));
+      Future<void> waitFor(OfflineTaskStatus status) async {
+        for (var i = 0; i < 200; i++) {
+          final current = container
+              .read(offlineDownloadProvider)
+              .tasks[task.taskKey]
+              ?.status;
+          if (current == status) return;
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 15)),
+          );
+          await tester.pump(const Duration(milliseconds: 15));
+        }
+        fail('Expected queue state $status');
+      }
+
+      await waitFor(OfflineTaskStatus.waitingSpace);
+      expect(hits, 0);
+      bytesAvailable = 1024 * 1024 * 1024;
+      await tester.runAsync(() => tester.tap(find.byTooltip('重试失败项')));
+      await waitFor(OfflineTaskStatus.completed);
+      expect(hits, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }
 
 class _RealHttpOverrides extends HttpOverrides {}

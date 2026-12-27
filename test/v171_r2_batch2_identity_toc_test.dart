@@ -893,6 +893,16 @@ void main() {
           () => find.textContaining('C09').evaluate().isNotEmpty,
         );
         expect(find.textContaining('未离线下载'), findsNothing);
+        final cleanupWhileReading = await tester.runAsync(() async {
+          final mgr = OfflineDownloadManager(
+            store: store,
+            pageListResolver: (_, _) async => [],
+            sourceLookup: (_) => src,
+          );
+          return mgr.deleteOfflineChapterDetailed(bookC09.id, 'c09');
+        });
+        expect(cleanupWhileReading?.skippedInUsePaths, hasLength(12));
+        expect(cleanupWhileReading?.deletedFiles, 0);
         // Wait past debounce & unmount to trigger flush
         await tester.pump(const Duration(milliseconds: 2500));
         await tester.pumpWidget(const SizedBox.shrink());
