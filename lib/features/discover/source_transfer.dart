@@ -7,8 +7,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
+import '../../core/sources/bulk_source_import.dart';
 import '../../core/sources/source_identity.dart';
 import '../../core/sources/source_import_export.dart';
+import '../library/library_providers.dart';
 import 'discover_providers.dart';
 
 Future<void> exportSourcesToClipboard(
@@ -199,7 +201,7 @@ Future<void> _previewAndCommitImport(
 
   final confirmed =
       await showInputDialog<
-        (List<BookSource>, String?, Map<int, SourceImportAction>)
+        (List<int>, String?, Map<int, SourceImportAction>)
       >(
         context: context,
         builder: (ctx, dialogRef, fields) {
@@ -213,14 +215,31 @@ Future<void> _previewAndCommitImport(
                       ? existingGroups.first
                       : BookSource.defaultParentGroup),
           );
+          final filterCtrl = fields.controller('filterCtrl');
+          SourceImportClassification? filterClass;
           return StatefulBuilder(
             builder: (ctx, setModalState) {
               final scheme = Theme.of(ctx).colorScheme;
+              final q = filterCtrl.text.trim().toLowerCase();
+              final visibleIndices = <int>[
+                for (var i = 0; i < previews.length; i++)
+                  if ((filterClass == null ||
+                          plan.items[i].classification == filterClass) &&
+                      (q.isEmpty ||
+                          previews[i].source.name.toLowerCase().contains(q) ||
+                          previews[i].source.displayDomain
+                              .toLowerCase()
+                              .contains(q) ||
+                          previews[i].source.effectiveParentGroup
+                              .toLowerCase()
+                              .contains(q)))
+                    i,
+              ];
               return AlertDialog(
                 title: Text('书源导入预览 (${previews.length} 条)'),
                 content: SizedBox(
                   width: 540,
-                  height: 480,
+                  height: 500,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -264,19 +283,49 @@ Future<void> _previewAndCommitImport(
                       ],
                       const SizedBox(height: 8),
                       Text(
-                        '新增 ${plan.newCount} · 可更新 ${plan.updateCount} · 冲突 ${plan.conflictCount} · 相同 ${plan.identicalCount}（标准源 $nativeCount / 脚本源 $scriptCount）',
+                        '新增 ${plan.newCount} · 可更新 ${plan.updateCount} · 冲突 ${plan.conflictCount} · 相同 ${plan.identicalCount} · 无效 ${plan.invalidCount}（标准源 $nativeCount / 脚本源 $scriptCount · 未联网验证）',
                         style: Theme.of(ctx).textTheme.bodySmall
                             ?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 6),
+                      TextField(
+                        controller: filterCtrl,
+                        onChanged: (_) => setModalState(() {}),
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          prefixIcon: Icon(Icons.search_rounded, size: 18),
+                          hintText: '按书源名、域名或分组筛选预览…',
+                        ),
                       ),
                       const SizedBox(height: 8),
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
                         children: [
+                          FilterChip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text('全部 (${previews.length})'),
+                            selected: filterClass == null,
+                            onSelected: (_) =>
+                                setModalState(() => filterClass = null),
+                          ),
+                          if (plan.conflictCount > 0)
+                            FilterChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text('仅冲突 (${plan.conflictCount})'),
+                              selected:
+                                  filterClass ==
+                                  SourceImportClassification.conflict,
+                              onSelected: (v) => setModalState(
+                                () => filterClass = v
+                                    ? SourceImportClassification.conflict
+                                    : null,
+                              ),
+                            ),
                           if (nativeCount > 0)
                             ActionChip(
                               visualDensity: VisualDensity.compact,
-                              label: Text('仅标准源 ($nativeCount)'),
+                              label: Text('选标准源 ($nativeCount)'),
                               onPressed: () {
                                 setModalState(() {
                                   selected
@@ -291,7 +340,7 @@ Future<void> _previewAndCommitImport(
                           if (scriptCount > 0)
                             ActionChip(
                               visualDensity: VisualDensity.compact,
-                              label: Text('仅脚本源 ($scriptCount)'),
+                              label: Text('选脚本源 ($scriptCount)'),
                               onPressed: () {
                                 setModalState(() {
                                   selected
@@ -303,36 +352,13 @@ Future<void> _previewAndCommitImport(
                                 });
                               },
                             ),
-                          if (plan.conflictCount > 0)
-                            ActionChip(
-                              visualDensity: VisualDensity.compact,
-                              label: Text('仅冲突 (${plan.conflictCount})'),
-                              onPressed: () {
-                                setModalState(() {
-                                  selected
-                                    ..clear()
-                                    ..addAll([
-                                      for (
-                                        var i = 0;
-                                        i < plan.items.length;
-                                        i++
-                                      )
-                                        if (plan.items[i].classification ==
-                                            SourceImportClassification.conflict)
-                                          i,
-                                    ]);
-                                });
-                              },
-                            ),
                           ActionChip(
                             visualDensity: VisualDensity.compact,
-                            label: Text('全选 (${previews.length})'),
+                            label: Text('全选当前 (${visibleIndices.length})'),
                             onPressed: () {
-                              setModalState(() {
-                                selected.addAll(
-                                  List.generate(previews.length, (i) => i),
-                                );
-                              });
+                              setModalState(
+                                () => selected.addAll(visibleIndices),
+                              );
                             },
                           ),
                           ActionChip(
@@ -345,8 +371,9 @@ Future<void> _previewAndCommitImport(
                       const SizedBox(height: 6),
                       Expanded(
                         child: ListView.builder(
-                          itemCount: previews.length,
-                          itemBuilder: (_, i) {
+                          itemCount: visibleIndices.length,
+                          itemBuilder: (_, visIdx) {
+                            final i = visibleIndices[visIdx];
                             final item = previews[i];
                             final planItem = plan.items[i];
                             final chosenAction =
@@ -425,22 +452,15 @@ Future<void> _previewAndCommitImport(
                         ? null
                         : () {
                             final orderedIdx = selected.toList()..sort();
-                            final chosen = <BookSource>[];
-                            final mappedOverrides = <int, SourceImportAction>{};
-                            for (var k = 0; k < orderedIdx.length; k++) {
-                              final orig = orderedIdx[k];
-                              chosen.add(previews[orig].source);
-                              if (actionOverrides.containsKey(orig)) {
-                                mappedOverrides[k] = actionOverrides[orig]!;
-                              }
-                            }
                             final targetParent = useUnifiedParent
                                 ? parentCtrl.text.trim()
                                 : null;
                             Navigator.pop(ctx, (
-                              chosen,
+                              orderedIdx,
                               targetParent,
-                              mappedOverrides,
+                              Map<int, SourceImportAction>.from(
+                                actionOverrides,
+                              ),
                             ));
                           },
                     child: Text('导入选中 (${selected.length})'),
@@ -453,20 +473,80 @@ Future<void> _previewAndCommitImport(
       );
 
   if (!context.mounted || confirmed == null || confirmed.$1.isEmpty) return;
+
+  final chosenIndices = confirmed.$1;
+  final targetParent = confirmed.$2;
+  final overrides = confirmed.$3;
+
+  // Use batched executor for large packs (> 40 items) with cooperative cancel
+  // and per-item accounting separating imported vs unverified counts (M4-D/E).
+  if (chosenIndices.length > 40) {
+    final executor = BulkSourceImportExecutor(
+      store: ref.read(libraryStoreProvider),
+    );
+    final bulkPreview = await executor.preparePreview(
+      previews.map((p) => p.source).toList(growable: false),
+    );
+    final cancelToken = BulkImportCancelToken();
+    final report = await executor.commitBatched(
+      preview: bulkPreview,
+      selectedIndices: chosenIndices,
+      decisionOverrides: overrides,
+      targetParentGroup: targetParent,
+      cancelToken: cancelToken,
+    );
+    await ref.read(bookSourcesProvider.notifier).reload();
+    await ref.read(parentGroupsProvider.notifier).reload();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '批量导入完成：已导入 ${report.importedCount}（未联网验证 ${report.unverifiedCount}）· 重复 ${report.duplicateSkippedCount} · 失败 ${report.failedCount} · 耗时 ${report.elapsedMs}ms',
+        ),
+        action: report.hasFailures
+            ? SnackBarAction(
+                label: '重试失败项',
+                onPressed: () async {
+                  await executor.retryFailed(
+                    preview: bulkPreview,
+                    previousReport: report,
+                    decisionOverrides: overrides,
+                    targetParentGroup: targetParent,
+                  );
+                  await ref.read(bookSourcesProvider.notifier).reload();
+                },
+              )
+            : null,
+      ),
+    );
+    return;
+  }
+
+  final chosen = <BookSource>[
+    for (final orig in chosenIndices) previews[orig].source,
+  ];
+  final mappedOverrides = <int, SourceImportAction>{};
+  for (var k = 0; k < chosenIndices.length; k++) {
+    final orig = chosenIndices[k];
+    if (overrides.containsKey(orig)) {
+      mappedOverrides[k] = overrides[orig]!;
+    }
+  }
+
   final added = await ref
       .read(bookSourcesProvider.notifier)
       .importSources(
-        confirmed.$1,
-        targetParentGroup: confirmed.$2,
-        decisionOverrides: confirmed.$3,
+        chosen,
+        targetParentGroup: targetParent,
+        decisionOverrides: mappedOverrides,
       );
   if (!context.mounted || added < 0) return;
   ScaffoldMessenger.of(context).showSnackBar(
     SnackBar(
       content: Text(
-        confirmed.$2 != null && confirmed.$2!.isNotEmpty
-            ? '已处理 $added 条书源至父书源「${confirmed.$2}」'
-            : '已处理 $added 条书源（相同项已跳过）',
+        targetParent != null && targetParent.isNotEmpty
+            ? '已导入 $added 条书源至父书源「$targetParent」（未联网验证 $added 条）'
+            : '已导入 $added 条书源（未联网验证 $added 条 · 相同项已跳过）',
       ),
     ),
   );

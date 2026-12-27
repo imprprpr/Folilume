@@ -79,6 +79,7 @@ class BookSourceService {
 
   SourceCookieStore get cookieStore => _cookieStore;
   SourceRequestScheduler get scheduler => _scheduler;
+  MangaSourceEngine get mangaEngine => _mangaEngine;
 
   /// Clears runtime session cookies for [sourceId] without touching manual config.
   void clearSession(String sourceId) => _cookieStore.clearSession(sourceId);

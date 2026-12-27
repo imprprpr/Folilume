@@ -33,10 +33,14 @@ class _GlobalSearchPresetSheetState
         .toList();
     final savedIds = ref.watch(globalSearchPresetProvider);
     final presetNotifier = ref.read(globalSearchPresetProvider.notifier);
-    final effectiveTargets = resolveGlobalSearchTargets(
+    final resolution = resolveGlobalSearchTargetsDetailed(
       enabledSources,
       savedIds,
+      presetConfigured: presetNotifier.configured,
+      isLoading: presetNotifier.isLoading,
+      loadFailed: presetNotifier.loadFailed,
     );
+    final effectiveTargets = resolution.targets;
     final effectiveIds = effectiveTargets.map((s) => s.id).toSet();
     final scheme = Theme.of(context).colorScheme;
     final q = _filterCtrl.text.trim().toLowerCase();
@@ -80,11 +84,30 @@ class _GlobalSearchPresetSheetState
                             ?.copyWith(fontWeight: FontWeight.w700),
                       ),
                       Text(
-                        savedIds.isEmpty
-                            ? '当前默认并发前 ${effectiveTargets.length} 个启用书源 · 勾选后将自动保存预设'
-                            : '已预设 ${effectiveIds.length} / ${enabledSources.length} 个书源参与全局并发搜索',
-                        style: Theme.of(context).textTheme.bodySmall
-                            ?.copyWith(color: scheme.onSurfaceVariant),
+                        switch (resolution.status) {
+                          GlobalSearchPresetStatus.loading => '正在载入搜索预设…',
+                          GlobalSearchPresetStatus.loadFailed =>
+                            '预设读取失败 · 勾选书源或点击「恢复默认」以修复',
+                          GlobalSearchPresetStatus.unconfiguredDefault =>
+                            '当前默认并发前 ${effectiveTargets.length} 个启用书源 · 勾选后将自动保存预设',
+                          GlobalSearchPresetStatus.explicitlyCleared =>
+                            '已清空预设（全局搜索将发出 0 个请求）· 可重新勾选或「恢复默认」',
+                          GlobalSearchPresetStatus.allInvalid =>
+                            '原预设的 ${resolution.invalidIds.length} 个书源已全部失效（已阻止发请求）· 请重选或恢复默认',
+                          GlobalSearchPresetStatus.configuredPartial =>
+                            '有效 ${effectiveIds.length} 个 · 失效 ${resolution.invalidIds.length} 个（仅搜有效项）',
+                          GlobalSearchPresetStatus.configuredValid =>
+                            '已预设 ${effectiveIds.length} / ${enabledSources.length} 个书源参与全局并发搜索',
+                        },
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color:
+                              resolution.status ==
+                                      GlobalSearchPresetStatus.allInvalid ||
+                                  resolution.status ==
+                                      GlobalSearchPresetStatus.loadFailed
+                              ? scheme.error
+                              : scheme.onSurfaceVariant,
+                        ),
                       ),
                     ],
                   ),
@@ -140,8 +163,14 @@ class _GlobalSearchPresetSheetState
                   const SizedBox(width: 8),
                   ActionChip(
                     visualDensity: VisualDensity.compact,
+                    label: const Text('清空预设'),
+                    onPressed: presetNotifier.clearExplicitly,
+                  ),
+                  const SizedBox(width: 8),
+                  ActionChip(
+                    visualDensity: VisualDensity.compact,
                     label: const Text('恢复默认'),
-                    onPressed: presetNotifier.clear,
+                    onPressed: presetNotifier.resetToDefault,
                   ),
                 ],
               ),
@@ -180,7 +209,8 @@ class _GlobalSearchPresetSheetState
                               tristate: true,
                               onChanged: (_) async {
                                 // Ensure baseline IDs exist before toggling group
-                                if (savedIds.isEmpty) {
+                                if (!presetNotifier.configured &&
+                                    savedIds.isEmpty) {
                                   await presetNotifier.setSources(effectiveIds);
                                 }
                                 await presetNotifier.toggleGroup(
@@ -218,7 +248,8 @@ class _GlobalSearchPresetSheetState
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                   onChanged: (_) async {
-                                    if (savedIds.isEmpty) {
+                                    if (!presetNotifier.configured &&
+                                        savedIds.isEmpty) {
                                       final next = Set<String>.from(
                                         effectiveIds,
                                       );

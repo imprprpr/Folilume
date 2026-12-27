@@ -6,10 +6,119 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/book_source.dart';
+import '../models/manga.dart';
 import 'book_source_service.dart';
 import 'image_request_headers.dart';
 import 'request_scheduler.dart';
 import 'source_cookie_store.dart';
+
+/// Five-stage end-to-end source health pipeline stages (M4-A).
+enum PipelineStage {
+  search('搜索'),
+  detail('详情'),
+  toc('目录'),
+  pages('取页'),
+  image('图片');
+
+  const PipelineStage(this.label);
+  final String label;
+}
+
+/// Execution outcome of a single [PipelineStage] (M4-A).
+enum PipelineStageStatus {
+  passed('通过'),
+  failed('失败'),
+  notExecuted('未执行'),
+  notApplicable('不适用');
+
+  const PipelineStageStatus(this.label);
+  final String label;
+}
+
+@immutable
+class PipelineStageResult {
+  const PipelineStageResult({
+    required this.stage,
+    required this.status,
+    this.durationMs = 0,
+    this.resultCount = 0,
+    this.failureCategory,
+    required this.summary,
+    this.nextAction = '',
+  });
+
+  final PipelineStage stage;
+  final PipelineStageStatus status;
+  final int durationMs;
+  final int resultCount;
+  final DiagnosticOutcome? failureCategory;
+  final String summary;
+  final String nextAction;
+}
+
+/// Full staged source health check report combining M4-A pipeline stages with
+/// N7 diagnostic error dimensions and unified M4-B sanitization.
+@immutable
+class SourcePipelineHealthReport {
+  const SourcePipelineHealthReport({
+    required this.sourceId,
+    required this.sourceName,
+    required this.sourceTypeLabel,
+    required this.sanitizedBaseUrl,
+    required this.platformSummary,
+    required this.uaLayerLabel,
+    required this.overallHealthy,
+    required this.stages,
+    required this.baseDiagnostic,
+    required this.summary,
+    required this.timestamp,
+  });
+
+  final String sourceId;
+  final String sourceName;
+  final String sourceTypeLabel;
+  final String sanitizedBaseUrl;
+  final String platformSummary;
+  final String uaLayerLabel;
+  final bool overallHealthy;
+  final List<PipelineStageResult> stages;
+  final SourceDiagnosticReport baseDiagnostic;
+  final String summary;
+  final DateTime timestamp;
+
+  PipelineStageResult stageOf(PipelineStage stage) =>
+      stages.firstWhere((s) => s.stage == stage);
+
+  int get totalDurationMs =>
+      stages.fold<int>(0, (acc, s) => acc + s.durationMs);
+
+  /// Copyable / exportable sanitized report using the exact same sanitizer
+  /// pipeline as the UI summary and stage outputs (M4-B).
+  String toSanitizedLog() {
+    final buf = StringBuffer()
+      ..writeln('=== Lumina Read 书源全链路分阶段诊断报告（已脱敏）===')
+      ..writeln('书源名称：$sourceName ($sourceTypeLabel)')
+      ..writeln('脱敏地址：$sanitizedBaseUrl')
+      ..writeln('平台能力：$platformSummary')
+      ..writeln('UA 生效层级：$uaLayerLabel')
+      ..writeln('综合健康：${overallHealthy ? '健康' : '异常'}')
+      ..writeln('底层诊断：${baseDiagnostic.outcome.label}')
+      ..writeln('摘要：$summary')
+      ..writeln('--- 五阶段健康检查 ---');
+    for (final st in stages) {
+      final cat = st.failureCategory != null
+          ? ' · 类别:${st.failureCategory!.label}'
+          : '';
+      buf.writeln(
+        '[${st.status.label}] ${st.stage.label} (${st.durationMs}ms · 结果:${st.resultCount}$cat)：${st.summary}',
+      );
+      if (st.nextAction.isNotEmpty) {
+        buf.writeln('  建议：${st.nextAction}');
+      }
+    }
+    return buf.toString().trimRight();
+  }
+}
 
 /// Distinct diagnostic phases required by N7.
 enum DiagnosticStage {
@@ -153,9 +262,35 @@ class DiagnosticSanitizer {
     caseSensitive: false,
   );
   static final RegExp _kvSecretRegex = RegExp(
-    r'\b(password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|cookie|session|sid|auth|sig|sign|ticket)\s*=\s*[^&\s,;\"\x27\)\]]+',
+    r'\b([A-Za-z0-9_]*(?:password|passwd|pwd|token|access_token|refresh_token|api_key|apikey|secret|cookie|session|sid|auth|sig|sign|ticket|user|username)[A-Za-z0-9_]*)\s*[:=]\s*[^&\s,;\"\x27\)\]]+',
     caseSensitive: false,
   );
+  static const Set<String> _benignPathSegments = {
+    'api',
+    'v1',
+    'v2',
+    'v3',
+    'opds',
+    'root',
+    'search',
+    'books',
+    'book',
+    'manga',
+    'comic',
+    'comics',
+    'home',
+    'index',
+    'feed',
+    'catalog',
+    'dl',
+    'img',
+    'images',
+    'chapters',
+    'chapter',
+    'pages',
+    'detail',
+    'check',
+  };
 
   /// Discard paths too, since some services put session tokens in them.
   static String sanitizeUrl(String rawUrl) {
@@ -190,6 +325,7 @@ class DiagnosticSanitizer {
     // 2. Redact known per-source secret literals if present verbatim.
     if (source != null) {
       final secrets = <String>[
+        source.authUsername,
         source.authPassword,
         source.cookieHeader,
         if (source.authUsername.trim().isNotEmpty &&
@@ -203,6 +339,26 @@ class DiagnosticSanitizer {
         if (s.length >= 2) {
           out = out.replaceAll(s, '[已脱敏]');
         }
+      }
+      // Redact non-generic path segments & query values from source URLs so
+      // path tokens / signed URL parameters cannot leak outside URL contexts.
+      for (final rawSourceUrl in [source.baseUrl, source.searchUrlTemplate]) {
+        final u = Uri.tryParse(rawSourceUrl.trim());
+        if (u == null) continue;
+        for (final seg in u.pathSegments) {
+          final cleanSeg = seg.trim();
+          if (cleanSeg.length >= 4 &&
+              !cleanSeg.contains('{') &&
+              !_benignPathSegments.contains(cleanSeg.toLowerCase())) {
+            out = out.replaceAll(cleanSeg, '[已脱敏]');
+          }
+        }
+        u.queryParameters.forEach((_, val) {
+          final cleanVal = val.trim();
+          if (cleanVal.length >= 3 && !cleanVal.contains('{')) {
+            out = out.replaceAll(cleanVal, '[已脱敏]');
+          }
+        });
       }
       // Also redact individual cookie k=v segments from manual Cookie header.
       if (source.cookieHeader.trim().isNotEmpty) {
@@ -255,11 +411,12 @@ class DiagnosticSanitizer {
 class SourceDiagnosticsService {
   SourceDiagnosticsService({
     required BookSourceService bookSourceService,
-    required this.cookieStore,
+    SourceCookieStore? cookieStore,
     this.globalUserAgentProvider,
     this.isAndroidProvider,
     this.platformLabelProvider,
-  }) : _service = bookSourceService;
+  }) : _service = bookSourceService,
+       cookieStore = cookieStore ?? bookSourceService.cookieStore;
 
   final BookSourceService _service;
   final SourceCookieStore cookieStore;
@@ -1197,6 +1354,593 @@ class SourceDiagnosticsService {
         nextActions: const ['检查图床域名与请求头配置后重试'],
       );
     }
+  }
+
+  /// Runs the M4-A five-stage health pipeline (`search -> detail -> toc ->
+  /// pages -> image`) while preserving N7 failure categories and unified M4-B
+  /// redaction. Never mutates or disables [source].
+  Future<SourcePipelineHealthReport> diagnosePipeline(
+    BookSource source, {
+    String probeQuery = '',
+    RequestToken? token,
+  }) async {
+    final effectiveToken =
+        token ?? RequestToken(timeout: const Duration(seconds: 30));
+    final globalUa = globalUserAgentProvider?.call() ?? '';
+    final resolvedUa = source.resolveUserAgent(globalDefault: globalUa);
+    final sanitizedBase = DiagnosticSanitizer.sanitizeUrl(source.baseUrl);
+    final platformSummary = _platformCapabilitySummary(source);
+
+    String clean(String text) => DiagnosticSanitizer.sanitizeText(
+      text,
+      source: source,
+      probeQuery: probeQuery,
+    );
+
+    PipelineStageResult sanitizeStage(PipelineStageResult r) =>
+        PipelineStageResult(
+          stage: r.stage,
+          status: r.status,
+          durationMs: r.durationMs,
+          resultCount: r.resultCount,
+          failureCategory: r.failureCategory,
+          summary: clean(r.summary),
+          nextAction: clean(r.nextAction),
+        );
+
+    final baseReport = await diagnose(
+      source,
+      probeQuery: probeQuery,
+      token: effectiveToken,
+    );
+
+    final searchFailed =
+        baseReport.failedStage != null &&
+        baseReport.failedStage != DiagnosticStage.imageLoad;
+    final searchDurationMs = baseReport.steps
+        .where((s) => s.stage != DiagnosticStage.imageLoad)
+        .fold<int>(0, (acc, s) => acc + s.durationMs);
+    final imageStep = baseReport.steps
+        .cast<DiagnosticStepResult?>()
+        .firstWhere(
+          (s) => s?.stage == DiagnosticStage.imageLoad,
+          orElse: () => null,
+        );
+
+    final searchStage = sanitizeStage(
+      PipelineStageResult(
+        stage: PipelineStage.search,
+        status: searchFailed
+            ? PipelineStageStatus.failed
+            : PipelineStageStatus.passed,
+        durationMs: searchDurationMs,
+        resultCount: baseReport.itemCount,
+        failureCategory: searchFailed ? baseReport.outcome : null,
+        summary: searchFailed
+            ? baseReport.summary
+            : '搜索/抓取通过，提取到 ${baseReport.itemCount} 条有效条目',
+        nextAction: searchFailed && baseReport.nextActions.isNotEmpty
+            ? baseReport.nextActions.first
+            : '',
+      ),
+    );
+
+    // Non-JS standard sources (OPDS / Gutendex / CustomJSON) do not have
+    // separate manga detail/toc/pages stages -> explicitly mark notApplicable.
+    if (source.type != BookSourceType.legadoJs) {
+      final stages = <PipelineStageResult>[
+        searchStage,
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.detail,
+            status: PipelineStageStatus.notApplicable,
+            summary: '${source.type.label}书源无独立详情页抓取阶段',
+          ),
+        ),
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.toc,
+            status: PipelineStageStatus.notApplicable,
+            summary: '${source.type.label}书源无独立章节目录阶段',
+          ),
+        ),
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.pages,
+            status: PipelineStageStatus.notApplicable,
+            summary: '${source.type.label}书源无独立漫画取页阶段',
+          ),
+        ),
+        if (searchFailed)
+          sanitizeStage(
+            const PipelineStageResult(
+              stage: PipelineStage.image,
+              status: PipelineStageStatus.notExecuted,
+              summary: '前置搜索阶段失败，未执行图片探测',
+            ),
+          )
+        else if (imageStep == null || imageStep.skipped)
+          sanitizeStage(
+            const PipelineStageResult(
+              stage: PipelineStage.image,
+              status: PipelineStageStatus.notApplicable,
+              summary: '当前结果不含可探测封面图',
+            ),
+          )
+        else
+          sanitizeStage(
+            PipelineStageResult(
+              stage: PipelineStage.image,
+              status: imageStep.passed
+                  ? PipelineStageStatus.passed
+                  : PipelineStageStatus.failed,
+              durationMs: imageStep.durationMs,
+              resultCount: imageStep.passed ? 1 : 0,
+              failureCategory: imageStep.passed
+                  ? null
+                  : DiagnosticOutcome.imageFailed,
+              summary: imageStep.summary,
+              nextAction: !imageStep.passed && baseReport.nextActions.isNotEmpty
+                  ? baseReport.nextActions.first
+                  : '',
+            ),
+          ),
+      ];
+
+      final healthy =
+          !searchFailed &&
+          stages.every((s) => s.status != PipelineStageStatus.failed);
+      return SourcePipelineHealthReport(
+        sourceId: source.id,
+        sourceName: clean(source.name),
+        sourceTypeLabel: source.type.label,
+        sanitizedBaseUrl: sanitizedBase,
+        platformSummary: platformSummary,
+        uaLayerLabel: resolvedUa.layer.label,
+        overallHealthy: healthy,
+        stages: List<PipelineStageResult>.unmodifiable(stages),
+        baseDiagnostic: baseReport,
+        summary: clean(baseReport.summary),
+        timestamp: DateTime.now(),
+      );
+    }
+
+    // Legado JS/Jsoup manga sources: execute detail -> toc -> pages -> image
+    // when search passed; otherwise mark downstream stages notExecuted.
+    if (searchFailed) {
+      final stages = <PipelineStageResult>[
+        searchStage,
+        for (final st in const [
+          PipelineStage.detail,
+          PipelineStage.toc,
+          PipelineStage.pages,
+          PipelineStage.image,
+        ])
+          sanitizeStage(
+            PipelineStageResult(
+              stage: st,
+              status: PipelineStageStatus.notExecuted,
+              summary: '前置搜索阶段失败，未执行${st.label}检测',
+            ),
+          ),
+      ];
+      return SourcePipelineHealthReport(
+        sourceId: source.id,
+        sourceName: clean(source.name),
+        sourceTypeLabel: source.type.label,
+        sanitizedBaseUrl: sanitizedBase,
+        platformSummary: platformSummary,
+        uaLayerLabel: resolvedUa.layer.label,
+        overallHealthy: false,
+        stages: List<PipelineStageResult>.unmodifiable(stages),
+        baseDiagnostic: baseReport,
+        summary: clean(baseReport.summary),
+        timestamp: DateTime.now(),
+      );
+    }
+
+    // Re-fetch first candidate entry for detail -> toc -> pages probing.
+    final engine = _service.mangaEngine;
+    final trimmedQuery = probeQuery.trim();
+    List<RemoteBookEntry> searchHits = const [];
+    try {
+      searchHits = await _service.searchOrBrowse(
+        source,
+        query: trimmedQuery,
+        token: effectiveToken.createChild(suffix: 'pipe_s'),
+        priority: RequestPriority.interactive,
+      );
+    } catch (_) {
+      searchHits = const [];
+    }
+    if (searchHits.isEmpty || searchHits.first.downloadUrl.trim().isEmpty) {
+      final stages = <PipelineStageResult>[
+        searchStage,
+        for (final st in const [
+          PipelineStage.detail,
+          PipelineStage.toc,
+          PipelineStage.pages,
+          PipelineStage.image,
+        ])
+          sanitizeStage(
+            PipelineStageResult(
+              stage: st,
+              status: PipelineStageStatus.notExecuted,
+              summary: '未获取到带详情地址的候选作品，跳过${st.label}检测',
+            ),
+          ),
+      ];
+      return SourcePipelineHealthReport(
+        sourceId: source.id,
+        sourceName: clean(source.name),
+        sourceTypeLabel: source.type.label,
+        sanitizedBaseUrl: sanitizedBase,
+        platformSummary: platformSummary,
+        uaLayerLabel: resolvedUa.layer.label,
+        overallHealthy: false,
+        stages: List<PipelineStageResult>.unmodifiable(stages),
+        baseDiagnostic: baseReport,
+        summary: clean('搜索未返回可用作品详情地址'),
+        timestamp: DateTime.now(),
+      );
+    }
+
+    final sampleBook = searchHits.first;
+    final stages = <PipelineStageResult>[searchStage];
+    MangaBookInfo? detailInfo;
+    final detailSw = Stopwatch()..start();
+    try {
+      detailInfo = await engine.bookInfo(
+        source,
+        sampleBook.downloadUrl,
+        token: effectiveToken.createChild(suffix: 'pipe_detail'),
+      );
+      detailSw.stop();
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.detail,
+            status: PipelineStageStatus.passed,
+            durationMs: detailSw.elapsedMilliseconds,
+            resultCount: 1,
+            summary: '作品详情抓取成功',
+          ),
+        ),
+      );
+    } catch (e) {
+      detailSw.stop();
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.detail,
+            status: PipelineStageStatus.failed,
+            durationMs: detailSw.elapsedMilliseconds,
+            failureCategory: _classifyPipelineError(e),
+            summary: '详情阶段失败：${e.toString()}',
+            nextAction: '检查 ruleBookInfo 选择器或登录会话后重试',
+          ),
+        ),
+      );
+      for (final st in const [
+        PipelineStage.toc,
+        PipelineStage.pages,
+        PipelineStage.image,
+      ]) {
+        stages.add(
+          sanitizeStage(
+            PipelineStageResult(
+              stage: st,
+              status: PipelineStageStatus.notExecuted,
+              summary: '详情阶段失败，未执行${st.label}检测',
+            ),
+          ),
+        );
+      }
+      return SourcePipelineHealthReport(
+        sourceId: source.id,
+        sourceName: clean(source.name),
+        sourceTypeLabel: source.type.label,
+        sanitizedBaseUrl: sanitizedBase,
+        platformSummary: platformSummary,
+        uaLayerLabel: resolvedUa.layer.label,
+        overallHealthy: false,
+        stages: List<PipelineStageResult>.unmodifiable(stages),
+        baseDiagnostic: baseReport,
+        summary: clean('详情页抓取失败，后续阶段未执行'),
+        timestamp: DateTime.now(),
+      );
+    }
+
+    // Stage 3: TOC
+    final bookPayload = detailInfo.toMap();
+    List<MangaChapter> chapters = const [];
+    final tocSw = Stopwatch()..start();
+    try {
+      chapters = await engine.chapters(
+        source,
+        sampleBook.downloadUrl,
+        book: bookPayload,
+        token: effectiveToken.createChild(suffix: 'pipe_toc'),
+      );
+      tocSw.stop();
+      if (chapters.isEmpty) {
+        stages.add(
+          sanitizeStage(
+            PipelineStageResult(
+              stage: PipelineStage.toc,
+              status: PipelineStageStatus.failed,
+              durationMs: tocSw.elapsedMilliseconds,
+              resultCount: 0,
+              failureCategory: DiagnosticOutcome.emptyResult,
+              summary: '章节目录返回 0 条章节',
+              nextAction: '检查 ruleToc 选择器或站点目录结构是否变动',
+            ),
+          ),
+        );
+        for (final st in const [PipelineStage.pages, PipelineStage.image]) {
+          stages.add(
+            sanitizeStage(
+              PipelineStageResult(
+                stage: st,
+                status: PipelineStageStatus.notExecuted,
+                summary: '目录阶段为空，未执行${st.label}检测',
+              ),
+            ),
+          );
+        }
+        return SourcePipelineHealthReport(
+          sourceId: source.id,
+          sourceName: clean(source.name),
+          sourceTypeLabel: source.type.label,
+          sanitizedBaseUrl: sanitizedBase,
+          platformSummary: platformSummary,
+          uaLayerLabel: resolvedUa.layer.label,
+          overallHealthy: false,
+          stages: List<PipelineStageResult>.unmodifiable(stages),
+          baseDiagnostic: baseReport,
+          summary: clean('目录解析为空，后续阶段未执行'),
+          timestamp: DateTime.now(),
+        );
+      }
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.toc,
+            status: PipelineStageStatus.passed,
+            durationMs: tocSw.elapsedMilliseconds,
+            resultCount: chapters.length,
+            summary: '目录解析通过，共 ${chapters.length} 话',
+          ),
+        ),
+      );
+    } catch (e) {
+      tocSw.stop();
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.toc,
+            status: PipelineStageStatus.failed,
+            durationMs: tocSw.elapsedMilliseconds,
+            failureCategory: _classifyPipelineError(e),
+            summary: '目录阶段失败：${e.toString()}',
+            nextAction: '检查 ruleToc 规则或会话权限后重试',
+          ),
+        ),
+      );
+      for (final st in const [PipelineStage.pages, PipelineStage.image]) {
+        stages.add(
+          sanitizeStage(
+            PipelineStageResult(
+              stage: st,
+              status: PipelineStageStatus.notExecuted,
+              summary: '目录阶段失败，未执行${st.label}检测',
+            ),
+          ),
+        );
+      }
+      return SourcePipelineHealthReport(
+        sourceId: source.id,
+        sourceName: clean(source.name),
+        sourceTypeLabel: source.type.label,
+        sanitizedBaseUrl: sanitizedBase,
+        platformSummary: platformSummary,
+        uaLayerLabel: resolvedUa.layer.label,
+        overallHealthy: false,
+        stages: List<PipelineStageResult>.unmodifiable(stages),
+        baseDiagnostic: baseReport,
+        summary: clean('目录阶段失败，后续阶段未执行'),
+        timestamp: DateTime.now(),
+      );
+    }
+
+    // Stage 4: Pages
+    final firstChapter = chapters.first;
+    MangaPageBundle? pageBundle;
+    final pagesSw = Stopwatch()..start();
+    try {
+      pageBundle = await engine.pages(
+        source,
+        firstChapter.url,
+        book: bookPayload,
+        chapter: firstChapter.toMap(),
+        token: effectiveToken.createChild(suffix: 'pipe_pages'),
+      );
+      pagesSw.stop();
+      if (pageBundle.images.isEmpty) {
+        stages.add(
+          sanitizeStage(
+            PipelineStageResult(
+              stage: PipelineStage.pages,
+              status: PipelineStageStatus.failed,
+              durationMs: pagesSw.elapsedMilliseconds,
+              resultCount: 0,
+              failureCategory: DiagnosticOutcome.emptyResult,
+              summary: '正文取页返回 0 张图片',
+              nextAction: '检查 ruleContent 选择器或账号阅读权限',
+            ),
+          ),
+        );
+        stages.add(
+          sanitizeStage(
+            const PipelineStageResult(
+              stage: PipelineStage.image,
+              status: PipelineStageStatus.notExecuted,
+              summary: '取页返回 0 张图片，未执行图片探测',
+            ),
+          ),
+        );
+        return SourcePipelineHealthReport(
+          sourceId: source.id,
+          sourceName: clean(source.name),
+          sourceTypeLabel: source.type.label,
+          sanitizedBaseUrl: sanitizedBase,
+          platformSummary: platformSummary,
+          uaLayerLabel: resolvedUa.layer.label,
+          overallHealthy: false,
+          stages: List<PipelineStageResult>.unmodifiable(stages),
+          baseDiagnostic: baseReport,
+          summary: clean('正文取页为空，未执行图片加载探测'),
+          timestamp: DateTime.now(),
+        );
+      }
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.pages,
+            status: PipelineStageStatus.passed,
+            durationMs: pagesSw.elapsedMilliseconds,
+            resultCount: pageBundle.images.length,
+            summary: '正文取页通过，共 ${pageBundle.images.length} 页',
+          ),
+        ),
+      );
+    } catch (e) {
+      pagesSw.stop();
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.pages,
+            status: PipelineStageStatus.failed,
+            durationMs: pagesSw.elapsedMilliseconds,
+            failureCategory: _classifyPipelineError(e),
+            summary: '取页阶段失败：${e.toString()}',
+            nextAction: '检查 ruleContent 脚本或登录会话后重试',
+          ),
+        ),
+      );
+      stages.add(
+        sanitizeStage(
+          const PipelineStageResult(
+            stage: PipelineStage.image,
+            status: PipelineStageStatus.notExecuted,
+            summary: '取页阶段失败，未执行图片探测',
+          ),
+        ),
+      );
+      return SourcePipelineHealthReport(
+        sourceId: source.id,
+        sourceName: clean(source.name),
+        sourceTypeLabel: source.type.label,
+        sanitizedBaseUrl: sanitizedBase,
+        platformSummary: platformSummary,
+        uaLayerLabel: resolvedUa.layer.label,
+        overallHealthy: false,
+        stages: List<PipelineStageResult>.unmodifiable(stages),
+        baseDiagnostic: baseReport,
+        summary: clean('取页阶段失败，图片阶段未执行'),
+        timestamp: DateTime.now(),
+      );
+    }
+
+    // Stage 5: Image probe on first manga page
+    final firstImg = pageBundle.images.first;
+    final imgSw = Stopwatch()..start();
+    try {
+      final resolved = ImageRequestHeaders.resolve(
+        imageUrl: firstImg.url,
+        source: source,
+        globalDefaultUserAgent: globalUa,
+        cookieStore: cookieStore,
+        referer: firstChapter.url,
+        perImageHeaders: firstImg.headers,
+      );
+      final probe = await _service.probeImageForDiagnostics(
+        resolved,
+        token: effectiveToken.createChild(
+          suffix: 'pipe_img',
+          maxTimeout: const Duration(seconds: 8),
+        ),
+      );
+      imgSw.stop();
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.image,
+            status: probe.isOk
+                ? PipelineStageStatus.passed
+                : PipelineStageStatus.failed,
+            durationMs: imgSw.elapsedMilliseconds,
+            resultCount: probe.isOk ? 1 : 0,
+            failureCategory: probe.isOk ? null : DiagnosticOutcome.imageFailed,
+            summary: probe.isOk
+                ? '正文首图加载正常（HTTP ${probe.statusCode} · ${probe.byteLength} 字节）'
+                : '正文首图加载失败（HTTP ${probe.statusCode}）',
+            nextAction: probe.isOk ? '' : '检查图床防盗链 Referer、登录态或代理配置',
+          ),
+        ),
+      );
+    } catch (e) {
+      imgSw.stop();
+      stages.add(
+        sanitizeStage(
+          PipelineStageResult(
+            stage: PipelineStage.image,
+            status: PipelineStageStatus.failed,
+            durationMs: imgSw.elapsedMilliseconds,
+            failureCategory: DiagnosticOutcome.imageFailed,
+            summary: '正文首图加载异常：${e.toString()}',
+            nextAction: '检查图床域名与代理连通性',
+          ),
+        ),
+      );
+    }
+
+    final healthy = stages.every((s) => s.status != PipelineStageStatus.failed);
+    return SourcePipelineHealthReport(
+      sourceId: source.id,
+      sourceName: clean(source.name),
+      sourceTypeLabel: source.type.label,
+      sanitizedBaseUrl: sanitizedBase,
+      platformSummary: platformSummary,
+      uaLayerLabel: resolvedUa.layer.label,
+      overallHealthy: healthy,
+      stages: List<PipelineStageResult>.unmodifiable(stages),
+      baseDiagnostic: baseReport,
+      summary: clean(healthy ? '五阶段全链路检测全部通过' : '部分阶段检测失败，请查看分阶段明细'),
+      timestamp: DateTime.now(),
+    );
+  }
+
+  static DiagnosticOutcome _classifyPipelineError(Object error) {
+    final msg = error.toString();
+    final lower = msg.toLowerCase();
+    if (lower.contains('401') ||
+        lower.contains('403') ||
+        lower.contains('unauthorized') ||
+        lower.contains('forbidden') ||
+        msg.contains('登录')) {
+      return DiagnosticOutcome.authFailed;
+    }
+    if (lower.contains('timeout') || msg.contains('超时')) {
+      return DiagnosticOutcome.timeout;
+    }
+    if (msg.contains('规则') ||
+        msg.contains('脚本') ||
+        lower.contains('rhino') ||
+        msg.contains('解析')) {
+      return DiagnosticOutcome.ruleNoMatch;
+    }
+    return DiagnosticOutcome.connectionFailed;
   }
 
   static bool _looksLikeLoginWall(String lowerSample) {

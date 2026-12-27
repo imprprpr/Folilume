@@ -96,3 +96,12 @@
   - `flutter test --no-pub -r compact test/v170_offline_queue_test.dart test/v170_offline_reader_test.dart test/v160_p5_backup_restore_rebind_test.dart test/v161_storage_test.dart` → **21 passed / 0 failed**（退出码 `0`）
   - 覆盖：M3-A 连点三次仅 1 任务 12 成品、单图仅请求 1 次且队列/清单零凭据明文；M3-B 前 5 页落盘第 6 页写一半中断后重启，前 5 页重下 = 0 且第 6 页走 HTTP `Range` 续传；M3-C 飞行模式冷启动读取 2 章 24 页与书签定位，外网请求数严格 = **0**，清普通缓存后仍可读；M3-D 破坏第 4 页仅修复第 4 页（1 次 GET）、401 暂停鉴权、200 误返 HTML 拒落盘、空间不足暂停、无 `Content-Length` 兼容；M3-E/M3-F 暂停重启不自动续跑、取消清理不复活、2 本书旧备份恢复至 3 本书库保留第 3 本及其有效离线成品。
 - **缺口**：真机飞行模式实测将在批次 7（V2454A `.qa170`）经用户确认或可控断网条件下执行。
+
+### 批次 4 / M4（分阶段诊断、统一脱敏、搜索预设防扩权与大包分批管理）
+- **状态**：已完成
+- **变更文件**：`lib/core/sources/bulk_source_import.dart`、`lib/core/sources/source_diagnostics.dart`、`lib/core/sources/book_source_service.dart`、`lib/features/discover/discover_providers.dart`、`lib/features/discover/global_search_preset.dart`、`lib/features/discover/discover_screen.dart`、`lib/features/discover/book_source_detail_screen.dart`、`lib/features/discover/source_transfer.dart`、`test/v170_source_management_test.dart`
+- **执行命令与结果**：
+  - `flutter analyze --no-pub` → `No issues found!`（退出码 `0`）
+  - `flutter test --no-pub -r expanded test/v170_source_management_test.dart test/v142_n7_diagnostics_test.dart test/v142_n4_n6_cancel_scheduler_test.dart` → **14 passed / 0 failed**（退出码 `0`）
+  - 覆盖：M4-A 五阶段健康诊断（搜索/详情/目录/取页/图片，OPDS 标示「不适用」，前置失败标示后续「未执行」，不改写/自动停用书源）；M4-B 统一脱敏覆盖账号、密码、Cookie、Basic/Bearer、查询词、路径参数、签名 URL 与响应正文；M4-C 预设状态机区分载入中/读取失败/从未配置/部分失效/全部失效（发出 0 请求）/显式清空/恢复默认，并覆盖停用、删除与重绑；M4-D/E 200 条与 1,000 条合成包分组与类型筛选、跨批去重、批次写入失败仅重试失败批（最终 198 唯一有效源）、区分已导入与未联网验证，以及 1,000 条预览（< 1,500ms）与协作取消（< 300ms）。
+- **缺口**：真机界面滚动与大包导入交互将在批次 7 实测。

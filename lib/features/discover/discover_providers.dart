@@ -395,30 +395,96 @@ final bookSourcesProvider =
       BookSourcesNotifier.new,
     );
 
+/// Explicit status of the user's global search preset resolution (M4-C).
+enum GlobalSearchPresetStatus {
+  loading('载入中'),
+  loadFailed('读取失败'),
+  unconfiguredDefault('默认前 5 个'),
+  configuredValid('已预设'),
+  configuredPartial('部分失效'),
+  allInvalid('全部失效'),
+  explicitlyCleared('已清空预设');
+
+  const GlobalSearchPresetStatus(this.label);
+  final String label;
+}
+
+/// Detailed resolution outcome for Global Concurrent Search (M4-C).
+@immutable
+class GlobalSearchPresetResolution {
+  const GlobalSearchPresetResolution({
+    required this.status,
+    required this.targets,
+    this.invalidIds = const [],
+    this.message = '',
+  });
+
+  final GlobalSearchPresetStatus status;
+  final List<BookSource> targets;
+  final List<String> invalidIds;
+  final String message;
+
+  bool get canSearch => targets.isNotEmpty;
+}
+
 /// Persisted set of preset source IDs selected by the user for Global
 /// Concurrent Search (全局并发搜索预设书源).
+///
+/// Tracks [isLoading], [loadFailed], and [configured] explicitly so async
+/// hydration, read errors, explicit clearing, or all-invalid presets NEVER
+/// silently expand into default global search requests (M4-C).
 class GlobalSearchPresetNotifier extends Notifier<Set<String>> {
+  late Future<void> ready;
+  bool _isLoading = true;
+  bool _loadFailed = false;
+  bool _configured = false;
+
+  bool get isLoading => _isLoading;
+  bool get loadFailed => _loadFailed;
+  bool get configured => _configured;
+
   @override
   Set<String> build() {
-    _hydrate();
+    ready = _hydrate();
     return const <String>{};
   }
 
   Future<void> _hydrate() async {
-    final loaded = await ref
-        .read(libraryStoreProvider)
-        .loadGlobalSearchSourceIds();
-    if (!ref.mounted) return;
-    state = loaded.toSet();
+    _isLoading = true;
+    _loadFailed = false;
+    try {
+      final store = ref.read(libraryStoreProvider);
+      final loaded = await store.loadGlobalSearchSourceIds();
+      final persistedConfigured = await store.loadGlobalSearchPresetConfigured();
+      if (!ref.mounted) return;
+      _configured =
+          persistedConfigured == true ||
+          (persistedConfigured == null && loaded.isNotEmpty);
+      _isLoading = false;
+      _loadFailed = false;
+      state = loaded.toSet();
+    } catch (_) {
+      if (!ref.mounted) return;
+      _isLoading = false;
+      _loadFailed = true;
+      state = const <String>{};
+    }
   }
 
-  Future<void> reload() => _hydrate();
+  Future<void> reload() {
+    final future = _hydrate();
+    ready = future;
+    return future;
+  }
 
-  Future<void> _save(Set<String> next) async {
+  Future<void> _save(Set<String> next, {required bool configured}) async {
+    _configured = configured;
+    _isLoading = false;
+    _loadFailed = false;
     state = next;
-    await ref
-        .read(libraryStoreProvider)
-        .saveGlobalSearchSourceIds(next.toList());
+    final store = ref.read(libraryStoreProvider);
+    await store.saveGlobalSearchSourceIds(next.toList());
+    await store.saveGlobalSearchPresetConfigured(configured);
   }
 
   Future<void> toggleSource(String sourceId) async {
@@ -426,11 +492,11 @@ class GlobalSearchPresetNotifier extends Notifier<Set<String>> {
     if (!next.add(sourceId)) {
       next.remove(sourceId);
     }
-    await _save(next);
+    await _save(next, configured: true);
   }
 
   Future<void> setSources(Iterable<String> ids) async {
-    await _save(ids.toSet());
+    await _save(ids.toSet(), configured: true);
   }
 
   Future<void> toggleGroup(
@@ -449,10 +515,20 @@ class GlobalSearchPresetNotifier extends Notifier<Set<String>> {
     } else {
       next.addAll(groupIds);
     }
-    await _save(next);
+    await _save(next, configured: true);
   }
 
-  Future<void> clear() async => _save(const <String>{});
+  /// Explicitly clears the preset so global search sends 0 requests until
+  /// the user selects sources again or clicks「恢复默认」.
+  Future<void> clearExplicitly() async =>
+      _save(const <String>{}, configured: true);
+
+  /// Resets back to the unconfigured default behavior (first 5 enabled sources).
+  Future<void> resetToDefault() async =>
+      _save(const <String>{}, configured: false);
+
+  /// Alias kept for backward compatibility (resets to default).
+  Future<void> clear() async => resetToDefault();
 }
 
 final globalSearchPresetProvider =
@@ -460,19 +536,101 @@ final globalSearchPresetProvider =
       GlobalSearchPresetNotifier.new,
     );
 
-/// Resolves the active list of sources to query in Global Search mode.
-/// If the user has not saved a preset (or all saved IDs were disabled/removed),
-/// gracefully defaults to the first 5 enabled sources so global search works immediately.
+/// Detailed M4-C preset scope resolver.
+///
+/// Guarantees:
+/// - `isLoading` or `loadFailed` -> 0 targets (never expands to default 5);
+/// - Never configured (`!presetConfigured && savedPresetIds.isEmpty`) -> legacy
+///   default first 5 enabled sources;
+/// - Explicitly cleared (`presetConfigured && savedPresetIds.isEmpty`) -> 0
+///   targets with explicit explanation and restore-default hint;
+/// - Configured & partially valid -> ONLY valid enabled targets (never expands);
+/// - Configured & all invalid -> 0 targets with re-select / restore hint.
+GlobalSearchPresetResolution resolveGlobalSearchTargetsDetailed(
+  List<BookSource> enabledSources,
+  Set<String> savedPresetIds, {
+  required bool presetConfigured,
+  bool isLoading = false,
+  bool loadFailed = false,
+}) {
+  if (isLoading) {
+    return const GlobalSearchPresetResolution(
+      status: GlobalSearchPresetStatus.loading,
+      targets: <BookSource>[],
+      message: '正在载入搜索预设，请稍候再试',
+    );
+  }
+  if (loadFailed) {
+    return const GlobalSearchPresetResolution(
+      status: GlobalSearchPresetStatus.loadFailed,
+      targets: <BookSource>[],
+      message: '搜索预设读取失败，已阻止默认全库搜索，请重新选择预设或恢复默认',
+    );
+  }
+
+  if (!presetConfigured && savedPresetIds.isEmpty) {
+    final defaults = enabledSources.take(5).toList(growable: false);
+    return GlobalSearchPresetResolution(
+      status: GlobalSearchPresetStatus.unconfiguredDefault,
+      targets: defaults,
+      message: defaults.isEmpty ? '请先在书源管理中开启至少一个书源' : '',
+    );
+  }
+
+  if (presetConfigured && savedPresetIds.isEmpty) {
+    return const GlobalSearchPresetResolution(
+      status: GlobalSearchPresetStatus.explicitlyCleared,
+      targets: <BookSource>[],
+      message: '已清空全局搜索预设，本次不会发起请求；请重新勾选预设书源或点击「恢复默认」',
+    );
+  }
+
+  final enabledById = {for (final s in enabledSources) s.id: s};
+  final matched = <BookSource>[];
+  final invalidIds = <String>[];
+  for (final s in enabledSources) {
+    if (savedPresetIds.contains(s.id)) matched.add(s);
+  }
+  for (final id in savedPresetIds) {
+    if (!enabledById.containsKey(id)) invalidIds.add(id);
+  }
+
+  if (matched.isEmpty) {
+    return GlobalSearchPresetResolution(
+      status: GlobalSearchPresetStatus.allInvalid,
+      targets: const <BookSource>[],
+      invalidIds: List<String>.unmodifiable(invalidIds),
+      message:
+          '已配置的 ${invalidIds.length} 个预设书源已全部失效（可能被删除或停用），本次未发起请求；请重新选择预设书源或点击「恢复默认」',
+    );
+  }
+
+  if (invalidIds.isNotEmpty) {
+    return GlobalSearchPresetResolution(
+      status: GlobalSearchPresetStatus.configuredPartial,
+      targets: List<BookSource>.unmodifiable(matched),
+      invalidIds: List<String>.unmodifiable(invalidIds),
+      message: '预设中有 ${invalidIds.length} 个书源已失效，仅搜索其余 ${matched.length} 个有效书源',
+    );
+  }
+
+  return GlobalSearchPresetResolution(
+    status: GlobalSearchPresetStatus.configuredValid,
+    targets: List<BookSource>.unmodifiable(matched),
+  );
+}
+
+/// Legacy convenience helper for callers that only have `(enabledSources, savedPresetIds)`.
 List<BookSource> resolveGlobalSearchTargets(
   List<BookSource> enabledSources,
-  Set<String> savedPresetIds,
-) {
-  if (enabledSources.isEmpty) return const [];
-  final matched = enabledSources
-      .where((s) => savedPresetIds.contains(s.id))
-      .toList();
-  if (matched.isNotEmpty) return matched;
-  return enabledSources.take(5).toList();
+  Set<String> savedPresetIds, {
+  bool presetConfigured = false,
+}) {
+  return resolveGlobalSearchTargetsDetailed(
+    enabledSources,
+    savedPresetIds,
+    presetConfigured: presetConfigured,
+  ).targets;
 }
 
 /// Per-source result group returned during concurrent Global Search.
@@ -671,14 +829,24 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         .where((s) => s.enabled)
         .toList();
     final presetIds = ref.read(globalSearchPresetProvider);
-    final targets = resolveGlobalSearchTargets(enabledSources, presetIds);
+    final presetNotifier = ref.read(globalSearchPresetProvider.notifier);
+    final resolution = resolveGlobalSearchTargetsDetailed(
+      enabledSources,
+      presetIds,
+      presetConfigured: presetNotifier.configured,
+      isLoading: presetNotifier.isLoading,
+      loadFailed: presetNotifier.loadFailed,
+    );
+    final targets = resolution.targets;
 
-    if (targets.isEmpty) {
+    if (!resolution.canSearch) {
       state = state.copyWith(
         query: trimmed,
         globalSections: const [],
         isLoading: false,
-        error: '请先在书源管理中开启至少一个书源',
+        error: resolution.message.isNotEmpty
+            ? resolution.message
+            : '请先在书源管理中开启至少一个书源',
       );
       return;
     }

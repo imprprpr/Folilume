@@ -31,6 +31,7 @@ class _BookSourceDetailScreenState
   bool _testingConnection = false;
   RequestToken? _testToken;
   SourceDiagnosticReport? _diagnosticReport;
+  SourcePipelineHealthReport? _pipelineReport;
 
   @override
   void dispose() {
@@ -544,11 +545,14 @@ class _BookSourceDetailScreenState
     _testToken = token;
     setState(() => _testingConnection = true);
     try {
-      final report = await ref
+      final pipeline = await ref
           .read(sourceDiagnosticsServiceProvider)
-          .diagnose(source, token: token);
+          .diagnosePipeline(source, token: token);
       if (!mounted || token.isCancelled) return;
-      setState(() => _diagnosticReport = report);
+      setState(() {
+        _pipelineReport = pipeline;
+        _diagnosticReport = pipeline.baseDiagnostic;
+      });
     } on RequestCancelledException {
       return;
     } catch (e) {
@@ -569,8 +573,14 @@ class _BookSourceDetailScreenState
     }
   }
 
-  Future<void> _copyDiagnosticReport(SourceDiagnosticReport report) async {
-    await Clipboard.setData(ClipboardData(text: report.toSanitizedLog()));
+  Future<void> _copyDiagnosticReport(
+    SourceDiagnosticReport report, {
+    SourcePipelineHealthReport? pipeline,
+  }) async {
+    final text = pipeline != null
+        ? '${report.toSanitizedLog()}\n\n${pipeline.toSanitizedLog()}'
+        : report.toSanitizedLog();
+    await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -947,8 +957,19 @@ class _BookSourceDetailScreenState
                       _diagnosticReport!.sourceId == source.id)
                     _DiagnosticReportPanel(
                       report: _diagnosticReport!,
-                      onCopy: () => _copyDiagnosticReport(_diagnosticReport!),
-                      onClear: () => setState(() => _diagnosticReport = null),
+                      pipeline: _pipelineReport?.sourceId == source.id
+                          ? _pipelineReport
+                          : null,
+                      onCopy: () => _copyDiagnosticReport(
+                        _diagnosticReport!,
+                        pipeline: _pipelineReport?.sourceId == source.id
+                            ? _pipelineReport
+                            : null,
+                      ),
+                      onClear: () => setState(() {
+                        _diagnosticReport = null;
+                        _pipelineReport = null;
+                      }),
                     ),
                   ListTile(
                     leading: Icon(
@@ -977,11 +998,13 @@ class _BookSourceDetailScreenState
 class _DiagnosticReportPanel extends StatelessWidget {
   const _DiagnosticReportPanel({
     required this.report,
+    this.pipeline,
     required this.onCopy,
     required this.onClear,
   });
 
   final SourceDiagnosticReport report;
+  final SourcePipelineHealthReport? pipeline;
   final VoidCallback onCopy;
   final VoidCallback onClear;
 
@@ -1118,6 +1141,53 @@ class _DiagnosticReportPanel extends StatelessWidget {
                 ],
               ),
             ),
+          if (pipeline != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '五阶段健康流（搜索 → 详情 → 目录 → 取页 → 图片）',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: scheme.primary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final st in pipeline!.stages)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: switch (st.status) {
+                        PipelineStageStatus.passed => scheme.primaryContainer,
+                        PipelineStageStatus.failed => scheme.errorContainer,
+                        PipelineStageStatus.notExecuted =>
+                          scheme.surfaceContainerHighest,
+                        PipelineStageStatus.notApplicable =>
+                          scheme.surfaceContainerHigh,
+                      },
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '${st.stage.label}: ${st.status.label}',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: switch (st.status) {
+                          PipelineStageStatus.passed =>
+                            scheme.onPrimaryContainer,
+                          PipelineStageStatus.failed => scheme.onErrorContainer,
+                          _ => scheme.onSurfaceVariant,
+                        },
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
           if (report.nextActions.isNotEmpty) ...[
             const SizedBox(height: 6),
             Text(

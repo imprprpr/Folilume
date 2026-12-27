@@ -147,10 +147,15 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
     final enabledSources = sources.where((s) => s.enabled).toList();
     final discover = ref.watch(discoverProvider);
     final savedPresetIds = ref.watch(globalSearchPresetProvider);
-    final presetTargets = resolveGlobalSearchTargets(
+    final presetNotifier = ref.read(globalSearchPresetProvider.notifier);
+    final presetResolution = resolveGlobalSearchTargetsDetailed(
       enabledSources,
       savedPresetIds,
+      presetConfigured: presetNotifier.configured,
+      isLoading: presetNotifier.isLoading,
+      loadFailed: presetNotifier.loadFailed,
     );
+    final presetTargets = presetResolution.targets;
     final (accentSeedId, customAccentColorValue, globalDefaultUa) = ref.watch(
       settingsProvider.select(
         (s) => (s.accentSeedId, s.customAccentColorValue, s.defaultUserAgent),
