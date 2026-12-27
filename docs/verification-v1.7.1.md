@@ -25,9 +25,9 @@
 
 | 编号 | 级别 | 根因摘要 | 实现文件与提交 | 复现输入与修复前后观测 | 回归测试与证据 | 状态 | 剩余风险 |
 |---|---|---|---|---|---|---|---|
-| B01 | P0 | 待第一批完成后填写 | 待填写 | 待填写 | `test/v171_p0_security_integrity_test.dart` | 未验证 | 待填写 |
-| B02 | P0 | 待第一批完成后填写 | 待填写 | 待填写 | `test/v171_p0_security_integrity_test.dart` | 未验证 | 待填写 |
-| B03 | P0 | 待第一批完成后填写 | 待填写 | 待填写 | `test/v171_p0_security_integrity_test.dart` | 未验证 | 待填写 |
+| B01 | P0 | 同 ID 跨主机/协议/端口/账号更新沿用旧 Cookie 与 BasicAuth；编辑跨源与 41+ 大包未清理失效会话 | `source_identity.dart`、`bulk_source_import.dart`、`discover_providers.dart`、`source_transfer.dart`（本批提交） | 复现：同 ID 不同主机/协议/端口/账号导入旧版返回 `update` 并带旧 Cookie/Auth 头；修复后划为 `conflict` 且显式更新亦清空旧凭据并清理 Dart/原生会话与请求组，大包 42 条与编辑跨源均 0 泄露 | `test/v171_p0_security_integrity_test.dart`（2 项）+ `v170_source_identity_test` | **已验证** | 跨账号受限离线成品冻结在第三批 H06 继续强化 |
+| B02 | P0 | `_safeResolve` 仅校验整个书库边界且 `_safeSeg` 可目录碰撞，`MediaCacheBudget.busy` 未覆盖跟踪目录内子文件 | `offline_download.dart`、`media_cache_budget.dart`（本批提交） | 复现：指向根原件 `synthetic-original.txt` 的异常清单旧版会删原件；修复后改用 SHA-256 不可碰撞目录键 + 严格 `vault/offline/` 归属、防符号链接、共享引用与在用校验，原件/索引/共享页/在用文件 100% 保留且返回拒绝清单 | `test/v171_p0_security_integrity_test.dart`（B02）+ `v170_offline_*` | **已验证** | Windows 无开发者模式跳过符号链接创建，路径越界与真实路径校验已在全部平台强制执行 |
+| B03 | P0 | `extractWorkKey` 误沿用搜索参数剔除正则（删 `key`/`p`/`q`/`page`）且丢弃主机名，致同源不同作品静默合并 | `source_identity.dart`（本批提交） | 复现：同源 `/read?key=1` 与 `/read?key=2` 旧版合并为 1 本；修复后保留全部业务参数、重复参数与 `scheme://host[:port]`，仅剔除已证实临时追踪/令牌参数，反序重加保持 2 本且确认重绑别名仍命中原书 | `test/v171_p0_security_integrity_test.dart`（B03）+ `v170_source_identity_test` | **已验证** | 已在旧版误合并的历史数据按约束不猜测拆分 |
 | H01 | P1 | 待第二批完成后填写 | 待填写 | 待填写 | 待填写 | 未验证 | 待填写 |
 | H02 | P1 | 待第二批完成后填写 | 待填写 | 待填写 | 待填写 | 未验证 | 待填写 |
 | H03 | P1 | 待第二批完成后填写 | 待填写 | 待填写 | 待填写 | 未验证 | 待填写 |
@@ -50,4 +50,9 @@
 ## 3. 分批实施与验证流水
 
 ### 批次 0（版本与追踪基线初始化）
-- 创建 `release/v1.7.1` 分支（基于 `2e954354fd545807b48f5257617b7e5a502f6ae8`），版本号升至 `1.7.1+16`。
+- 创建 `release/v1.7.1` 分支（基于 `2e954354fd545807b48f5257617b7e5a502f6ae8`），版本号升至 `1.7.1+16`（提交 `86106dd`）。
+
+### 第一批（P0 阻断：B01、B02、B03）
+- **验证命令与结果**：
+  - `flutter analyze --no-pub` → `No issues found!`（退出码 `0`）
+  - `flutter test --no-pub -r expanded test/v171_p0_security_integrity_test.dart test/v170_source_identity_test.dart test/v170_offline_queue_test.dart test/v170_offline_reader_test.dart test/v170_source_management_test.dart` → **20 passed / 0 failed**（退出码 `0`）

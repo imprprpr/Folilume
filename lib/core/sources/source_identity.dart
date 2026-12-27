@@ -22,6 +22,14 @@ class SourceIdentity {
     caseSensitive: false,
   );
 
+  /// Ephemeral tracking/auth query keys safe to strip from work URLs (B03).
+  /// Never strips business identifiers like `key`, `id`, `p`, `q`, `query`, `page`,
+  /// `cid`, `mid`, or repeated parameters so distinct works never collapse.
+  static final RegExp _volatileWorkQueryKey = RegExp(
+    r'^(token|access_token|refresh_token|auth|authorization|api[_-]?key|apikey|secret|cookie|session|sid|sig|signature|timestamp|ts|nonce|utm_source|utm_medium|utm_campaign|utm_term|utm_content|fbclid|gclid|_t)$',
+    caseSensitive: false,
+  );
+
   static final RegExp _volatileRuleKey = RegExp(
     r'^(bookSourceName|bookSourceGroup|bookSourceComment|customOrder|weight|lastUpdateTime|respondTime|enabled|enable|enabledExplore|cookieHeader|httpCookie|authUsername|authPassword|loginUrl|loginUi|loginCheckJs|header)$',
     caseSensitive: false,
@@ -70,24 +78,42 @@ class SourceIdentity {
     return '$scheme://$host$portPart$path$queryPart';
   }
 
-  /// Extracts a domain-independent work identifier (path + meaningful query)
-  /// so a comic moved to a new mirror domain still maps to its existing bookId.
+  /// Extracts a stable, origin-scoped work identifier preserving scheme, host,
+  /// non-default port, path, ALL business query parameters (including `key`, `p`,
+  /// `q`, `query`, `page`), and repeated query parameters while stripping ONLY
+  /// proven ephemeral auth/tracking tokens (B03).
   static String extractWorkKey(String rawBookUrl) {
     final trimmed = rawBookUrl.trim();
     if (trimmed.isEmpty) return '';
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || uri.host.isEmpty) return trimmed;
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return trimmed;
+
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final includePort =
+        uri.hasPort &&
+        !((scheme == 'http' && uri.port == 80) ||
+            (scheme == 'https' && uri.port == 443));
+    final portPart = includePort ? ':${uri.port}' : '';
+
     var path = uri.path.trim();
     if (path.length > 1 && path.endsWith('/')) {
       path = path.replaceAll(RegExp(r'/+$'), '');
     }
-    final kept = <String>[];
-    final sortedKeys = uri.queryParameters.keys.toList()..sort();
-    for (final k in sortedKeys) {
-      if (_volatileQueryKey.hasMatch(k)) continue;
-      kept.add('$k=${uri.queryParameters[k]}');
-    }
-    return kept.isEmpty ? path : '$path?${kept.join('&')}';
+
+    final kept = <String, List<String>>{};
+    uri.queryParametersAll.forEach((k, values) {
+      if (_volatileWorkQueryKey.hasMatch(k)) return;
+      final sortedVals = List<String>.from(values)..sort();
+      kept[k] = sortedVals;
+    });
+
+    final sortedKeys = kept.keys.toList()..sort();
+    final queryPart = sortedKeys.isEmpty
+        ? ''
+        : '?${sortedKeys.expand((k) => kept[k]!.map((v) => '${Uri.encodeQueryComponent(k)}=${Uri.encodeQueryComponent(v)}')).join('&')}';
+
+    return '$scheme://$host$portPart$path$queryPart';
   }
 
   /// Rewrites the scheme/host/port of [oldBookUrl] onto [newBaseUrl] while
@@ -259,15 +285,42 @@ class SourceIdentity {
 
   static bool isLegacyGeneratedId(String id) => id.startsWith('imp_');
 
+  static int _effectivePort(Uri uri) {
+    if (uri.hasPort) return uri.port;
+    if (uri.scheme.toLowerCase() == 'https') return 443;
+    if (uri.scheme.toLowerCase() == 'http') return 80;
+    return uri.port;
+  }
+
   static bool hasSameOriginHost(String urlA, String urlB) {
     final a = Uri.tryParse(urlA.trim());
     final b = Uri.tryParse(urlB.trim());
-    if (a == null || b == null || a.host.isEmpty || b.host.isEmpty) {
+    if (a == null ||
+        b == null ||
+        !a.hasScheme ||
+        !b.hasScheme ||
+        a.host.isEmpty ||
+        b.host.isEmpty) {
       return urlA.trim().toLowerCase() == urlB.trim().toLowerCase();
     }
     return a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
         a.host.toLowerCase() == b.host.toLowerCase() &&
-        a.port == b.port;
+        _effectivePort(a) == _effectivePort(b);
+  }
+
+  /// Returns true ONLY when [local] and [incoming] share the exact same HTTP
+  /// origin (`scheme + host + effectivePort`) AND do not switch accounts (B01).
+  static bool isSameCredentialScope(BookSource local, BookSource incoming) {
+    final targetBase = incoming.baseUrl.trim().isNotEmpty
+        ? incoming.baseUrl
+        : local.baseUrl;
+    if (!hasSameOriginHost(local.baseUrl, targetBase)) return false;
+    final localUser = local.authUsername.trim();
+    final nextUser = incoming.authUsername.trim();
+    if (localUser.isNotEmpty && nextUser.isNotEmpty && localUser != nextUser) {
+      return false;
+    }
+    return true;
   }
 }
 
@@ -535,6 +588,32 @@ class SourceImportPlanner {
       if (trustedMatch != null) {
         final diffs = diffSources(trustedMatch, normalizedIncoming);
         final isSame = diffs.isEmpty;
+        final sameCredScope = SourceIdentity.isSameCredentialScope(
+          trustedMatch,
+          normalizedIncoming,
+        );
+        if (!sameCredScope) {
+          // B01: Same ID with different host/scheme/port/account MUST NEVER
+          // silently auto-update or inherit old credentials!
+          items.add(
+            SourceImportPlanItem(
+              index: i,
+              incoming: normalizedIncoming,
+              classification: SourceImportClassification.conflict,
+              defaultAction: SourceImportAction.saveAsNew,
+              matchedExisting: trustedMatch,
+              candidates: [
+                SourceMatchCandidate(
+                  existing: trustedMatch,
+                  reason: '同 ID 但目标域名/协议/端口或账号已变更，禁止沿用旧凭据',
+                ),
+              ],
+              fieldDiffs: diffs,
+              reason: '同 ID 跨源或跨账号变更，已阻断自动更新（确认更新将清空旧凭据并清理会话）',
+            ),
+          );
+          continue;
+        }
         items.add(
           SourceImportPlanItem(
             index: i,
@@ -877,6 +956,7 @@ class SourceImportPlanner {
         }
         if (!SourceIdentity.hasSameOriginHost(local.baseUrl, merged.baseUrl) ||
             local.authUsername != merged.authUsername ||
+            local.authPassword != merged.authPassword ||
             local.cookieHeader != merged.cookieHeader ||
             local.userAgent != merged.userAgent) {
           invalidatedSessions.add(local.id);
@@ -906,13 +986,26 @@ class SourceImportPlanner {
     String pickNonEmpty(String next, String fallback) =>
         next.trim().isNotEmpty ? next : fallback;
 
-    final nextCookie = clearCredentialsExplicitly
+    final updatedBaseUrl = pickNonEmpty(incoming.baseUrl, local.baseUrl);
+    // B01: Strictly enforce credential isolation across origin/scheme/port/account boundaries.
+    final sameOrigin = SourceIdentity.hasSameOriginHost(
+      local.baseUrl,
+      updatedBaseUrl,
+    );
+    final accountChanged =
+        incoming.authUsername.trim().isNotEmpty &&
+        local.authUsername.trim().isNotEmpty &&
+        incoming.authUsername.trim() != local.authUsername.trim();
+    final dropOldCreds =
+        clearCredentialsExplicitly || !sameOrigin || accountChanged;
+
+    final nextCookie = dropOldCreds
         ? incoming.cookieHeader
         : pickNonEmpty(incoming.cookieHeader, local.cookieHeader);
-    final nextUser = clearCredentialsExplicitly
+    final nextUser = dropOldCreds
         ? incoming.authUsername
         : pickNonEmpty(incoming.authUsername, local.authUsername);
-    final nextPass = clearCredentialsExplicitly
+    final nextPass = dropOldCreds
         ? incoming.authPassword
         : pickNonEmpty(incoming.authPassword, local.authPassword);
 
@@ -923,7 +1016,6 @@ class SourceImportPlanner {
         incoming.id.trim(),
     }.toList(growable: false);
 
-    final updatedBaseUrl = pickNonEmpty(incoming.baseUrl, local.baseUrl);
     final updatedSearch = pickNonEmpty(
       incoming.searchUrlTemplate,
       local.searchUrlTemplate,
@@ -1230,11 +1322,12 @@ class SourceMigrationService {
                 ...book.urlAliases,
                 if (oldUrl.isNotEmpty && oldUrl != nextUrl) oldUrl,
               }.toList(growable: false);
-              final workId =
-                  book.remoteWorkId ??
-                  (oldUrl.isNotEmpty
-                      ? SourceIdentity.extractWorkKey(oldUrl)
-                      : null);
+              final workId = nextUrl.isNotEmpty
+                  ? SourceIdentity.extractWorkKey(nextUrl)
+                  : (book.remoteWorkId ??
+                        (oldUrl.isNotEmpty
+                            ? SourceIdentity.extractWorkKey(oldUrl)
+                            : null));
               final nextCompatRevisions = <String>{
                 ...book.compatRevisions,
                 if (book.fileHash.isNotEmpty) book.fileHash,

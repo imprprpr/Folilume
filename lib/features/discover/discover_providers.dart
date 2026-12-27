@@ -281,6 +281,8 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     await _save(applied.sources);
     for (final sid in applied.sessionInvalidatedSourceIds) {
       ref.read(sourceCookieStoreProvider).clearSession(sid);
+      await ref.read(mangaSourceEngineProvider).clearSession(sid);
+      await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
       ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
     }
     return changedCount;
@@ -322,18 +324,67 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         (s) => s?.id == updated.id,
         orElse: () => null,
       );
+      var effective = updated;
+      var originChanged = false;
+      var accountChanged = false;
+      var credentialChanged = false;
+
+      if (previous != null) {
+        originChanged = !SourceIdentity.hasSameOriginHost(
+          previous.baseUrl,
+          updated.baseUrl,
+        );
+        accountChanged =
+            previous.authUsername.trim().isNotEmpty &&
+            updated.authUsername.trim().isNotEmpty &&
+            previous.authUsername.trim() != updated.authUsername.trim();
+        credentialChanged =
+            previous.cookieHeader != updated.cookieHeader ||
+            previous.authUsername != updated.authUsername ||
+            previous.authPassword != updated.authPassword;
+
+        // B01: When editing host/scheme/port, never silently carry old origin's
+        // Cookie or Basic Auth onto the new origin unless user explicitly
+        // entered brand-new credentials for the new origin.
+        if (originChanged) {
+          effective = effective.copyWith(
+            cookieHeader: updated.cookieHeader == previous.cookieHeader
+                ? ''
+                : updated.cookieHeader,
+            authUsername: updated.authUsername == previous.authUsername
+                ? ''
+                : updated.authUsername,
+            authPassword: updated.authPassword == previous.authPassword
+                ? ''
+                : updated.authPassword,
+          );
+        } else if (accountChanged &&
+            updated.cookieHeader == previous.cookieHeader) {
+          effective = effective.copyWith(
+            cookieHeader: '',
+            authPassword: updated.authPassword == previous.authPassword
+                ? ''
+                : updated.authPassword,
+          );
+        }
+      }
+
       await ref
           .read(parentGroupsProvider.notifier)
-          .ensureGroup(updated.effectiveParentGroup);
-      final next = state.map((s) => s.id == updated.id ? updated : s).toList();
+          .ensureGroup(effective.effectiveParentGroup);
+      final next = state.map((s) => s.id == effective.id ? effective : s).toList();
       await _save(next);
       if (previous == null ||
-          previous.userAgent != updated.userAgent ||
-          previous.cookieHeader != updated.cookieHeader ||
-          previous.authUsername != updated.authUsername ||
-          previous.authPassword != updated.authPassword ||
-          previous.baseUrl != updated.baseUrl) {
-        ref.read(sourceSessionRevisionsProvider.notifier).bump(updated.id);
+          originChanged ||
+          accountChanged ||
+          credentialChanged ||
+          previous.userAgent != effective.userAgent) {
+        ref.read(sourceCookieStoreProvider).clearSession(effective.id);
+        await ref.read(mangaSourceEngineProvider).clearSession(effective.id);
+        await ref
+            .read(mangaSourceEngineProvider)
+            .cancelGroup('source_${effective.id}');
+        ref.read(sourceSessionRevisionsProvider.notifier).bump(effective.id);
       }
     },
   );

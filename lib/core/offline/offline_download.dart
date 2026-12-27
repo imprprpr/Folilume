@@ -572,6 +572,28 @@ typedef OfflinePageListResolver = Future<List<MangaImage>> Function(
   RequestToken token,
 );
 
+@immutable
+class OfflineDeleteReport {
+  const OfflineDeleteReport({
+    required this.reclaimedBytes,
+    required this.deletedFiles,
+    this.rejectedPaths = const [],
+    this.skippedInUsePaths = const [],
+    this.skippedSharedPaths = const [],
+  });
+
+  final int reclaimedBytes;
+  final int deletedFiles;
+  final List<String> rejectedPaths;
+  final List<String> skippedInUsePaths;
+  final List<String> skippedSharedPaths;
+
+  bool get hasAnomalies =>
+      rejectedPaths.isNotEmpty ||
+      skippedInUsePaths.isNotEmpty ||
+      skippedSharedPaths.isNotEmpty;
+}
+
 /// Persistent offline manga download queue, chunked verified storage,
 /// conditional HTTP Range resume, single-page repair, and capacity accounting.
 class OfflineDownloadManager {
@@ -1132,13 +1154,29 @@ class OfflineDownloadManager {
     }
   }
 
-  /// Removes a single offline chapter's files and manifest without touching book records.
+  /// Removes a single offline chapter's owned files and manifest without
+  /// touching book originals, covers, indexes, symlinks, shared pages, or
+  /// actively used files (B02).
   Future<int> deleteOfflineChapter(String bookId, String chapterId) async {
+    final report = await deleteOfflineChapterDetailed(bookId, chapterId);
+    return report.reclaimedBytes;
+  }
+
+  /// Detailed B02-safe chapter cleanup returning reclaimed bytes and any
+  /// rejected/in-use/shared anomalous paths.
+  Future<OfflineDeleteReport> deleteOfflineChapterDetailed(
+    String bookId,
+    String chapterId,
+  ) async {
     final vault = await store.vaultDirectory();
     final mSnap = await manifestStore.load();
     final key = '$bookId|$chapterId';
     final manifest = mSnap.manifests[key];
     var reclaimed = 0;
+    var deletedFiles = 0;
+    final rejectedPaths = <String>[];
+    final skippedInUsePaths = <String>[];
+    final skippedSharedPaths = <String>[];
 
     // Cancel any active queue task for this chapter first.
     final qSnap = await queueStore.load();
@@ -1152,7 +1190,7 @@ class OfflineDownloadManager {
       _activeTokens.remove(tk)?.cancel(reason: 'chapter_deleted');
       nextTasks.remove(tk);
       final tmp = _tempDirFor(vault, tk);
-      if (await tmp.exists()) {
+      if (await tmp.exists() && !MediaCacheBudget.busy(tmp.path)) {
         try {
           await tmp.delete(recursive: true);
         } catch (_) {}
@@ -1163,15 +1201,94 @@ class OfflineDownloadManager {
     }
 
     if (manifest != null) {
-      for (final page in manifest.pages) {
-        final abs = _safeResolve(vault, page.relativePath);
-        if (abs == null) continue;
-        final f = File(abs);
-        if (await f.exists()) {
-          reclaimed += await f.length();
-          await f.delete();
+      // Collect protected canonical paths:
+      // 1. All library originals & covers (NEVER touch!)
+      final protectedOriginals = <String>{};
+      try {
+        final books = await store.loadBooks();
+        for (final b in books) {
+          for (final raw in [b.filePath, b.coverPath]) {
+            if (raw == null || raw.trim().isEmpty) continue;
+            protectedOriginals.add(p.canonicalize(raw));
+          }
+        }
+      } catch (_) {}
+
+      // 2. All pages referenced by OTHER manifests or OTHER queue tasks.
+      final sharedCanonicalPaths = <String>{};
+      for (final entry in mSnap.manifests.entries) {
+        if (entry.key == key) continue;
+        for (final otherPage in entry.value.pages) {
+          final abs = _resolveStrictOfflinePath(vault, otherPage.relativePath);
+          if (abs != null) sharedCanonicalPaths.add(p.canonicalize(abs));
         }
       }
+      for (final otherTask in nextTasks.values) {
+        for (final vp in otherTask.verifiedPages.values) {
+          final abs = _resolveStrictOfflinePath(vault, vp.relativePath);
+          if (abs != null) sharedCanonicalPaths.add(p.canonicalize(abs));
+        }
+      }
+
+      // Compute allowed owned chapter directories (collision-free hash dir + legacy sanitized dir).
+      final ownedDirs = <String>{
+        p.canonicalize(
+          _chapterDirFor(
+            vault,
+            bookId: manifest.bookId,
+            chapterId: manifest.chapterId,
+            contentVersion: manifest.contentVersion,
+          ).path,
+        ),
+        p.canonicalize(
+          _legacyChapterDirFor(
+            vault,
+            bookId: manifest.bookId,
+            chapterId: manifest.chapterId,
+            contentVersion: manifest.contentVersion,
+          ).path,
+        ),
+      };
+
+      for (final page in manifest.pages) {
+        final check = _resolveOwnedDeletableFile(
+          vault: vault,
+          relativePath: page.relativePath,
+          ownedChapterDirs: ownedDirs,
+          protectedOriginals: protectedOriginals,
+          sharedPaths: sharedCanonicalPaths,
+        );
+        switch (check.status) {
+          case _OfflinePathCheckStatus.allowed:
+            final f = File(check.resolvedPath!);
+            if (await f.exists()) {
+              reclaimed += await f.length();
+              await f.delete();
+              deletedFiles++;
+            }
+          case _OfflinePathCheckStatus.shared:
+            skippedSharedPaths.add(page.relativePath);
+            rejectedPaths.add('shared:${page.relativePath}');
+          case _OfflinePathCheckStatus.inUse:
+            skippedInUsePaths.add(page.relativePath);
+            rejectedPaths.add('in_use:${page.relativePath}');
+          case _OfflinePathCheckStatus.rejected:
+            rejectedPaths.add('${check.reason}:${page.relativePath}');
+        }
+      }
+
+      // Remove empty owned chapter directory if no files remain.
+      for (final dirPath in ownedDirs) {
+        final d = Directory(dirPath);
+        if (await d.exists() && !MediaCacheBudget.busy(d.path)) {
+          try {
+            if (await d.list().isEmpty) {
+              await d.delete();
+            }
+          } catch (_) {}
+        }
+      }
+
       final nextManifests = Map<String, OfflineChapterManifest>.from(
         mSnap.manifests,
       )..remove(key);
@@ -1179,7 +1296,13 @@ class OfflineDownloadManager {
         OfflineManifestSnapshot(manifests: nextManifests),
       );
     }
-    return reclaimed;
+    return OfflineDeleteReport(
+      reclaimedBytes: reclaimed,
+      deletedFiles: deletedFiles,
+      rejectedPaths: List<String>.unmodifiable(rejectedPaths),
+      skippedInUsePaths: List<String>.unmodifiable(skippedInUsePaths),
+      skippedSharedPaths: List<String>.unmodifiable(skippedSharedPaths),
+    );
   }
 
   /// Removes all offline chapters belonging to [bookId] without touching the book itself.
@@ -1476,15 +1599,61 @@ class OfflineDownloadManager {
       Directory(p.join(vault.path, 'offline', '.tmp-$taskKey'));
 
   Directory _finalDirFor(Directory vault, OfflineDownloadTask task) =>
-      Directory(
-        p.join(
-          vault.path,
-          'offline',
-          _safeSeg(task.bookId),
-          _safeSeg(task.chapterId),
-          'v${task.contentVersion}',
-        ),
+      _chapterDirFor(
+        vault,
+        bookId: task.bookId,
+        chapterId: task.chapterId,
+        contentVersion: task.contentVersion,
       );
+
+  /// Collision-free deterministic chapter storage directory under `vault/offline/` (B02).
+  Directory _chapterDirFor(
+    Directory vault, {
+    required String bookId,
+    required String chapterId,
+    required int contentVersion,
+  }) => Directory(
+    p.join(
+      vault.path,
+      'offline',
+      _dirKey(bookId),
+      _dirKey(chapterId),
+      'v$contentVersion',
+    ),
+  );
+
+  /// Legacy v1.7.0 sanitized directory retained only for read/cleanup compatibility
+  /// strictly inside `vault/offline/`.
+  Directory _legacyChapterDirFor(
+    Directory vault, {
+    required String bookId,
+    required String chapterId,
+    required int contentVersion,
+  }) => Directory(
+    p.join(
+      vault.path,
+      'offline',
+      _safeSeg(bookId),
+      _safeSeg(chapterId),
+      'v$contentVersion',
+    ),
+  );
+
+  @visibleForTesting
+  Directory chapterDirectoryForTest(
+    Directory vault, {
+    required String bookId,
+    required String chapterId,
+    int contentVersion = 1,
+  }) => _chapterDirFor(
+    vault,
+    bookId: bookId,
+    chapterId: chapterId,
+    contentVersion: contentVersion,
+  );
+
+  static String _dirKey(String raw) =>
+      sha256.convert(utf8.encode(raw)).toString().substring(0, 24);
 
   static String _pad(int i) => i.toString().padLeft(4, '0');
 
@@ -1675,12 +1844,102 @@ class OfflineReaderResolver {
   }
 }
 
-String? _safeResolve(Directory vaultRoot, String relativePath) {
-  final normRoot = p.normalize(vaultRoot.absolute.path);
-  final resolved = p.normalize(p.join(normRoot, relativePath));
-  if (!p.isWithin(normRoot, resolved)) return null;
-  return resolved;
+enum _OfflinePathCheckStatus { allowed, shared, inUse, rejected }
+
+class _OfflinePathCheck {
+  const _OfflinePathCheck._(this.status, {this.resolvedPath, this.reason = ''});
+
+  final _OfflinePathCheckStatus status;
+  final String? resolvedPath;
+  final String reason;
 }
+
+/// Strictly resolves [relativePath] inside `vault/offline/`, rejecting absolute
+/// paths, traversal, and symlinks (B02).
+String? _resolveStrictOfflinePath(Directory vaultRoot, String relativePath) {
+  final trimmed = relativePath.trim();
+  if (trimmed.isEmpty || p.isAbsolute(trimmed)) return null;
+  final normalizedRel = trimmed.replaceAll('\\', '/');
+  if (normalizedRel.startsWith('/') ||
+      normalizedRel.split('/').contains('..') ||
+      !(normalizedRel == 'offline' || normalizedRel.startsWith('offline/'))) {
+    return null;
+  }
+  final offlineRoot = p.canonicalize(p.join(vaultRoot.absolute.path, 'offline'));
+  final candidate = p.canonicalize(p.join(vaultRoot.absolute.path, trimmed));
+  if (!p.isWithin(offlineRoot, candidate)) return null;
+
+  // Reject symlinks on the target or any intermediate directory inside offline/.
+  final relWithinOffline = p.relative(candidate, from: offlineRoot);
+  var cur = offlineRoot;
+  for (final seg in p.split(relWithinOffline)) {
+    cur = p.join(cur, seg);
+    if (FileSystemEntity.typeSync(cur, followLinks: false) ==
+        FileSystemEntityType.link) {
+      return null;
+    }
+  }
+  if (File(candidate).existsSync()) {
+    try {
+      final realOffline = Directory(offlineRoot).resolveSymbolicLinksSync();
+      final realTarget = File(candidate).resolveSymbolicLinksSync();
+      if (!p.isWithin(realOffline, realTarget)) return null;
+    } catch (_) {
+      return null;
+    }
+  }
+  return candidate;
+}
+
+_OfflinePathCheck _resolveOwnedDeletableFile({
+  required Directory vault,
+  required String relativePath,
+  required Set<String> ownedChapterDirs,
+  required Set<String> protectedOriginals,
+  required Set<String> sharedPaths,
+}) {
+  final candidate = _resolveStrictOfflinePath(vault, relativePath);
+  if (candidate == null) {
+    return const _OfflinePathCheck._(
+      _OfflinePathCheckStatus.rejected,
+      reason: 'outside_offline_or_symlink',
+    );
+  }
+  final canon = p.canonicalize(candidate);
+  if (protectedOriginals.contains(canon)) {
+    return const _OfflinePathCheck._(
+      _OfflinePathCheckStatus.rejected,
+      reason: 'protected_original',
+    );
+  }
+  if (sharedPaths.contains(canon)) {
+    return const _OfflinePathCheck._(
+      _OfflinePathCheckStatus.shared,
+      reason: 'referenced_by_other',
+    );
+  }
+  if (MediaCacheBudget.busy(canon)) {
+    return const _OfflinePathCheck._(
+      _OfflinePathCheckStatus.inUse,
+      reason: 'in_use',
+    );
+  }
+  // Enforce that the file lies inside this chapter's own directory!
+  final owned = ownedChapterDirs.any((dir) => p.isWithin(dir, canon));
+  if (!owned) {
+    return const _OfflinePathCheck._(
+      _OfflinePathCheckStatus.rejected,
+      reason: 'not_owned_by_chapter',
+    );
+  }
+  return _OfflinePathCheck._(
+    _OfflinePathCheckStatus.allowed,
+    resolvedPath: canon,
+  );
+}
+
+String? _safeResolve(Directory vaultRoot, String relativePath) =>
+    _resolveStrictOfflinePath(vaultRoot, relativePath);
 
 String _stripSensitiveQuery(String rawUrl) {
   final uri = Uri.tryParse(rawUrl.trim());

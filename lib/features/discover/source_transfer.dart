@@ -485,6 +485,12 @@ Future<void> _previewAndCommitImport(
   if (chosenIndices.length > 40) {
     final executor = BulkSourceImportExecutor(
       store: ref.read(libraryStoreProvider),
+      onSessionInvalidated: (sid) {
+        ref.read(sourceCookieStoreProvider).clearSession(sid);
+        ref.read(mangaSourceEngineProvider).clearSession(sid);
+        ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
+        ref.read(sourceSessionRevisionsProvider.notifier).bump(sid);
+      },
     );
     final bulkPreview = await executor.preparePreview(
       previews.map((p) => p.source).toList(growable: false),

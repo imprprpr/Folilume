@@ -96,6 +96,7 @@ class BulkSourceImportReport {
     this.verifiedAvailableCount = 0,
     this.failedItemIndices = const [],
     this.errors = const [],
+    this.sessionInvalidatedSourceIds = const <String>{},
     this.elapsedMs = 0,
   });
 
@@ -111,6 +112,7 @@ class BulkSourceImportReport {
   final int verifiedAvailableCount;
   final List<int> failedItemIndices;
   final List<String> errors;
+  final Set<String> sessionInvalidatedSourceIds;
   final int elapsedMs;
 
   int get importedCount => addedCount + updatedCount + savedAsNewCount;
@@ -123,9 +125,13 @@ class BulkSourceImportReport {
 /// Large source pack preview, cross-batch deduplicating commit, cooperative
 /// cancellation, and failed-batch-only retry engine (M4-D / M4-E).
 class BulkSourceImportExecutor {
-  BulkSourceImportExecutor({required this.store});
+  BulkSourceImportExecutor({
+    required this.store,
+    this.onSessionInvalidated,
+  });
 
   final LibraryStore store;
+  final void Function(String sourceId)? onSessionInvalidated;
 
   Future<BulkSourceImportPreview> preparePreview(
     List<BookSource> incoming,
@@ -187,6 +193,7 @@ class BulkSourceImportExecutor {
     var cancelledCount = 0;
     final failedIndices = <int>[];
     final errors = <String>[];
+    final invalidatedSessions = <String>{};
 
     var batchIdx = 0;
     for (
@@ -256,6 +263,10 @@ class BulkSourceImportExecutor {
           }
           currentSources = applied.sources;
           currentAliasMap = applied.aliasMap;
+          for (final sid in applied.sessionInvalidatedSourceIds) {
+            invalidatedSessions.add(sid);
+            onSessionInvalidated?.call(sid);
+          }
         }
 
         addedCount += applied.addedCount;
@@ -301,6 +312,9 @@ class BulkSourceImportExecutor {
       verifiedAvailableCount: 0,
       failedItemIndices: List<int>.unmodifiable(failedIndices),
       errors: List<String>.unmodifiable(errors),
+      sessionInvalidatedSourceIds: Set<String>.unmodifiable(
+        invalidatedSessions,
+      ),
       elapsedMs: sw.elapsedMilliseconds,
     );
   }
