@@ -416,6 +416,9 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     final rep = await ref
         .read(offlineDownloadManagerProvider)
         .deleteOfflineBookDetailed(bookId);
+    if (rep.reclaimedBytes > 0) {
+      StorageManagerService.invalidateAvailableSpaceCache();
+    }
     await _hydrate();
     return rep;
   }
@@ -496,6 +499,9 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     final freed = await ref
         .read(offlineDownloadManagerProvider)
         .deleteOfflineChapter(bookId, chapterId);
+    if (freed > 0) {
+      StorageManagerService.invalidateAvailableSpaceCache();
+    }
     await _hydrate();
     return freed;
   }
@@ -504,6 +510,9 @@ class OfflineDownloadNotifier extends Notifier<OfflineDownloadState> {
     final freed = await ref
         .read(offlineDownloadManagerProvider)
         .deleteOfflineBook(bookId);
+    if (freed > 0) {
+      StorageManagerService.invalidateAvailableSpaceCache();
+    }
     await _hydrate();
     return freed;
   }
@@ -877,8 +886,12 @@ class OfflineDownloadsSheet extends ConsumerWidget {
                                                         rep
                                                                 .repairedPages
                                                                 .isNotEmpty
-                                                            ? '已修复 ${rep.repairedPages.length} 页'
-                                                            : '修复未完成：${rep.failedPages.values.join('；')}',
+                                                            ? (rep
+                                                                      .failedPages
+                                                                      .isEmpty
+                                                                  ? '已修复 ${rep.repairedPages.length} 页'
+                                                                  : '已修复 ${rep.repairedPages.length} 页，${rep.failedPages.length} 页失败：${rep.failedPages.values.toSet().join('；')}')
+                                                            : '修复未完成：${rep.failedPages.values.toSet().join('；')}',
                                                       ),
                                                     ),
                                                   );

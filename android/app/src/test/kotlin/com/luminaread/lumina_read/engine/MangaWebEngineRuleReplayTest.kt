@@ -113,6 +113,34 @@ class MangaWebEngineRuleReplayTest {
                                 "<ul class='chapters'><a href='/chapter/a'>A</a></ul>" +
                                     "<a class='next' href='loop'>Next</a>",
                             )
+                            "/toc-multi/err-start" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/a'>A</a></ul>" +
+                                    "<a class='next' href='err500'>Next</a>",
+                            )
+                            "/toc-multi/err500" -> Triple("500 Internal Server Error", emptyList<String>(), "boom")
+                            "/toc-multi/slow-start" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/a'>A</a></ul>" +
+                                    "<a class='next' href='slow'>Next</a>",
+                            )
+                            "/toc-multi/slow" -> {
+                                Thread.sleep(600)
+                                Triple(
+                                    "200 OK", emptyList<String>(),
+                                    "<ul class='chapters'><a href='/chapter/b'>B</a></ul>",
+                                )
+                            }
+                            "/toc-multi/redir-start" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/a'>A</a></ul>" +
+                                    "<a class='next' href='redir-back'>Next</a>",
+                            )
+                            "/toc-multi/redir-back" -> Triple(
+                                "302 Found",
+                                listOf("Location: $baseUrl/toc-multi/redir-start"),
+                                "",
+                            )
                             "/search" -> Triple(
                                 "200 OK",
                                 emptyList<String>(),
@@ -335,11 +363,36 @@ class MangaWebEngineRuleReplayTest {
         assertEquals(listOf("A", "B", "C"), complete.chapters.map { it["title"] })
         assertEquals(complete.chapters, engine.chapters(source, "$baseUrl/book", book("start")))
 
-        for (path in listOf("incomplete", "loop")) {
+        for (path in listOf("incomplete", "loop", "err-start", "redir-start")) {
             val incomplete = engine.chaptersDetailed(source, "$baseUrl/book", book(path))
             assertEquals("partial", incomplete.completeness)
             assertEquals(listOf("A"), incomplete.chapters.map { it["title"] })
         }
+
+        // Tail page timeout degrades to partial instead of throwing away page 1
+        val tightControl = EngineTaskControl(taskId = "toc_timeout", timeoutMs = 250L)
+        val timedOut = engine.chaptersDetailed(
+            source,
+            "$baseUrl/book",
+            book("slow-start"),
+            tightControl,
+        )
+        assertEquals("partial", timedOut.completeness)
+        assertEquals(listOf("A"), timedOut.chapters.map { it["title"] })
+
+        // Single-page source without nextTocUrl stays unknown (never claims confirmed_complete)
+        val singlePageSource = JSONObject().apply {
+            put("id", "toc-single")
+            put("baseUrl", baseUrl)
+            put("rules", JSONObject().put("ruleToc", JSONObject().apply {
+                put("chapterList", ".chapters a")
+                put("chapterName", "text")
+                put("chapterUrl", "href")
+            }))
+        }.toString()
+        val single = engine.chaptersDetailed(singlePageSource, "$baseUrl/book", book("end"))
+        assertEquals("unknown", single.completeness)
+        assertEquals(listOf("B", "C"), single.chapters.map { it["title"] })
     }
 
     @Test

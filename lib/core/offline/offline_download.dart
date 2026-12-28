@@ -1837,6 +1837,30 @@ class OfflineDownloadManager {
       return frozen;
     }
 
+    // H08: Pre-check disk space BEFORE creating temp dirs or calling
+    // pageListResolver so low/unknown storage makes 0 outbound requests!
+    final preCheckReserve = minFreeSpaceMarginBytes + maxPageBytes;
+    final knownTotalPages = task.totalPages ?? 0;
+    if (availableSpaceProvider != null &&
+        (knownTotalPages <= 0 || task.verifiedPages.length < knownTotalPages)) {
+      final avail = await availableSpaceProvider!();
+      if (avail == null || (avail - _reservedBytes) < preCheckReserve) {
+        task = task.copyWith(
+          status: OfflineTaskStatus.waitingSpace,
+          lastError: avail == null
+              ? '暂时无法核验可用存储空间，请检查后继续'
+              : '可用存储空间不足（含并发预留），请清理缓存后继续',
+          updatedAt: DateTime.now(),
+        );
+        await _saveTask(task);
+        if (identical(_activeTokens[taskKey], token)) {
+          _activeTokens.remove(taskKey);
+          _activeTokenSourceByKey.remove(taskKey);
+        }
+        return task;
+      }
+    }
+
     try {
       if ([tmpDir, finalDir].any(
         (dir) =>

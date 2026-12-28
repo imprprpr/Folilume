@@ -342,14 +342,23 @@ class MangaWebEngine(
 
         var currentUrl = normalizeUrl(tocUrl).substringBefore('#')
         for (pageNumber in 1..30) {
-            currentTask.get()?.checkActive()
+            val control = currentTask.get()
+            if (control?.isCancelled() == true) {
+                throw SourceCancelledException("任务已取消")
+            }
+            if (pageNumber > 1 && control != null && control.remainingMs() <= 0L) {
+                return@withTaskControl partial("第 ${pageNumber} 页目录请求超时")
+            }
+            control?.checkActive()
             if (!visited.add(currentUrl)) {
                 return@withTaskControl partial("目录分页重复，无法确认末页")
             }
             val page = try {
                 fetch(HttpSpec(url = currentUrl), source)
             } catch (e: SourceEngineException) {
-                currentTask.get()?.checkActive()
+                if (currentTask.get()?.isCancelled() == true) {
+                    throw SourceCancelledException("任务已取消")
+                }
                 if (pageNumber == 1) throw e
                 return@withTaskControl partial("第 ${pageNumber} 页目录请求失败")
             }

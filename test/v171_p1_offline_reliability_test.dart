@@ -972,8 +972,12 @@ void main() {
         final rOffline = await mgr.runTask(tOffline.taskKey);
         expect(rOffline.status, OfflineTaskStatus.waitingNetwork);
 
-        // 4. Disk full space budget -> waitingSpace!
-        resolverFn = (_, _) async => [MangaImage(url: '$baseUrl/ok.png')];
+        // 4. Disk full space budget -> waitingSpace with 0 pageListResolver calls!
+        var lowSpaceResolverCalls = 0;
+        resolverFn = (_, _) async {
+          lowSpaceResolverCalls++;
+          return [MangaImage(url: '$baseUrl/ok.png')];
+        };
         final tightMgr = OfflineDownloadManager(
           store: store,
           httpClient: http.Client(),
@@ -989,7 +993,11 @@ void main() {
           chapterTitle: 'Space',
           chapterUrl: '/ok.png',
         );
-        expect((await tightMgr.runTask(tSpace.taskKey)).status, OfflineTaskStatus.waitingSpace);
+        expect(
+          (await tightMgr.runTask(tSpace.taskKey)).status,
+          OfflineTaskStatus.waitingSpace,
+        );
+        expect(lowSpaceResolverCalls, 0);
 
         // 5. Rename failure -> failed, NOT running, NO published manifest!
         final badRenameMgr = OfflineDownloadManager(

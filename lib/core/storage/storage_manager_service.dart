@@ -396,6 +396,10 @@ class StorageManagerService {
       }
     }
 
+    if (reclaimed > 0) {
+      invalidateAvailableSpaceCache();
+    }
+
     return CacheCleanupResult(
       reclaimedBytes: reclaimed,
       deletedCount: deleted,
@@ -405,8 +409,15 @@ class StorageManagerService {
 
   static final _spaceProbes = <String, Future<int?>>{};
   static final _lastSpaceProbe = <String, ({DateTime at, int bytes})>{};
+  static const int _spaceCacheMinBytes = 64 * 1024 * 1024;
 
-  /// Deduplicates simultaneous probes and caches successful reads per location.
+  /// Clears cached free-space readings after storage cleanup or before explicit
+  /// user-triggered retries so reclaimed space is observed immediately (H08).
+  static void invalidateAvailableSpaceCache() => _lastSpaceProbe.clear();
+
+  /// Deduplicates simultaneous probes and caches roomy reads per location.
+  /// Tight (< 64 MiB) readings are never cached so post-cleanup retries observe
+  /// recovered storage immediately.
   static Future<int?> probeAvailableSpaceBytes(
     Directory dir, {
     bool forceRefresh = false,
@@ -425,8 +436,10 @@ class StorageManagerService {
     return _spaceProbes.putIfAbsent(key, () async {
       try {
         final bytes = await _readAvailableSpace(dir, drive);
-        if (bytes != null) {
+        if (bytes != null && bytes >= _spaceCacheMinBytes) {
           _lastSpaceProbe[key] = (at: DateTime.now(), bytes: bytes);
+        } else {
+          _lastSpaceProbe.remove(key);
         }
         return bytes;
       } finally {
