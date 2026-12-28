@@ -521,8 +521,9 @@ void main() {
     await tester.runAsync(() => tester.tap(find.textContaining('导入选中')));
     for (var i = 0; i < 200; i++) {
       if (container.read(bookSourcesProvider).single.configVersion >
-          local.configVersion)
+          local.configVersion) {
         break;
+      }
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 20)),
       );
