@@ -1106,6 +1106,18 @@ void main() {
         await tester.pump();
         await tester.tap(find.text('第 2 话'));
         await tester.pump();
+        // The Windows probe launches PowerShell. Run it on the real clock
+        // before pumping virtual frames against the real HTTP fixture.
+        if (Platform.isWindows) {
+          final free = await tester.runAsync(() async {
+            final vault = await store.vaultDirectory();
+            return StorageManagerService.probeAvailableSpaceBytes(
+              vault,
+              forceRefresh: true,
+            );
+          });
+          expect(free, greaterThanOrEqualTo(64 * 1024 * 1024));
+        }
         await tester.tap(find.text('下载选中 (2)'));
 
         try {
