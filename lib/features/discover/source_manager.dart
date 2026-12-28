@@ -7,6 +7,7 @@ import '../../core/sources/source_identity.dart';
 import '../../core/storage/storage_manager_service.dart';
 import 'book_source_detail_screen.dart';
 import 'discover_providers.dart';
+import 'source_group_list.dart';
 
 import 'source_transfer.dart';
 import 'source_editor.dart';
@@ -47,9 +48,9 @@ Future<SourceRebindReport?> showSourceRebindDialog(
       .where((s) => s.id != fromSource.id)
       .toList(growable: false);
   if (candidates.isEmpty) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('暂无其他目标书源可供重绑，请先导入或新增目标书源')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('暂无其他目标书源可供重绑，请先导入或新增目标书源')));
     return null;
   }
   final impact = await ref
@@ -208,11 +209,13 @@ Future<SingleSourceDeleteOutcome> showSingleSourceDeleteDialog(
     return SingleSourceDeleteOutcome.cancelled;
   }
   if (choice == 'disable') {
-    await ref.read(bookSourcesProvider.notifier).toggleEnabled(source.id, false);
+    await ref
+        .read(bookSourcesProvider.notifier)
+        .toggleEnabled(source.id, false);
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已停用书源「${source.name}」并停止关联请求')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已停用书源「${source.name}」并停止关联请求')));
     }
     return SingleSourceDeleteOutcome.disabled;
   }
@@ -245,23 +248,6 @@ class _BookSourceManagerSheetState
     extends ConsumerState<BookSourceManagerSheet> {
   bool _batchMode = false;
   final Set<String> _selectedIds = <String>{};
-
-  List<String> _collectAllParentGroups(
-    List<String> savedGroups,
-    List<BookSource> sources,
-  ) {
-    final ordered = <String>[];
-    for (final g in savedGroups) {
-      if (g.trim().isNotEmpty && !ordered.contains(g.trim())) {
-        ordered.add(g.trim());
-      }
-    }
-    for (final s in sources) {
-      final g = s.effectiveParentGroup;
-      if (!ordered.contains(g)) ordered.add(g);
-    }
-    return ordered;
-  }
 
   Future<void> _promptCreateParentGroup() async {
     final name = await showInputDialog<String>(
@@ -469,7 +455,14 @@ class _BookSourceManagerSheetState
     final savedGroups = ref.watch(parentGroupsProvider);
     final notifier = ref.read(bookSourcesProvider.notifier);
     final scheme = Theme.of(context).colorScheme;
-    final allGroups = _collectAllParentGroups(savedGroups, sources);
+    final grouped = <String, List<BookSource>>{
+      for (final name in savedGroups)
+        if (name.trim().isNotEmpty) name.trim(): <BookSource>[],
+    };
+    for (final source in sources) {
+      (grouped[source.effectiveParentGroup] ??= []).add(source);
+    }
+    final allGroups = grouped.keys.toList();
 
     return DraggableScrollableSheet(
       expand: false,
@@ -623,15 +616,10 @@ class _BookSourceManagerSheetState
                         ),
                       ),
                     )
-                  : ListView.separated(
+                  : SourceGroupList(
                       controller: scrollController,
-                      itemCount: allGroups.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 10),
-                      itemBuilder: (context, gIdx) {
-                        final groupName = allGroups[gIdx];
-                        final children = sources
-                            .where((s) => s.effectiveParentGroup == groupName)
-                            .toList();
+                      groups: grouped,
+                      header: (groupName, children, open, toggle) {
                         final selectedInGroup = children
                             .where((s) => _selectedIds.contains(s.id))
                             .length;
@@ -639,223 +627,198 @@ class _BookSourceManagerSheetState
                             children.isNotEmpty &&
                             selectedInGroup == children.length;
 
-                        return Card(
-                          clipBehavior: Clip.antiAlias,
-                          child: ExpansionTile(
-                            // Keep lists tidy when user has many groups
-                            initiallyExpanded:
-                                allGroups.length <= 3 || gIdx == 0,
-                            leading: _batchMode
-                                ? Checkbox(
-                                    tristate: true,
-                                    value: children.isEmpty
-                                        ? false
-                                        : (allInGroupSelected
-                                              ? true
-                                              : (selectedInGroup > 0
-                                                    ? null
-                                                    : false)),
-                                    onChanged: children.isEmpty
-                                        ? null
-                                        : (v) {
-                                            setState(() {
-                                              if (allInGroupSelected) {
-                                                for (final c in children) {
-                                                  _selectedIds.remove(c.id);
-                                                }
-                                              } else {
-                                                for (final c in children) {
-                                                  _selectedIds.add(c.id);
-                                                }
+                        return ListTile(
+                          onTap: toggle,
+                          leading: _batchMode
+                              ? Checkbox(
+                                  tristate: true,
+                                  value: children.isEmpty
+                                      ? false
+                                      : (allInGroupSelected
+                                            ? true
+                                            : (selectedInGroup > 0
+                                                  ? null
+                                                  : false)),
+                                  onChanged: children.isEmpty
+                                      ? null
+                                      : (v) {
+                                          setState(() {
+                                            if (allInGroupSelected) {
+                                              for (final c in children) {
+                                                _selectedIds.remove(c.id);
                                               }
-                                            });
-                                          },
-                                  )
-                                : Icon(
-                                    Icons.folder_rounded,
-                                    color: scheme.primary,
-                                  ),
-                            title: Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    groupName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w700,
-                                    ),
+                                            } else {
+                                              for (final c in children) {
+                                                _selectedIds.add(c.id);
+                                              }
+                                            }
+                                          });
+                                        },
+                                )
+                              : Icon(
+                                  Icons.folder_rounded,
+                                  color: scheme.primary,
+                                ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  groupName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
                                   ),
                                 ),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: scheme.surfaceContainerHigh,
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    '${children.length}',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall,
-                                  ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
                                 ),
-                              ],
-                            ),
-                            trailing: _batchMode
-                                ? const Icon(Icons.expand_more_rounded)
-                                : Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      IconButton(
-                                        visualDensity: VisualDensity.compact,
-                                        tooltip: '重命名父书源',
-                                        onPressed: () =>
-                                            _promptRenameParentGroup(groupName),
-                                        icon: const Icon(
-                                          Icons.edit_outlined,
-                                          size: 18,
-                                        ),
+                                decoration: BoxDecoration(
+                                  color: scheme.surfaceContainerHigh,
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '${children.length}',
+                                  style: Theme.of(context).textTheme.labelSmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                          trailing: _batchMode
+                              ? Icon(
+                                  open ? Icons.expand_less : Icons.expand_more,
+                                )
+                              : Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      tooltip: '重命名父书源',
+                                      onPressed: () =>
+                                          _promptRenameParentGroup(groupName),
+                                      icon: const Icon(
+                                        Icons.edit_outlined,
+                                        size: 18,
                                       ),
-                                      IconButton(
-                                        visualDensity: VisualDensity.compact,
-                                        tooltip: '直接删除父书源（含全部子书源）',
-                                        onPressed: () =>
-                                            _confirmDeleteParentGroup(
-                                              groupName,
-                                              children.length,
-                                            ),
-                                        icon: Icon(
-                                          Icons.delete_outline_rounded,
-                                          size: 19,
-                                          color: scheme.error,
-                                        ),
+                                    ),
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      tooltip: '直接删除父书源（含全部子书源）',
+                                      onPressed: () =>
+                                          _confirmDeleteParentGroup(
+                                            groupName,
+                                            children.length,
+                                          ),
+                                      icon: Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 19,
+                                        color: scheme.error,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                        );
+                      },
+                      emptyGroup: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            '该父书源下暂无子书源，新增或导入时可归入此分组。',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                      ),
+                      row: (context, s) => _batchMode
+                          ? CheckboxListTile(
+                              dense: true,
+                              value: _selectedIds.contains(s.id),
+                              onChanged: (v) {
+                                setState(() {
+                                  if (v == true) {
+                                    _selectedIds.add(s.id);
+                                  } else {
+                                    _selectedIds.remove(s.id);
+                                  }
+                                });
+                              },
+                              title: Text(
+                                s.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                s.displayDomain,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            )
+                          : ListTile(
+                              dense: true,
+                              title: Text(
+                                s.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              subtitle: Text(
+                                '${s.type.label} · ${s.displayDomain}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              onTap: () {
+                                Navigator.of(context).push(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) =>
+                                        BookSourceDetailScreen(sourceId: s.id),
+                                  ),
+                                );
+                              },
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Switch(
+                                    value: s.enabled,
+                                    onChanged: (v) =>
+                                        notifier.toggleEnabled(s.id, v),
+                                  ),
+                                  PopupMenuButton<String>(
+                                    tooltip: '书源操作',
+                                    icon: const Icon(
+                                      Icons.more_vert_rounded,
+                                      size: 18,
+                                    ),
+                                    onSelected: (act) {
+                                      if (act == 'rebind') {
+                                        showSourceRebindDialog(context, ref, s);
+                                      } else if (act == 'delete') {
+                                        showSingleSourceDeleteDialog(
+                                          context,
+                                          ref,
+                                          s,
+                                        );
+                                      }
+                                    },
+                                    itemBuilder: (_) => const [
+                                      PopupMenuItem(
+                                        value: 'rebind',
+                                        child: Text('迁移 / 重绑书源'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'delete',
+                                        child: Text('删除此书源…'),
                                       ),
                                     ],
                                   ),
-                            children: [
-                              if (children.isEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    16,
-                                    0,
-                                    16,
-                                    12,
-                                  ),
-                                  child: Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: Text(
-                                      '该父书源下暂无子书源，新增或导入时可归入此分组。',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: scheme.onSurfaceVariant,
-                                          ),
-                                    ),
-                                  ),
-                                )
-                              else
-                                for (final s in children)
-                                  _batchMode
-                                      ? CheckboxListTile(
-                                          dense: true,
-                                          value: _selectedIds.contains(s.id),
-                                          onChanged: (v) {
-                                            setState(() {
-                                              if (v == true) {
-                                                _selectedIds.add(s.id);
-                                              } else {
-                                                _selectedIds.remove(s.id);
-                                              }
-                                            });
-                                          },
-                                          title: Text(
-                                            s.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                          subtitle: Text(
-                                            s.displayDomain,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                        )
-                                      : ListTile(
-                                          dense: true,
-                                          title: Text(
-                                            s.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                          subtitle: Text(
-                                            '${s.type.label} · ${s.displayDomain}',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                          onTap: () {
-                                            Navigator.of(context).push(
-                                              MaterialPageRoute<void>(
-                                                builder: (_) =>
-                                                    BookSourceDetailScreen(
-                                                      sourceId: s.id,
-                                                    ),
-                                              ),
-                                            );
-                                          },
-                                          trailing: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Switch(
-                                                value: s.enabled,
-                                                onChanged: (v) => notifier
-                                                    .toggleEnabled(s.id, v),
-                                              ),
-                                              PopupMenuButton<String>(
-                                                tooltip: '书源操作',
-                                                icon: const Icon(
-                                                  Icons.more_vert_rounded,
-                                                  size: 18,
-                                                ),
-                                                onSelected: (act) {
-                                                  if (act == 'rebind') {
-                                                    showSourceRebindDialog(
-                                                      context,
-                                                      ref,
-                                                      s,
-                                                    );
-                                                  } else if (act == 'delete') {
-                                                    showSingleSourceDeleteDialog(
-                                                      context,
-                                                      ref,
-                                                      s,
-                                                    );
-                                                  }
-                                                },
-                                                itemBuilder: (_) => const [
-                                                  PopupMenuItem(
-                                                    value: 'rebind',
-                                                    child: Text('迁移 / 重绑书源'),
-                                                  ),
-                                                  PopupMenuItem(
-                                                    value: 'delete',
-                                                    child: Text('删除此书源…'),
-                                                  ),
-                                                ],
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                            ],
-                          ),
-                        );
-                      },
+                                ],
+                              ),
+                            ),
                     ),
             ),
           ],

@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/book_source.dart';
 import '../../core/theme/app_theme.dart';
 import 'discover_providers.dart';
+import 'source_group_list.dart';
+import 'source_finder.dart';
 
 /// Multi-select bottom sheet letting the user configure their preset sources
 /// for Global Concurrent Search, grouped by Parent Source (父书源).
@@ -27,19 +29,10 @@ class _GlobalSearchPresetSheetState
 
   @override
   Widget build(BuildContext context) {
-    final enabledSources = ref
-        .watch(bookSourcesProvider)
-        .where((s) => s.enabled)
-        .toList();
+    final enabledSources = ref.watch(enabledSourcesProvider);
     final savedIds = ref.watch(globalSearchPresetProvider);
     final presetNotifier = ref.read(globalSearchPresetProvider.notifier);
-    final resolution = resolveGlobalSearchTargetsDetailed(
-      enabledSources,
-      savedIds,
-      presetConfigured: presetNotifier.configured,
-      isLoading: presetNotifier.isLoading,
-      loadFailed: presetNotifier.loadFailed,
-    );
+    final resolution = ref.watch(presetResolutionProvider);
     final effectiveTargets = resolution.targets;
     final effectiveIds = effectiveTargets.map((s) => s.id).toSet();
     final scheme = Theme.of(context).colorScheme;
@@ -47,15 +40,10 @@ class _GlobalSearchPresetSheetState
 
     final filtered = q.isEmpty
         ? enabledSources
-        : enabledSources
-              .where(
-                (s) =>
-                    s.name.toLowerCase().contains(q) ||
-                    s.effectiveParentGroup.toLowerCase().contains(q) ||
-                    s.displayDomain.toLowerCase().contains(q),
-              )
-              .toList();
-
+        : ref
+              .watch(sourceListingsProvider)
+              .where((item) => item.source.enabled && item.text.contains(q))
+              .map((item) => item.source);
     final grouped = <String, List<BookSource>>{};
     for (final s in filtered) {
       grouped.putIfAbsent(s.effectiveParentGroup, () => []).add(s);
@@ -127,7 +115,7 @@ class _GlobalSearchPresetSheetState
               onChanged: (_) => setState(() {}),
               decoration: FolilumeTheme.searchPillDecoration(
                 context,
-                hintText: '筛选书源或父书源名称…',
+                hintText: '筛选名称、分组或域名…',
                 prefixIcon: const Icon(Icons.search_rounded, size: 19),
                 suffixIcon: _filterCtrl.text.isNotEmpty
                     ? IconButton(
@@ -185,85 +173,74 @@ class _GlobalSearchPresetSheetState
                             ?.copyWith(color: scheme.onSurfaceVariant),
                       ),
                     )
-                  : ListView.separated(
+                  : SourceGroupList(
                       controller: scrollController,
-                      itemCount: groupNames.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 10),
-                      itemBuilder: (context, gIdx) {
-                        final groupName = groupNames[gIdx];
-                        final children = grouped[groupName]!;
+                      groups: grouped,
+                      header: (groupName, children, open, toggle) {
                         final selectedInGroup = children
                             .where((s) => effectiveIds.contains(s.id))
                             .length;
                         final allChecked = selectedInGroup == children.length;
 
-                        return Card(
-                          clipBehavior: Clip.antiAlias,
-                          child: ExpansionTile(
-                            initiallyExpanded:
-                                groupNames.length <= 3 || gIdx == 0,
-                            leading: Checkbox(
-                              value: allChecked
-                                  ? true
-                                  : (selectedInGroup == 0 ? false : null),
-                              tristate: true,
-                              onChanged: (_) async {
-                                // Ensure baseline IDs exist before toggling group
-                                if (!presetNotifier.configured &&
-                                    savedIds.isEmpty) {
-                                  await presetNotifier.setSources(effectiveIds);
-                                }
-                                await presetNotifier.toggleGroup(
-                                  groupName,
-                                  enabledSources,
-                                );
-                              },
-                            ),
-                            title: Text(
-                              groupName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            subtitle: Text(
-                              '已选 $selectedInGroup / ${children.length}',
-                              style: Theme.of(context).textTheme.bodySmall
-                                  ?.copyWith(color: scheme.onSurfaceVariant),
-                            ),
-                            children: [
-                              for (final s in children)
-                                CheckboxListTile(
-                                  dense: true,
-                                  value: effectiveIds.contains(s.id),
-                                  title: Text(
-                                    s.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  subtitle: Text(
-                                    '${s.type.label} · ${s.displayDomain}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  onChanged: (_) async {
-                                    if (!presetNotifier.configured &&
-                                        savedIds.isEmpty) {
-                                      final next = Set<String>.from(
-                                        effectiveIds,
-                                      );
-                                      if (!next.add(s.id)) next.remove(s.id);
-                                      await presetNotifier.setSources(next);
-                                    } else {
-                                      await presetNotifier.toggleSource(s.id);
-                                    }
-                                  },
-                                ),
-                            ],
+                        return ListTile(
+                          onTap: toggle,
+                          leading: Checkbox(
+                            value: allChecked
+                                ? true
+                                : (selectedInGroup == 0 ? false : null),
+                            tristate: true,
+                            onChanged: (_) async {
+                              // Ensure baseline IDs exist before toggling group
+                              if (!presetNotifier.configured &&
+                                  savedIds.isEmpty) {
+                                await presetNotifier.setSources(effectiveIds);
+                              }
+                              await presetNotifier.toggleGroup(
+                                groupName,
+                                enabledSources,
+                              );
+                            },
+                          ),
+                          title: Text(
+                            groupName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Text(
+                            '已选 $selectedInGroup / ${children.length}',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                          trailing: Icon(
+                            open ? Icons.expand_less : Icons.expand_more,
                           ),
                         );
                       },
+
+                      row: (context, s) => CheckboxListTile(
+                        dense: true,
+                        value: effectiveIds.contains(s.id),
+                        title: Text(
+                          s.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          '${s.type.label} · ${s.displayDomain}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onChanged: (_) async {
+                          if (!presetNotifier.configured && savedIds.isEmpty) {
+                            final next = Set<String>.from(effectiveIds);
+                            if (!next.add(s.id)) next.remove(s.id);
+                            await presetNotifier.setSources(next);
+                          } else {
+                            await presetNotifier.toggleSource(s.id);
+                          }
+                        },
+                      ),
                     ),
             ),
           ],
