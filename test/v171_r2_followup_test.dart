@@ -15,6 +15,8 @@ import 'package:lumina_read/core/sources/source_identity.dart';
 import 'package:lumina_read/core/storage/library_backup_service.dart';
 import 'package:lumina_read/core/storage/library_store.dart';
 import 'package:lumina_read/core/storage/media_cache_budget.dart';
+import 'package:lumina_read/features/discover/discover_providers.dart';
+import 'package:lumina_read/features/discover/source_transfer.dart';
 import 'package:lumina_read/features/library/library_providers.dart';
 import 'package:lumina_read/features/library/storage_backup_sheets.dart';
 import 'package:lumina_read/features/manga/manga_follow_provider.dart';
@@ -461,6 +463,79 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+  testWidgets('M01 per-field import choices reach persisted rules', (
+    tester,
+  ) async {
+    final local = _source('source', 'https://example.invalid').copyWith(
+      ruleJson:
+          '{"ruleSearch":{"name":"local"},"ruleToc":{"chapterName":"old"}}',
+    );
+    final incoming = local.copyWith(
+      ruleJson:
+          '{"ruleSearch":{"name":"new"},"ruleToc":{"chapterName":"incoming"}}',
+    );
+    final container = ProviderContainer(
+      overrides: [libraryStoreProvider.overrideWithValue(store)],
+    );
+    addTearDown(container.dispose);
+    await tester.runAsync(() async {
+      await store.saveBookSources([local]);
+      await container.read(bookSourcesProvider.notifier).ready;
+    });
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: Consumer(
+            builder: (context, ref, child) {
+              return Scaffold(
+                body: FilledButton(
+                  onPressed: () => showSourceImportPreviewAndCommit(
+                    ref,
+                    context,
+                    jsonEncode([incoming.toJson()]),
+                    existingGroups: const [],
+                  ),
+                  child: const Text('打开合并预览'),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开合并预览'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('选择处理策略与字段方向'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('逐字段合并'));
+    await tester.pumpAndSettle();
+    final search = find.byKey(
+      const ValueKey('merge-field-ruleJson.ruleSearch'),
+    );
+    expect(search, findsOneWidget);
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存选择'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => tester.tap(find.textContaining('导入选中')));
+    for (var i = 0; i < 200; i++) {
+      if (container.read(bookSourcesProvider).single.configVersion >
+          local.configVersion)
+        break;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    final saved = await tester.runAsync(
+      () => LibraryStore(directory: vault).loadBookSources(),
+    );
+    final parsed = jsonDecode(saved!.single.ruleJson) as Map<String, dynamic>;
+    expect(parsed['ruleSearch'], {'name': 'local'});
+    expect(parsed['ruleToc'], {'chapterName': 'incoming'});
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
 
 class _RealHttpOverrides extends HttpOverrides {}

@@ -15,6 +15,7 @@ import 'package:lumina_read/core/update/app_update_provider.dart';
 import 'package:lumina_read/core/update/app_update_service.dart';
 import 'package:lumina_read/features/library/appearance_tab.dart';
 import 'package:lumina_read/features/library/library_providers.dart';
+import 'package:lumina_read/features/manga/offline_download_provider.dart';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -43,6 +44,7 @@ class _StubAppUpdateService extends AppUpdateService {
   _StubAppUpdateService(this.fakeResult);
 
   final UpdateCheckResult fakeResult;
+  int checks = 0;
 
   @override
   Future<InstalledAppInfo> getInstalledAppInfo() async => fakeResult.currentInfo;
@@ -51,7 +53,10 @@ class _StubAppUpdateService extends AppUpdateService {
   Future<UpdateCheckResult> checkForUpdates({
     RequestToken? token,
     bool includePrereleases = false,
-  }) async => fakeResult;
+  }) async {
+    checks++;
+    return fakeResult;
+  }
 }
 
 void main() {
@@ -338,6 +343,37 @@ void main() {
         }, _DirectHttpOverrides());
       },
     );
+  });
+
+  test('H09 app update checks honor persisted and live offline mode', () async {
+    final store = _InMemoryUpdateSettingsStore();
+    await store.saveOfflineModeOnly(true);
+    final service = _StubAppUpdateService(
+      UpdateCheckResult(
+        status: UpdateCheckStatus.upToDate,
+        currentInfo: const InstalledAppInfo(
+          versionName: '1.7.1',
+          buildNumber: 16,
+          packageName: 'com.luminaread.lumina_read',
+          platformName: 'android',
+          supportedAbis: ['arm64-v8a'],
+        ),
+        message: '已是最新版',
+        checkedAt: DateTime(2026, 12, 26),
+      ),
+    );
+    final container = ProviderContainer(overrides: [
+      libraryStoreProvider.overrideWithValue(store),
+      appUpdateServiceProvider.overrideWithValue(service),
+    ]);
+    addTearDown(container.dispose);
+    final notifier = container.read(appUpdateProvider.notifier);
+    expect(await notifier.checkForUpdates(silent: true), isNull);
+    expect(await notifier.checkForUpdates(), isNull);
+    expect(service.checks, 0);
+    await container.read(offlineDownloadProvider.notifier).setOfflineModeOnly(false);
+    expect((await notifier.checkForUpdates())?.status, UpdateCheckStatus.upToDate);
+    expect(service.checks, 1);
   });
 
   group('AppearanceTab & AppUpdateDialog UI flow', () {

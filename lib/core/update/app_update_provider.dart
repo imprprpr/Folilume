@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../features/manga/offline_download_provider.dart';
 import '../../features/settings/settings_provider.dart';
 import '../sources/request_scheduler.dart';
 import 'app_update_service.dart';
@@ -94,6 +95,14 @@ class AppUpdateNotifier extends Notifier<AppUpdateState> {
       _checkToken?.cancel(reason: 'disposed');
       _downloadToken?.cancel(reason: 'disposed');
     });
+    ref.listen(
+      offlineDownloadProvider.select((offline) => offline.blocksNetwork),
+      (_, blocked) {
+        if (!blocked) return;
+        _checkToken?.cancel(reason: 'offline_mode');
+        _downloadToken?.cancel(reason: 'offline_mode');
+      },
+    );
     _loadCurrentInfo();
     return const AppUpdateState();
   }
@@ -121,6 +130,16 @@ class AppUpdateNotifier extends Notifier<AppUpdateState> {
         return null;
       }
     }
+
+    if (!await ref
+        .read(offlineDownloadProvider.notifier)
+        .ensureNetworkAllowed()) {
+      if (ref.mounted && !silent) {
+        state = state.copyWith(error: '离线模式下已暂停检查更新');
+      }
+      return null;
+    }
+    if (!ref.mounted || state.isChecking) return null;
 
     _checkToken?.cancel(reason: 'recheck');
     final token = RequestToken(timeout: const Duration(seconds: 15));
@@ -198,6 +217,15 @@ class AppUpdateNotifier extends Notifier<AppUpdateState> {
       return await installDownloaded();
     }
     if (state.isDownloading) return null;
+    if (!await ref
+        .read(offlineDownloadProvider.notifier)
+        .ensureNetworkAllowed()) {
+      if (ref.mounted) {
+        state = state.copyWith(error: '离线模式下已暂停下载更新');
+      }
+      return null;
+    }
+    if (!ref.mounted || state.isDownloading) return null;
 
     _downloadToken?.cancel(reason: 'restart_download');
     final token = RequestToken(timeout: const Duration(minutes: 10));
@@ -284,10 +312,7 @@ class AppUpdateNotifier extends Notifier<AppUpdateState> {
             clearError: true,
           );
         case UpdateInstallOutcome.openedFile:
-          state = state.copyWith(
-            statusHint: '已打开更新安装包',
-            clearError: true,
-          );
+          state = state.copyWith(statusHint: '已打开更新安装包', clearError: true);
         case UpdateInstallOutcome.unsupported:
           state = state.copyWith(
             statusHint: '当前平台不支持直接拉起安装器，请前往浏览器下载',
