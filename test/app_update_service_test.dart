@@ -168,6 +168,35 @@ void main() {
   });
 
   group('GitHub Release check, SHA-256 verification, and cancellable download', () {
+    test('v1.7.2 finds the v1.7.3 universal release and ignores QA packages', () async {
+      const apk = 'Folilume-v1.7.3+18.apk';
+      final service = AppUpdateService(
+        appInfoLoader: () async => const InstalledAppInfo(
+          versionName: '1.7.2',
+          buildNumber: 17,
+          packageName: 'com.luminaread.lumina_read',
+          platformName: 'android',
+          supportedAbis: ['arm64-v8a'],
+        ),
+        client: MockClient((request) async => http.Response(jsonEncode({
+          'tag_name': 'v1.7.3',
+          'name': 'Folilume v1.7.3',
+          'assets': [
+            for (final name in ['Folilume-v1.7.3+18-qa173.apk', apk, 'SHA256SUMS.txt'])
+              {
+                'name': name,
+                'browser_download_url': 'https://github.com/imprprpr/Folilume/releases/download/v1.7.3/${Uri.encodeComponent(name)}',
+                'size': 80000000,
+              },
+          ],
+        }), 200)),
+      );
+      final result = await service.checkForUpdates();
+      expect(result.status, UpdateCheckStatus.updateAvailable);
+      expect(result.latestRelease?.matchedAsset?.name, apk);
+      expect(result.latestRelease?.version.displayLabel, 'v1.7.3+18');
+    });
+
     test('v1.7.1 installs can identify the renamed Folilume APK', () async {
       const apk = 'Folilume-v1.7.2+17.apk';
       final service = AppUpdateService(

@@ -195,9 +195,10 @@ class _GlobalSearchPresetSheetState
                                   savedIds.isEmpty) {
                                 await presetNotifier.setSources(effectiveIds);
                               }
+                              // Match the checkbox scope to the filtered count.
                               await presetNotifier.toggleGroup(
                                 groupName,
-                                enabledSources,
+                                children,
                               );
                             },
                           ),

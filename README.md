@@ -161,7 +161,7 @@ Folilume/
 
 前往 [GitHub Releases](https://github.com/imprprpr/Folilume/releases/latest) 下载最新安装包：
 
-- [Folilume-v1.7.2+17.apk](https://github.com/imprprpr/Folilume/releases/download/v1.7.2/Folilume-v1.7.2%2B17.apk) 支持 arm64-v8a、armeabi-v7a 和 x86_64。升级前建议先导出整库备份。
+- [Folilume-v1.7.3+18.apk](https://github.com/imprprpr/Folilume/releases/download/v1.7.3/Folilume-v1.7.3%2B18.apk) 支持 arm64-v8a、armeabi-v7a 和 x86_64。升级前建议先导出整库备份。
 - 校验文件：`SHA256SUMS.txt`
 
 ### 方式二：从源码本地运行与测试
@@ -209,6 +209,12 @@ flutter test --no-pub -r expanded test/benchmarks/v160_baseline_bench_test.dart
 ---
 
 ## 版本演进
+
+### v1.7.3+18
+
+- 发现页新增「找图源」，可按名称、分组或域名在本地筛选。全局模式可进入图源首页，单源模式可直接选用，选中项会显示在标签栏首位。
+- 图源标签、搜索结果和管理列表按需加载，减少大量图源下的界面卡顿。
+- 预设书源筛选后，分组复选框仅调整当前匹配项，保留同组其他选择。
 
 ### v1.7.2+17
 

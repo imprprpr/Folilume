@@ -3,6 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:lumina_read/core/models/book_source.dart';
 import 'package:lumina_read/core/models/book.dart';
+import 'package:lumina_read/core/storage/library_store.dart';
+import 'package:lumina_read/core/storage/store_provider.dart';
 import 'package:lumina_read/features/settings/settings_provider.dart';
 import 'package:lumina_read/features/discover/discover_providers.dart';
 import 'package:lumina_read/features/discover/discover_screen.dart';
@@ -11,6 +13,17 @@ import 'package:lumina_read/features/discover/source_finder.dart';
 
 import 'package:lumina_read/features/discover/global_search_preset.dart';
 import 'package:lumina_read/features/discover/source_manager.dart';
+
+class _MemoryPresetStore extends LibraryStore {
+  List<String> saved = [];
+  @override
+  Future<void> saveGlobalSearchSourceIds(List<String> ids) async {
+    saved = ids;
+  }
+
+  @override
+  Future<void> saveGlobalSearchPresetConfigured(bool? configured) async {}
+}
 
 class _Parents extends ParentGroupsNotifier {
   @override
@@ -58,6 +71,7 @@ class _Discover extends DiscoverNotifier {
 
 Widget app([DiscoverState initial = const DiscoverState()]) => ProviderScope(
   overrides: [
+    libraryStoreProvider.overrideWithValue(_MemoryPresetStore()),
     parentGroupsProvider.overrideWith(_Parents.new),
     bookSourcesProvider.overrideWith(_Sources.new),
     globalSearchPresetProvider.overrideWith(_Preset.new),
@@ -70,6 +84,36 @@ Widget app([DiscoverState initial = const DiscoverState()]) => ProviderScope(
 );
 
 void main() {
+  testWidgets(
+    'filtered preset group preserves hidden IDs when saving',
+    (tester) async {
+      await tester.pumpWidget(app());
+      await tester.tap(find.text('预设书源 (999)'));
+      await tester.pumpAndSettle();
+      final sheet = find.byType(GlobalSearchPresetSheet);
+      final container = ProviderScope.containerOf(tester.element(sheet));
+      final store = container.read(libraryStoreProvider) as _MemoryPresetStore;
+      final original = {...container.read(globalSearchPresetProvider)};
+      await tester.enterText(
+        find.descendant(of: sheet, matching: find.byType(TextField)),
+        'host997.example',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('已选 1 / 1'), findsOneWidget);
+      final group = find.descendant(
+        of: find.widgetWithText(ListTile, '普通'),
+        matching: find.byType(Checkbox),
+      );
+      await tester.tap(group);
+      await tester.pumpAndSettle();
+      expect(store.saved.toSet(), original.difference({'s997'}));
+      expect(find.text('已选 0 / 1'), findsOneWidget);
+      await tester.tap(group);
+      await tester.pumpAndSettle();
+      expect(store.saved.toSet(), original);
+    },
+  );
+
   testWidgets(
     '1000 sources: lazy strips, local finder selects last source without modifying presets',
     (tester) async {
