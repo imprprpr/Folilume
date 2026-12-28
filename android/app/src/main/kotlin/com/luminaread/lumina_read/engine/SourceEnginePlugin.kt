@@ -58,14 +58,14 @@ object SourceEnginePlugin {
                 ?: "native_${taskSeq.incrementAndGet()}"
             val groupId = (args["groupId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
             val defaultPriority = when (call.method) {
-                "bookInfo", "chapters", "pages", "explore" -> EnginePriority.INTERACTIVE
+                "bookInfo", "chapters", "chaptersDetailed", "pages", "explore" -> EnginePriority.INTERACTIVE
                 else -> EnginePriority.BACKGROUND
             }
             val priority = (args["priority"] as? String)?.let { EnginePriority.fromWire(it) }
                 ?: defaultPriority
             val defaultTimeoutMs = when (call.method) {
                 "pages" -> 30_000L
-                "bookInfo", "chapters" -> 25_000L
+                "bookInfo", "chapters", "chaptersDetailed" -> 25_000L
                 "explore" -> 20_000L
                 else -> 16_000L
             }
@@ -101,6 +101,12 @@ object SourceEnginePlugin {
                             args["bookJson"] as? String ?: "{}",
                             control,
                         )
+                        "chaptersDetailed" -> engine.chaptersDetailed(
+                            sourceJson,
+                            args["bookUrl"] as? String ?: "",
+                            args["bookJson"] as? String ?: "{}",
+                            control,
+                        ).toMap()
                         "pages" -> engine.pages(
                             sourceJson,
                             args["chapterUrl"] as? String ?: "",

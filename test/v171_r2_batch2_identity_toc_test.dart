@@ -506,18 +506,7 @@ void main() {
   });
 
   group('H10: TOC Completeness Proof & Paginated Collection', () {
-    test('production chaptersDetailed marks paginated rule as partial and unpaginated as unknown; 12->3/9/11 unknown drops hold snapshot with 0 false alerts; confirmed deletion and full recovery work', () async {
-      final paginatedSrc = BookSource(
-        id: 'src_paginated',
-        name: 'Paginated',
-        description: '',
-        type: BookSourceType.legadoJs,
-        baseUrl: baseUrl,
-        searchUrlTemplate: '$baseUrl/s?q={{key}}',
-        ruleJson: jsonEncode({
-          'ruleToc': {'chapterList': '.ch', 'nextTocUrl': 'a.next@href'},
-        }),
-      );
+    test('non-paginated chaptersDetailed reports unknown completeness; 12->3/9/11 unknown drops hold snapshot with 0 false alerts; confirmed deletion and full recovery work', () async {
       final plainSrc = BookSource(
         id: 'src_plain',
         name: 'Plain',
@@ -536,12 +525,6 @@ void main() {
       final stubEngine = _StubMangaEngine(
         onChapters: (_, _) async => baseChapters,
       );
-      final resPaginated = await stubEngine.chaptersDetailed(
-        paginatedSrc,
-        '$baseUrl/work/1',
-        book: {'bookUrl': '$baseUrl/work/1'},
-      );
-      expect(resPaginated.completeness, TocCompleteness.partial);
       final resPlain = await stubEngine.chaptersDetailed(
         plainSrc,
         '$baseUrl/work/1',

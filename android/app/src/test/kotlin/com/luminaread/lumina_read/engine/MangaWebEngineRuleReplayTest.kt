@@ -92,6 +92,27 @@ class MangaWebEngineRuleReplayTest {
                         recordedRequests.add(RecordedRequest(method, rawTarget, headers, body))
 
                         val (status, extraHeaders, html) = when (path) {
+                            "/toc-multi/start" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/a'>A</a>" +
+                                    "<a href='/chapter/b'>B</a></ul><a class='next' href='end'>Next</a>",
+                            )
+                            "/toc-multi/end" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/b'>B</a>" +
+                                    "<a href='/chapter/c'>C</a></ul>",
+                            )
+                            "/toc-multi/incomplete" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/a'>A</a></ul>" +
+                                    "<a class='next' href='empty'>Next</a>",
+                            )
+                            "/toc-multi/empty" -> Triple("200 OK", emptyList<String>(), "<html></html>")
+                            "/toc-multi/loop" -> Triple(
+                                "200 OK", emptyList<String>(),
+                                "<ul class='chapters'><a href='/chapter/a'>A</a></ul>" +
+                                    "<a class='next' href='loop'>Next</a>",
+                            )
                             "/search" -> Triple(
                                 "200 OK",
                                 emptyList<String>(),
@@ -293,6 +314,32 @@ class MangaWebEngineRuleReplayTest {
             put("userAgent", "LuminaReplayUA/1.7")
             put("rules", rules)
         }.toString()
+    }
+
+    @Test
+    fun tocPaginationProvesTerminalPageAndRejectsEmptyOrRepeatedPages() {
+        val source = JSONObject().apply {
+            put("id", "toc-replay")
+            put("baseUrl", baseUrl)
+            put("rules", JSONObject().put("ruleToc", JSONObject().apply {
+                put("chapterList", ".chapters a")
+                put("chapterName", "text")
+                put("chapterUrl", "href")
+                put("nextTocUrl", ".next@href")
+            }))
+        }.toString()
+
+        fun book(path: String) = JSONObject().put("tocUrl", "$baseUrl/toc-multi/$path").toString()
+        val complete = engine.chaptersDetailed(source, "$baseUrl/book", book("start"))
+        assertEquals("confirmed_complete", complete.completeness)
+        assertEquals(listOf("A", "B", "C"), complete.chapters.map { it["title"] })
+        assertEquals(complete.chapters, engine.chapters(source, "$baseUrl/book", book("start")))
+
+        for (path in listOf("incomplete", "loop")) {
+            val incomplete = engine.chaptersDetailed(source, "$baseUrl/book", book(path))
+            assertEquals("partial", incomplete.completeness)
+            assertEquals(listOf("A"), incomplete.chapters.map { it["title"] })
+        }
     }
 
     @Test

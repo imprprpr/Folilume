@@ -285,7 +285,9 @@ void main() {
         final p5File = File(p.join(root.path, m1.pages[5].relativePath));
         await p5File.delete();
 
+        var repairFreeBytes = 128 * 1024 * 1024;
         final mgrRestart1 = OfflineDownloadManager(
+          availableSpaceProvider: () async => repairFreeBytes,
           store: store,
           httpClient: http.Client(),
           sourceLookup: (id) => id == src.id ? src : null,
@@ -326,6 +328,16 @@ void main() {
 
         // 5. Repair requests ONLY pages 3 & 5 (NOT the other 10 healthy pages!)
         hits.clear();
+        repairFreeBytes = 1024;
+        final blockedRepair = await mgrRestart1.repairChapter(
+          bookId: 'b_h05',
+          chapterId: 'ch_1',
+        );
+        expect(blockedRepair.repairedPages, isEmpty);
+        expect(blockedRepair.failedPages.keys, unorderedEquals([3, 5]));
+        expect(hits, isEmpty);
+        repairFreeBytes = 128 * 1024 * 1024;
+
         final rep = await mgrRestart1.repairChapter(
           bookId: 'b_h05',
           chapterId: 'ch_1',

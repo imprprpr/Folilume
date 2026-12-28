@@ -1838,8 +1838,14 @@ class OfflineDownloadManager {
     }
 
     try {
-      if ([tmpDir, finalDir].any((dir) =>
-          _resolveStrictOfflinePath(vault, p.relative(dir.path, from: vault.path)) == null)) {
+      if ([tmpDir, finalDir].any(
+        (dir) =>
+            _resolveStrictOfflinePath(
+              vault,
+              p.relative(dir.path, from: vault.path),
+            ) ==
+            null,
+      )) {
         throw StateError('下载目录超出离线空间或包含链接');
       }
       await tmpDir.create(recursive: true);
@@ -2353,6 +2359,33 @@ class OfflineDownloadManager {
       return const OfflineRepairReport(repairedPages: [], failedPages: {});
     }
 
+    final reservePerPage = minFreeSpaceMarginBytes + maxPageBytes;
+    Future<String?> spaceError() async {
+      final probe = availableSpaceProvider;
+      if (probe == null) return null;
+      final available = await probe();
+      if (available == null) return '暂时无法核验可用存储空间，请检查后重试修复';
+      return available - _reservedBytes < reservePerPage
+          ? '可用存储空间不足，请清理缓存后重试修复'
+          : null;
+    }
+
+    final initialSpaceError = await spaceError();
+    if (initialSpaceError != null) {
+      return OfflineRepairReport(
+        repairedPages: const [],
+        failedPages: {for (final page in toFix) page: initialSpaceError},
+      );
+    }
+
+    final authorizationAfterProbe = checkRepairAuth();
+    if (!authorizationAfterProbe.isAllowed) {
+      throw OfflineAuthDeniedException(authorizationAfterProbe);
+    }
+    if (!await _isNetworkAllowed()) {
+      throw OfflineModeBlockedException('已切换至离线模式，修复已中止');
+    }
+
     final startAuthEpoch = _sourceAuthEpoch(manifest.sourceId);
     final reqToken =
         token ??
@@ -2404,6 +2437,7 @@ class OfflineDownloadManager {
     final repaired = <int>[];
     final failed = <int, String>{};
     final stagedRecords = <int, OfflinePageRecord>{};
+    var stagedBytes = 0;
 
     try {
       final images = await pageListResolver(stubTask, reqToken);
@@ -2446,16 +2480,29 @@ class OfflineDownloadManager {
         }
         // Download into isolated stageDir first so finalDir stays untouched if
         // account switches or logs out before commit!
-        final res = await _downloadSinglePage(
-          task: stubTask,
-          pageIndex: idx,
-          image: images[idx],
-          vault: vault,
-          tmpDir: tmpDir,
-          finalDir: stageDir,
-          token: reqToken,
-        );
+        final pageSpaceError = await spaceError();
+        if (pageSpaceError != null) {
+          failed[idx] = pageSpaceError;
+          continue;
+        }
+        _reservedBytes += reservePerPage;
+        late final _SinglePageDownloadResult res;
+        try {
+          res = await _downloadSinglePage(
+            task: stubTask,
+            pageIndex: idx,
+            image: images[idx],
+            vault: vault,
+            tmpDir: tmpDir,
+            finalDir: stageDir,
+            token: reqToken,
+          );
+        } finally {
+          _reservedBytes -= reservePerPage;
+        }
         if (res.record != null) {
+          stagedBytes += res.record!.sizeBytes;
+          _reservedBytes += res.record!.sizeBytes;
           stagedRecords[idx] = res.record!;
         } else {
           failed[idx] = res.error ?? '修复失败';
@@ -2587,6 +2634,7 @@ class OfflineDownloadManager {
       });
       return OfflineRepairReport(repairedPages: repaired, failedPages: failed);
     } finally {
+      _reservedBytes -= stagedBytes;
       repairSet.remove(reqToken);
       if (repairSet.isEmpty) {
         _activeRepairTokensBySource.remove(manifest.sourceId);

@@ -293,7 +293,27 @@ class MangaWebEngine(
         bookUrl: String,
         bookJson: String,
         taskControl: EngineTaskControl? = null,
-    ): List<Map<String, Any?>> = withTaskControl(taskControl) {
+    ): List<Map<String, Any?>> =
+        chaptersDetailed(sourceJson, bookUrl, bookJson, taskControl).chapters
+
+    data class ChapterListResult(
+        val chapters: List<Map<String, Any?>>,
+        val completeness: String,
+        val errorMessage: String? = null,
+    ) {
+        fun toMap(): Map<String, Any?> = mapOf(
+            "chapters" to chapters,
+            "completeness" to completeness,
+            "errorMessage" to errorMessage,
+        )
+    }
+
+    fun chaptersDetailed(
+        sourceJson: String,
+        bookUrl: String,
+        bookJson: String,
+        taskControl: EngineTaskControl? = null,
+    ): ChapterListResult = withTaskControl(taskControl) {
         val source = parseSource(sourceJson)
         val rules = source.rules
         val book = parseJsonObject(bookJson)
@@ -301,7 +321,6 @@ class MangaWebEngine(
         if (tocUrl.isBlank()) {
             tocUrl = bookInfo(sourceJson, bookUrl, taskControl)["tocUrl"]?.toString() ?: bookUrl
         }
-        val page = fetch(HttpSpec(url = tocUrl), source)
         val ruleToc = rules.obj("ruleToc") ?: JSONObject()
         val listRule = ruleToc.str("chapterList")
         if (listRule.isBlank()) {
@@ -314,27 +333,66 @@ class MangaWebEngine(
         if (!bookContext.containsKey("title")) {
             bookContext["title"] = book.str("name")
         }
-        val evaluator = RuleEvaluator(this, source, book = bookContext, rawBody = page.body)
-        val items = evaluator.evaluateItems(listRule, rootForPage(page), page.finalUrl)
+        val nextRule = ruleToc.str("nextTocUrl").ifBlank { ruleToc.str("nextUrl") }
         val chapters = ArrayList<Map<String, Any?>>()
         val seen = HashSet<String>()
+        val visited = HashSet<String>()
+        val redirects = HashSet<String>()
+        fun partial(reason: String) = ChapterListResult(chapters, "partial", reason)
 
-        for (item in items) {
+        var currentUrl = normalizeUrl(tocUrl).substringBefore('#')
+        for (pageNumber in 1..30) {
             currentTask.get()?.checkActive()
-            val title = evaluator.evaluateString(
-                ruleToc.str("chapterName"),
-                item,
-                page.finalUrl,
-                fallback = evaluator.textOf(item),
-            )
-            if (title.isBlank()) continue
-            val rawUrl = evaluator.evaluateString(ruleToc.str("chapterUrl"), item, page.finalUrl)
-            val url = resolveUrl(page.finalUrl, rawUrl.ifBlank { evaluator.linkOf(item) })
-            if (url.isBlank() || url.startsWith("javascript", ignoreCase = true)) continue
-            if (!seen.add(url)) continue
-            chapters.add(linkedMapOf("title" to title, "url" to url))
+            if (!visited.add(currentUrl)) {
+                return@withTaskControl partial("目录分页重复，无法确认末页")
+            }
+            val page = try {
+                fetch(HttpSpec(url = currentUrl), source)
+            } catch (e: SourceEngineException) {
+                currentTask.get()?.checkActive()
+                if (pageNumber == 1) throw e
+                return@withTaskControl partial("第 ${pageNumber} 页目录请求失败")
+            }
+            if (!redirects.add(page.finalUrl)) {
+                return@withTaskControl partial("分页重定向重复，无法确认末页")
+            }
+            val evaluator = RuleEvaluator(this, source, pageNumber = pageNumber,
+                book = bookContext, rawBody = page.body)
+            val root = rootForPage(page)
+            val items = evaluator.evaluateItems(listRule, root, page.finalUrl)
+            val previousSize = chapters.size
+            for (item in items) {
+                currentTask.get()?.checkActive()
+                val title = evaluator.evaluateString(
+                    ruleToc.str("chapterName"),
+                    item,
+                    page.finalUrl,
+                    fallback = evaluator.textOf(item),
+                )
+                if (title.isBlank()) continue
+                val rawUrl = evaluator.evaluateString(ruleToc.str("chapterUrl"), item, page.finalUrl)
+                val url = resolveUrl(page.finalUrl, rawUrl.ifBlank { evaluator.linkOf(item) })
+                if (url.isBlank() || url.startsWith("javascript", ignoreCase = true)) continue
+                if (!seen.add(url)) continue
+                chapters.add(linkedMapOf("title" to title, "url" to url))
+            }
+            if (nextRule.isBlank()) {
+                return@withTaskControl ChapterListResult(chapters, "unknown")
+            }
+            if (chapters.size == previousSize) {
+                return@withTaskControl partial("第 ${pageNumber} 页目录为空或与前页重复")
+            }
+            val nextRaw = evaluator.evaluateString(nextRule, root, page.finalUrl)
+            if (nextRaw.isBlank()) {
+                return@withTaskControl ChapterListResult(chapters, "confirmed_complete")
+            }
+            val nextUrl = resolveUrl(page.finalUrl, nextRaw).substringBefore('#')
+            if (!isAbsoluteHttp(nextUrl)) {
+                return@withTaskControl partial("目录分页链接无效")
+            }
+            currentUrl = nextUrl
         }
-        chapters
+        partial("目录分页达到 30 页上限，无法确认末页")
     }
 
     fun pages(

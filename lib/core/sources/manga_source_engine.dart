@@ -109,15 +109,7 @@ class MangaSourceEngine {
         .toList();
   }
 
-  /// Production TOC fetch returning explicit pagination/completeness evidence
-  /// alongside parsed chapters (H10).
-  ///
-  /// - If the source's normalized `ruleToc` declares `nextTocUrl` / `nextUrl`,
-  ///   the current single-page native engine cannot prove pagination exhaustion,
-  ///   so this returns [TocCompleteness.partial] with `hasMorePages: true`.
-  /// - Otherwise, returns [TocCompleteness.unknown] (no server-side total proof),
-  ///   allowing new-chapter additions while holding any unverified chapter
-  ///   disappearances for review instead of silently marking them removed.
+  /// Carries native pagination evidence to the follow service.
   Future<MangaTocFetchResult> chaptersDetailed(
     BookSource source,
     String bookUrl, {
@@ -125,25 +117,42 @@ class MangaSourceEngine {
     RequestToken? token,
     RequestPriority priority = RequestPriority.interactive,
   }) async {
-    final list = await chapters(
-      source,
-      bookUrl,
-      book: book,
+    if (!_ruleDeclaresTocPagination(source.ruleJson)) {
+      final chaptersList = await chapters(
+        source,
+        bookUrl,
+        book: book,
+        token: token,
+        priority: priority,
+      );
+      return MangaTocFetchResult(chapters: chaptersList);
+    }
+    final raw = await _invokeMap(
+      'chaptersDetailed',
+      {
+        'sourceJson': jsonEncode(_sourcePayload(source)),
+        'bookUrl': bookUrl,
+        'bookJson': jsonEncode(book),
+      },
       token: token,
       priority: priority,
     );
-    final declaresPagination = _ruleDeclaresTocPagination(source.ruleJson);
-    if (declaresPagination && list.isNotEmpty) {
-      return MangaTocFetchResult(
-        chapters: list,
-        completeness: TocCompleteness.partial,
-        hasMorePages: true,
-        errorMessage: '书源目录规则含分页 (nextTocUrl)，当前单页抓取无法确认已返回全部章节',
-      );
-    }
+    final chaptersList = (raw['chapters'] as List)
+        .whereType<Map>()
+        .map(MangaChapter.fromMap)
+        .where((e) => e.title.isNotEmpty && e.url.isNotEmpty)
+        .toList();
+    final complete =
+        raw['completeness'] == 'confirmed_complete' &&
+        chaptersList.length == (raw['chapters'] as List).length &&
+        chaptersList.isNotEmpty;
     return MangaTocFetchResult(
-      chapters: list,
-      completeness: TocCompleteness.unknown,
+      chapters: chaptersList,
+      completeness: complete
+          ? TocCompleteness.confirmedComplete
+          : TocCompleteness.partial,
+      hasMorePages: !complete,
+      errorMessage: raw['errorMessage'] as String?,
     );
   }
 
