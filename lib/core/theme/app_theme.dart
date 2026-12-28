@@ -1,5 +1,5 @@
 import 'package:material_ui/material_ui.dart';
-import '../motion/lumina_motion.dart';
+import '../motion/folilume_motion.dart';
 
 /// Google AI-Era hue-shifted color seeds for Material 3 Dynamic Color.
 enum AppAccentSeed {
@@ -48,8 +48,8 @@ enum AppAccentSeed {
   }
 }
 
-class LuminaTheme {
-  const LuminaTheme._();
+class FolilumeTheme {
+  const FolilumeTheme._();
 
   /// Builds a harmonious 3-stop gradient from either a wallpaper-extracted
   /// seed color or a built-in [AppAccentSeed].
@@ -200,11 +200,11 @@ class LuminaTheme {
 
     const sharedTransitions = PageTransitionsTheme(
       builders: {
-        TargetPlatform.android: LuminaSharedAxisTransitionsBuilder(),
-        TargetPlatform.iOS: LuminaSharedAxisTransitionsBuilder(),
-        TargetPlatform.macOS: LuminaSharedAxisTransitionsBuilder(),
-        TargetPlatform.windows: LuminaSharedAxisTransitionsBuilder(),
-        TargetPlatform.linux: LuminaSharedAxisTransitionsBuilder(),
+        TargetPlatform.android: FolilumeSharedAxisTransitionsBuilder(),
+        TargetPlatform.iOS: FolilumeSharedAxisTransitionsBuilder(),
+        TargetPlatform.macOS: FolilumeSharedAxisTransitionsBuilder(),
+        TargetPlatform.windows: FolilumeSharedAxisTransitionsBuilder(),
+        TargetPlatform.linux: FolilumeSharedAxisTransitionsBuilder(),
       },
     );
 
@@ -302,25 +302,25 @@ class LuminaTheme {
         style: FilledButton.styleFrom(
           shape: const StadiumBorder(),
           elevation: 0,
-          animationDuration: LuminaMotion.microDuration,
+          animationDuration: FolilumeMotion.microDuration,
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           shape: const StadiumBorder(),
           side: BorderSide(color: subtleBorder),
-          animationDuration: LuminaMotion.microDuration,
+          animationDuration: FolilumeMotion.microDuration,
         ),
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
           shape: const StadiumBorder(),
-          animationDuration: LuminaMotion.microDuration,
+          animationDuration: FolilumeMotion.microDuration,
         ),
       ),
       iconButtonTheme: IconButtonThemeData(
         style: IconButton.styleFrom(
-          animationDuration: LuminaMotion.microDuration,
+          animationDuration: FolilumeMotion.microDuration,
         ),
       ),
       segmentedButtonTheme: SegmentedButtonThemeData(

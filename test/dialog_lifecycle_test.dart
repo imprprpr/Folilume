@@ -69,7 +69,7 @@ Future<void> open(WidgetTester t, MemoryStore store, Widget home) async {
   await t.pumpWidget(
     ProviderScope(
       overrides: [libraryStoreProvider.overrideWithValue(store)],
-      child: home is LuminaReadApp
+      child: home is FolilumeApp
           ? home
           : MaterialApp(home: Scaffold(body: home)),
     ),
@@ -174,7 +174,7 @@ void main() {
     expect(find.text('changed'), findsOneWidget);
   });
   testWidgets('shelf new collection', (t) async {
-    await open(t, MemoryStore(), const LuminaReadApp());
+    await open(t, MemoryStore(), const FolilumeApp());
     await tap(t, find.widgetWithText(ActionChip, '新建'));
     await t.enterText(find.byType(TextField).last, 'My folder');
     await closeWithKeyboard(t, action: '创建');

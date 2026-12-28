@@ -90,7 +90,7 @@ class _ReaderRouterState extends ConsumerState<ReaderRouter> {
 
     if (book == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Lumina Read')),
+        appBar: AppBar(title: const Text('Folilume')),
         body: const Center(child: Text('未找到该书籍文件')),
       );
     }

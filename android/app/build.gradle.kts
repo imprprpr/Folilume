@@ -91,7 +91,7 @@ tasks.matching { it.name == "assembleRelease" }.configureEach {
             rawReleaseApk.get().asFile,
         ).firstOrNull { it.exists() }
         if (sourceApk != null) {
-            val versionedApk = outDir.resolve("LuminaRead-v${versionName}+${versionCode}${suffixTag}.apk")
+            val versionedApk = outDir.resolve("Folilume-v${versionName}+${versionCode}${suffixTag}.apk")
             sourceApk.copyTo(versionedApk, overwrite = true)
             println("Versioned release APK created: ${versionedApk.absolutePath}")
         }

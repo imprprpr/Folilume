@@ -12,7 +12,7 @@ import '../../core/manga/manga_follow.dart';
 import '../../core/models/book.dart';
 import '../../core/models/book_source.dart';
 import '../../core/models/manga.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/offline/offline_download.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/platform/media_save_service.dart';
@@ -936,7 +936,7 @@ class _OnlineMangaReaderScreenState
           _pageController.animateToPage(
             currentSlot + 1,
             duration: const Duration(milliseconds: 240),
-            curve: LuminaMotion.emphasizedDecelerate,
+            curve: FolilumeMotion.emphasizedDecelerate,
           );
         } else {
           _jumpToPage(
@@ -987,7 +987,7 @@ class _OnlineMangaReaderScreenState
           _pageController.animateToPage(
             currentSlot - 1,
             duration: const Duration(milliseconds: 240),
-            curve: LuminaMotion.emphasizedDecelerate,
+            curve: FolilumeMotion.emphasizedDecelerate,
           );
         } else {
           _jumpToPage(_pageIndex - (isDouble ? 2 : 1), isDouble: isDouble);
@@ -1349,20 +1349,20 @@ class _OnlineMangaReaderScreenState
                 ),
               ),
               const SizedBox(height: 8),
-              LuminaSegmentedControl<ComicLayoutMode>(
+              FolilumeSegmentedControl<ComicLayoutMode>(
                 height: 40,
                 options: const [
-                  LuminaSegmentOption(
+                  FolilumeSegmentOption(
                     value: ComicLayoutMode.single,
                     icon: Icons.crop_portrait_rounded,
                     label: '单页',
                   ),
-                  LuminaSegmentOption(
+                  FolilumeSegmentOption(
                     value: ComicLayoutMode.doublePage,
                     icon: Icons.menu_book_rounded,
                     label: '双页',
                   ),
-                  LuminaSegmentOption(
+                  FolilumeSegmentOption(
                     value: ComicLayoutMode.webtoonStrip,
                     icon: Icons.view_day_outlined,
                     label: '条漫',
@@ -1503,12 +1503,12 @@ class _OnlineMangaReaderScreenState
                     child: Center(
                       child: AnimatedOpacity(
                         opacity: _chapterToast != null ? 1.0 : 0.0,
-                        duration: LuminaMotion.shortDuration,
-                        curve: LuminaMotion.emphasizedDecelerate,
+                        duration: FolilumeMotion.shortDuration,
+                        curve: FolilumeMotion.emphasizedDecelerate,
                         child: AnimatedScale(
                           scale: _chapterToast != null ? 1.0 : 0.92,
-                          duration: LuminaMotion.shortDuration,
-                          curve: LuminaMotion.emphasizedDecelerate,
+                          duration: FolilumeMotion.shortDuration,
+                          curve: FolilumeMotion.emphasizedDecelerate,
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 16,

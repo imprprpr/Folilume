@@ -150,7 +150,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [libraryStoreProvider.overrideWithValue(_EmptyStore())],
-        child: const LuminaReadApp(),
+        child: const FolilumeApp(),
       ),
     );
     await tester.pumpAndSettle();

@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:lumina_read/core/sources/source_pack_pipeline.dart';
 import 'package:path/path.dart' as p;
 
-/// Lumina Read v1.7.0+15 M5 rule adaptation & source-pack CLI.
+/// Folilume v1.7.0+15 M5 rule adaptation & source-pack CLI.
 ///
 /// Usage:
 ///   `dart run tool/source_pack.dart --input <file> --output <dir> [--dry-run] [--mode share|private] [--license <spdx>] [--help]`
@@ -168,7 +168,7 @@ Future<void> main(List<String> args) async {
 
 void _printUsage(IOSink sink) {
   sink.writeln('''
-Lumina Read 书源包规则适配工具 (v$sourcePackToolVersion)
+Folilume 书源包规则适配工具 (v$sourcePackToolVersion)
 
 用法:
   dart run tool/source_pack.dart --input <文件> --output <独立目录> [选项]

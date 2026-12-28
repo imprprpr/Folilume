@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumina_read/core/models/book.dart';
 import 'package:lumina_read/core/models/book_source.dart';
-import 'package:lumina_read/core/motion/lumina_motion.dart';
+import 'package:lumina_read/core/motion/folilume_motion.dart';
 import 'package:lumina_read/core/parsers/book_content.dart';
 import 'package:lumina_read/core/parsers/comic_parser.dart';
 import 'package:lumina_read/core/parsers/document_parsers.dart';
@@ -313,10 +313,11 @@ void main() {
   );
 
   testWidgets(
-    'LuminaReadApp renders bookshelf and discover navigation cleanly',
+    'FolilumeApp renders bookshelf and discover navigation cleanly',
     (tester) async {
-      await tester.pumpWidget(const ProviderScope(child: LuminaReadApp()));
+      await tester.pumpWidget(const ProviderScope(child: FolilumeApp()));
       await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.widget<MaterialApp>(find.byType(MaterialApp)).title, 'Folilume');
       expect(find.text('导入书籍'), findsOneWidget);
       expect(find.text('发现'), findsOneWidget);
       expect(PageTurnMode.values.length, 3);
@@ -496,7 +497,7 @@ void main() {
   );
 
   testWidgets(
-    'LuminaSegmentedControl never wraps or overflows on narrow 320px phone',
+    'FolilumeSegmentedControl never wraps or overflows on narrow 320px phone',
     (tester) async {
       PageTurnMode mode = PageTurnMode.curl;
       await tester.pumpWidget(
@@ -505,19 +506,19 @@ void main() {
             body: Center(
               child: SizedBox(
                 width: 300,
-                child: LuminaSegmentedControl<PageTurnMode>(
+                child: FolilumeSegmentedControl<PageTurnMode>(
                   options: const [
-                    LuminaSegmentOption(
+                    FolilumeSegmentOption(
                       value: PageTurnMode.curl,
                       icon: Icons.auto_stories_outlined,
                       label: '仿真翻页',
                     ),
-                    LuminaSegmentOption(
+                    FolilumeSegmentOption(
                       value: PageTurnMode.slide,
                       icon: Icons.swipe_left_outlined,
                       label: '平滑翻页',
                     ),
-                    LuminaSegmentOption(
+                    FolilumeSegmentOption(
                       value: PageTurnMode.scroll,
                       icon: Icons.swap_vert_rounded,
                       label: '直屏滚动',
@@ -633,7 +634,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [libraryStoreProvider.overrideWithValue(store)],
-          child: const LuminaReadApp(),
+          child: const FolilumeApp(),
         ),
       );
       await tester.pumpAndSettle();

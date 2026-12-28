@@ -1,4 +1,4 @@
-# Lumina Read 网页漫画书源引擎
+# Folilume 网页漫画书源引擎
 
 ## 概览
 

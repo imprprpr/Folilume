@@ -66,7 +66,7 @@ class MediaSaveService {
     final safeExt = ext.isEmpty ? 'jpg' : ext;
     var base = raw.trim();
     if (base.isEmpty) {
-      base = 'lumina_${DateTime.now().millisecondsSinceEpoch}';
+      base = 'folilume_${DateTime.now().millisecondsSinceEpoch}';
     }
     // Strip existing image extension if already present.
     base = base.replaceFirst(
@@ -82,7 +82,7 @@ class MediaSaveService {
         .replaceAll(RegExp(r'_+'), '_')
         .replaceAll(RegExp(r'^_+|_+$'), '');
     if (base.isEmpty) {
-      base = 'lumina_image';
+      base = 'folilume_image';
     }
     if (base.length > 72) {
       base = base.substring(0, 72);
@@ -114,13 +114,13 @@ class MediaSaveService {
     }
   }
 
-  /// Saves raw image bytes to Android MediaStore (`Pictures/Lumina Read/...`)
+  /// Saves raw image bytes to Android MediaStore (`Pictures/Folilume/...`)
   /// or prompts a save location on desktop (or writes to [overrideDirectory]
   /// in batch/test mode).
   Future<MediaSaveResult> saveImageBytes({
     required Uint8List bytes,
     required String suggestedName,
-    String subFolder = 'Lumina Read',
+    String subFolder = 'Folilume',
     Directory? overrideDirectory,
   }) async {
     if (bytes.isEmpty) {
@@ -236,7 +236,7 @@ class MediaSaveService {
   Future<MediaSaveResult> downloadAndSaveOnlineImage({
     required ResolvedImageRequest request,
     required String suggestedName,
-    String subFolder = 'Lumina Read',
+    String subFolder = 'Folilume',
     Directory? overrideDirectory,
   }) async {
     final uri = Uri.tryParse(request.url);
@@ -369,7 +369,7 @@ class MediaSaveService {
           final res = await saveImageBytes(
             bytes: bytes,
             suggestedName: '${safeFolder}_p$pageNum',
-            subFolder: 'Lumina Read/$safeFolder',
+            subFolder: 'Folilume/$safeFolder',
             overrideDirectory: desktopTargetDir,
           );
           if (res.saved) {
@@ -389,7 +389,7 @@ class MediaSaveService {
       failedCount: failed,
       cancelled: false,
       targetDirectory:
-          desktopTargetDir?.path ?? 'Pictures/Lumina Read/$safeFolder',
+          desktopTargetDir?.path ?? 'Pictures/Folilume/$safeFolder',
       message: failed == 0 ? '已保存全部 $saved 页图片' : '已保存 $saved 页，失败 $failed 页',
     );
   }

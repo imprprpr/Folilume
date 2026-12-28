@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../core/models/book.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/theme/paper_theme.dart';
 import '../library/library_providers.dart';
@@ -197,11 +197,11 @@ class _PdfReaderScreenState extends ConsumerState<PdfReaderScreen> {
                 top: false,
                 child: AnimatedScale(
                   scale: _showChrome ? 0.8 : 1.0,
-                  duration: LuminaMotion.shortDuration,
-                  curve: LuminaMotion.emphasizedDecelerate,
+                  duration: FolilumeMotion.shortDuration,
+                  curve: FolilumeMotion.emphasizedDecelerate,
                   child: AnimatedOpacity(
                     opacity: _showChrome ? 0.0 : 1.0,
-                    duration: LuminaMotion.microDuration,
+                    duration: FolilumeMotion.microDuration,
                     child: IgnorePointer(
                       ignoring: _showChrome,
                       child: FilledButton.tonalIcon(

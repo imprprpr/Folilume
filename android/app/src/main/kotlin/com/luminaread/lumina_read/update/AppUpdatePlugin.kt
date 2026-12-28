@@ -13,7 +13,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 /**
- * Native Android bridge for Lumina Read's GitHub Release in-app updater.
+ * Native Android bridge for Folilume's GitHub Release in-app updater.
  *
  * Channel: `lumina_read/app_update`
  * - `getAppInfo`: returns actual installed `versionName`, `versionCode`,

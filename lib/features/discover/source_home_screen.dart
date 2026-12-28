@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/request_scheduler.dart';
 import '../../core/theme/app_theme.dart';
@@ -262,7 +262,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
                 _searchFocus.unfocus();
                 _load(_searchController.text);
               },
-              decoration: LuminaTheme.searchPillDecoration(
+              decoration: FolilumeTheme.searchPillDecoration(
                 context,
                 hintText: '在 ${widget.source.name} 中搜索…',
                 prefixIcon: Icon(
@@ -300,9 +300,9 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
           ),
           Expanded(
             child: AnimatedSwitcher(
-              duration: LuminaMotion.shortDuration,
-              switchInCurve: LuminaMotion.emphasizedDecelerate,
-              switchOutCurve: LuminaMotion.emphasizedAccelerate,
+              duration: FolilumeMotion.shortDuration,
+              switchInCurve: FolilumeMotion.emphasizedDecelerate,
+              switchOutCurve: FolilumeMotion.emphasizedAccelerate,
               child: _buildBody(scheme, resolveCover),
             ),
           ),
@@ -319,9 +319,9 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
         children: [
           Expanded(
             child: AnimatedSwitcher(
-              duration: LuminaMotion.shortDuration,
-              switchInCurve: LuminaMotion.emphasizedDecelerate,
-              switchOutCurve: LuminaMotion.emphasizedAccelerate,
+              duration: FolilumeMotion.shortDuration,
+              switchInCurve: FolilumeMotion.emphasizedDecelerate,
+              switchOutCurve: FolilumeMotion.emphasizedAccelerate,
               child: Align(
                 key: ValueKey(label),
                 alignment: Alignment.centerLeft,

@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'core/motion/lumina_motion.dart';
+import 'core/motion/folilume_motion.dart';
 import 'core/storage/media_cache_budget.dart';
 import 'core/theme/app_theme.dart';
 import 'features/settings/settings_provider.dart';
@@ -18,11 +18,11 @@ void main() {
   imageCache.maximumSizeBytes = MediaCacheBudget.instance.maxDecodedBitmapBytes;
   MediaCacheBudget.instance.applyImageCacheBudget();
   unawaited(MediaCacheBudget.instance.cleanupOrphanedComicTempDirs());
-  runApp(const ProviderScope(child: LuminaReadApp()));
+  runApp(const ProviderScope(child: FolilumeApp()));
 }
 
-class LuminaReadApp extends ConsumerWidget {
-  const LuminaReadApp({super.key});
+class FolilumeApp extends ConsumerWidget {
+  const FolilumeApp({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -45,18 +45,18 @@ class LuminaReadApp extends ConsumerWidget {
         : null;
 
     return MaterialApp(
-      title: 'Lumina Read',
+      title: 'Folilume',
       debugShowCheckedModeBanner: false,
       themeMode: darkMode ? ThemeMode.dark : ThemeMode.light,
       themeAnimationDuration: const Duration(milliseconds: 320),
-      themeAnimationCurve: LuminaMotion.emphasizedDecelerate,
-      theme: LuminaTheme.build(
+      themeAnimationCurve: FolilumeMotion.emphasizedDecelerate,
+      theme: FolilumeTheme.build(
         brightness: Brightness.light,
         accentSeed: seed,
         customSeedColor: customSeedColor,
         hasWallpaper: hasWallpaper,
       ),
-      darkTheme: LuminaTheme.build(
+      darkTheme: FolilumeTheme.build(
         brightness: Brightness.dark,
         accentSeed: seed,
         customSeedColor: customSeedColor,

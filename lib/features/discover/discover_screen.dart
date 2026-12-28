@@ -2,7 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/theme/app_theme.dart';
 import '../library/library_providers.dart';
@@ -162,7 +162,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
       ),
     );
     final accent = AppAccentSeed.fromId(accentSeedId);
-    final gradientColors = LuminaTheme.gradientColorsFor(
+    final gradientColors = FolilumeTheme.gradientColorsFor(
       accent,
       customAccentColorValue != null ? Color(customAccentColorValue) : null,
     );
@@ -240,7 +240,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                   onTapOutside: (_) => _searchFocus.unfocus(),
                   onChanged: (_) => setState(() {}),
                   onSubmitted: (_) => _triggerSearch(),
-                  decoration: LuminaTheme.searchPillDecoration(
+                  decoration: FolilumeTheme.searchPillDecoration(
                     context,
                     hintText: enabledSources.isEmpty
                         ? '请先在书源管理中添加或导入书源…'
@@ -292,15 +292,15 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
               if (enabledSources.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 // Mode switch: Global Concurrent Search vs Single Source Browse
-                LuminaSegmentedControl<bool>(
+                FolilumeSegmentedControl<bool>(
                   height: 38,
                   options: const [
-                    LuminaSegmentOption(
+                    FolilumeSegmentOption(
                       value: true,
                       icon: Icons.bolt_rounded,
                       label: '全局并发搜书',
                     ),
-                    LuminaSegmentOption(
+                    FolilumeSegmentOption(
                       value: false,
                       icon: Icons.storefront_outlined,
                       label: '单源浏览',
@@ -383,7 +383,7 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
                   ),
                   if (activeSource != null) ...[
                     const SizedBox(height: 10),
-                    LuminaSpringPressable(
+                    FolilumeSpringPressable(
                       pressedScale: 0.982,
                       hoverScale: 1.008,
                       borderRadius: BorderRadius.circular(20),
@@ -473,9 +473,9 @@ class _DiscoverScreenState extends ConsumerState<DiscoverScreen> {
         // Main Results / Empty Area with silky state crossfade
         Expanded(
           child: AnimatedSwitcher(
-            duration: LuminaMotion.shortDuration,
-            switchInCurve: LuminaMotion.emphasizedDecelerate,
-            switchOutCurve: LuminaMotion.emphasizedAccelerate,
+            duration: FolilumeMotion.shortDuration,
+            switchInCurve: FolilumeMotion.emphasizedDecelerate,
+            switchOutCurve: FolilumeMotion.emphasizedAccelerate,
             child: enabledSources.isEmpty
                 ? Center(
                     key: const ValueKey('no_sources'),

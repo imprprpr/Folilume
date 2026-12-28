@@ -96,7 +96,7 @@ class SourcePipelineHealthReport {
   /// pipeline as the UI summary and stage outputs (M4-B).
   String toSanitizedLog() {
     final buf = StringBuffer()
-      ..writeln('=== Lumina Read 书源全链路分阶段诊断报告（已脱敏）===')
+      ..writeln('=== Folilume 书源全链路分阶段诊断报告（已脱敏）===')
       ..writeln('书源名称：$sourceName ($sourceTypeLabel)')
       ..writeln('脱敏地址：$sanitizedBaseUrl')
       ..writeln('平台能力：$platformSummary')
@@ -209,7 +209,7 @@ class SourceDiagnosticReport {
   /// of Cookie, password, Authorization, search queries, and secret URL params.
   String toSanitizedLog() {
     final buf = StringBuffer()
-      ..writeln('=== Lumina Read 书源连通性诊断报告（已脱敏）===')
+      ..writeln('=== Folilume 书源连通性诊断报告（已脱敏）===')
       ..writeln('书源名称：$sourceName ($sourceTypeLabel)')
       ..writeln('脱敏地址：$sanitizedBaseUrl')
       ..writeln('平台能力：$platformSummary')

@@ -290,7 +290,7 @@ enum UpdateInstallOutcome {
   unsupported,
 }
 
-/// Checks GitHub Releases for newer versions of Lumina Read, matches the best
+/// Checks GitHub Releases for newer versions of Folilume, matches the best
 /// binary asset for the current OS & CPU ABI, streams downloads with SHA-256
 /// verification, and invokes the native platform installer.
 class AppUpdateService {
@@ -305,9 +305,9 @@ class AppUpdateService {
        _apiBaseUrl = apiBaseUrl ?? 'https://api.github.com';
 
   static const String defaultRepoOwner = 'imprprpr';
-  static const String defaultRepoName = 'Lumina-Read';
-  static const String fallbackVersionName = '1.7.1';
-  static const int fallbackBuildNumber = 16;
+  static const String defaultRepoName = 'Folilume';
+  static const String fallbackVersionName = '1.7.2';
+  static const int fallbackBuildNumber = 17;
   static const String releasesPageUrl =
       'https://github.com/$defaultRepoOwner/$defaultRepoName/releases';
   static const MethodChannel _channel = MethodChannel('lumina_read/app_update');
@@ -388,7 +388,7 @@ class AppUpdateService {
             ..headers.addAll({
               'Accept': 'application/vnd.github+json',
               'X-GitHub-Api-Version': '2022-11-28',
-              'User-Agent': 'LuminaRead/${current.versionName}',
+              'User-Agent': 'Folilume/${current.versionName}',
             });
 
       final timeout =
@@ -538,7 +538,7 @@ class AppUpdateService {
     final matchedAsset = selectBestAsset(assets, current);
 
     // Prefer build number from tag if present, else infer `+N` from matched APK filename
-    // (e.g. `LuminaRead-v1.4.3+10.apk`) so same-semver builds still compare cleanly.
+    // (e.g. `Folilume-v1.7.2+17.apk`) so same-semver builds still compare cleanly.
     var parsedVersion = AppVersion.tryParse(tag) ?? AppVersion.tryParse(name);
     if (parsedVersion == null) return null;
     if (parsedVersion.buildNumber == null && matchedAsset != null) {
@@ -686,7 +686,7 @@ class AppUpdateService {
       }
     }
 
-    // Fat/universal APK (e.g. `LuminaRead-v1.4.3+10.apk`) works on every device.
+    // Fat/universal APK (e.g. `Folilume-v1.7.2+17.apk`) works on every device.
     if (detectedAbi == null) {
       return lower.contains('universal') ? 92 : 90;
     }
@@ -765,7 +765,7 @@ class AppUpdateService {
         'GET',
         Uri.parse(checksumAsset.downloadUrl),
         abortTrigger: token.onCancelled,
-      )..headers['User-Agent'] = 'LuminaRead/${current.versionName}';
+      )..headers['User-Agent'] = 'Folilume/${current.versionName}';
       final streamed = await _client
           .send(req)
           .timeout(const Duration(seconds: 8));
@@ -850,7 +850,7 @@ class AppUpdateService {
         'GET',
         Uri.parse(asset.downloadUrl),
         abortTrigger: stopped.future,
-      )..headers['User-Agent'] = 'LuminaRead/$fallbackVersionName';
+      )..headers['User-Agent'] = 'Folilume/$fallbackVersionName';
       final streamed = await guarded(
         _client.send(request).timeout(const Duration(seconds: 30)),
       );

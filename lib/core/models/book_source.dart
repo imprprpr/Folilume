@@ -53,7 +53,7 @@ class BookSource {
 
   static const defaultParentGroup = '默认父书源';
   static const defaultUserAgent =
-      'LuminaRead/1.0 (Flutter; Windows/macOS/Android) AppleWebKit/537.36';
+      'Folilume/1.0 (Flutter; Windows/macOS/Android) AppleWebKit/537.36';
 
   final String id;
   final String name;

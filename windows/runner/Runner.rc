@@ -89,12 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
+            // path_provider_windows uses CompanyName and ProductName to locate existing libraries.
             VALUE "CompanyName", "com.luminaread" "\0"
-            VALUE "FileDescription", "lumina_read" "\0"
+            VALUE "FileDescription", "Folilume" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "lumina_read" "\0"
+            VALUE "InternalName", "Folilume" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 com.luminaread. All rights reserved." "\0"
-            VALUE "OriginalFilename", "lumina_read.exe" "\0"
+            VALUE "OriginalFilename", "Folilume.exe" "\0"
             VALUE "ProductName", "lumina_read" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END

@@ -4,7 +4,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/parsers/media_format_utils.dart';
 import '../settings/settings_provider.dart';
 
@@ -28,8 +28,8 @@ class WallpaperBackdropLayer extends ConsumerWidget {
     final isAnim = MediaFormatUtils.isLikelyAnimatedPath(path);
     Widget switchedWallpaper = AnimatedSwitcher(
       duration: const Duration(milliseconds: 380),
-      switchInCurve: LuminaMotion.emphasizedDecelerate,
-      switchOutCurve: LuminaMotion.emphasizedAccelerate,
+      switchInCurve: FolilumeMotion.emphasizedDecelerate,
+      switchOutCurve: FolilumeMotion.emphasizedAccelerate,
       child: SizedBox.expand(
         key: ValueKey<String>('wp_$path'),
         child: Image.file(

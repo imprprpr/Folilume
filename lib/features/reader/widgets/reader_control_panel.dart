@@ -2,7 +2,7 @@ import 'dart:ui';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import '../../../core/models/book.dart';
-import '../../../core/motion/lumina_motion.dart';
+import '../../../core/motion/folilume_motion.dart';
 import '../../../core/platform/brightness_service.dart';
 import '../../../core/theme/paper_theme.dart';
 import '../../settings/settings_provider.dart';
@@ -162,15 +162,15 @@ class ReaderControlPanel extends ConsumerWidget {
                         child: Row(
                           children: [
                             for (final preset in PaperPreset.presets) ...[
-                              LuminaSpringPressable(
+                              FolilumeSpringPressable(
                                 borderRadius: BorderRadius.circular(999),
                                 pressedScale: 0.93,
                                 hoverScale: 1.03,
                                 enableHaptics: true,
                                 onTap: () => notifier.setPaperPreset(preset.id),
                                 child: AnimatedContainer(
-                                  duration: LuminaMotion.shortDuration,
-                                  curve: LuminaMotion.emphasizedDecelerate,
+                                  duration: FolilumeMotion.shortDuration,
+                                  curve: FolilumeMotion.emphasizedDecelerate,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 14,
                                     vertical: 8,
@@ -262,19 +262,19 @@ class ReaderControlPanel extends ConsumerWidget {
                               ?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                         const SizedBox(height: 8),
-                        LuminaSegmentedControl<PageTurnMode>(
+                        FolilumeSegmentedControl<PageTurnMode>(
                           options: const [
-                            LuminaSegmentOption(
+                            FolilumeSegmentOption(
                               value: PageTurnMode.curl,
                               icon: Icons.auto_stories_outlined,
                               label: '仿真翻页',
                             ),
-                            LuminaSegmentOption(
+                            FolilumeSegmentOption(
                               value: PageTurnMode.slide,
                               icon: Icons.swipe_left_outlined,
                               label: '平滑翻页',
                             ),
-                            LuminaSegmentOption(
+                            FolilumeSegmentOption(
                               value: PageTurnMode.scroll,
                               icon: Icons.swap_vert_rounded,
                               label: '直屏滚动',
@@ -339,18 +339,18 @@ class ReaderControlPanel extends ConsumerWidget {
                                 const SizedBox(width: 8),
                                 SizedBox(
                                   width: 210,
-                                  child: LuminaSegmentedControl<double>(
+                                  child: FolilumeSegmentedControl<double>(
                                     height: 38,
                                     options: const [
-                                      LuminaSegmentOption(
+                                      FolilumeSegmentOption(
                                         value: 1.55,
                                         label: '紧凑',
                                       ),
-                                      LuminaSegmentOption(
+                                      FolilumeSegmentOption(
                                         value: 1.85,
                                         label: '舒适',
                                       ),
-                                      LuminaSegmentOption(
+                                      FolilumeSegmentOption(
                                         value: 2.15,
                                         label: '宽松',
                                       ),

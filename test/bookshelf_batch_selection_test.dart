@@ -122,7 +122,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [libraryStoreProvider.overrideWithValue(store)],
-            child: const LuminaReadApp(),
+            child: const FolilumeApp(),
           ),
         );
         await tester.pumpAndSettle();
@@ -167,7 +167,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [libraryStoreProvider.overrideWithValue(store)],
-            child: const LuminaReadApp(),
+            child: const FolilumeApp(),
           ),
         );
         await tester.pumpAndSettle();
@@ -221,7 +221,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [libraryStoreProvider.overrideWithValue(store)],
-            child: const LuminaReadApp(),
+            child: const FolilumeApp(),
           ),
         );
         await tester.pumpAndSettle();
@@ -367,7 +367,7 @@ void main() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [libraryStoreProvider.overrideWithValue(store)],
-            child: const LuminaReadApp(),
+            child: const FolilumeApp(),
           ),
         );
         await tester.pumpAndSettle();

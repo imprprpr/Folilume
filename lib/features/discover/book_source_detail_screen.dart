@@ -7,7 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book_source.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/sources/request_scheduler.dart';
 import '../../core/sources/source_diagnostics.dart';
 import '../../core/sources/user_agent_resolver.dart';
@@ -680,15 +680,15 @@ class _BookSourceDetailScreenState
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 36),
             children: [
               // Prominent Material 3 Expressive Master Switch Pill Card
-              LuminaSpringPressable(
+              FolilumeSpringPressable(
                 borderRadius: BorderRadius.circular(28),
                 pressedScale: 0.98,
                 hoverScale: 1.006,
                 enableHaptics: true,
                 onTap: () => notifier.toggleEnabled(source.id, !source.enabled),
                 child: AnimatedContainer(
-                  duration: LuminaMotion.shortDuration,
-                  curve: LuminaMotion.emphasizedDecelerate,
+                  duration: FolilumeMotion.shortDuration,
+                  curve: FolilumeMotion.emphasizedDecelerate,
                   decoration: BoxDecoration(
                     color: source.enabled
                         ? scheme.primaryContainer

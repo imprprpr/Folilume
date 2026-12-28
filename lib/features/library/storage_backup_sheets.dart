@@ -164,7 +164,7 @@ class _StorageAndBackupCardState extends ConsumerState<StorageAndBackupCard> {
       final kind = legacyV1Compatible ? 'v1' : 'v2';
       final outPath = p.join(
         backupsDir.path,
-        'LuminaRead_backup_${kind}_$ts.lrbak',
+        'Folilume_backup_${kind}_$ts.lrbak',
       );
 
       final res = await ref

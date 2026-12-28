@@ -59,7 +59,7 @@ class SourceImportExport {
       if (item is! Map) continue;
       final map = Map<String, dynamic>.from(item);
 
-      // 1. Native Lumina Read BookSource JSON
+      // 1. Native Folilume BookSource JSON
       if (map.containsKey('baseUrl') && map.containsKey('type')) {
         final src = BookSource.fromJson(map);
         if (src.baseUrl.trim().isEmpty) continue;
@@ -320,14 +320,14 @@ class SourceImportExport {
     return fields;
   }
 
-  /// Exports Lumina Read sources as compact Base64 + Zlib text (easy to copy/share).
+  /// Exports Folilume sources as compact Base64 + Zlib text (easy to copy/share).
   static String encodeToCompactPackage(List<BookSource> sources) {
     final jsonStr = jsonEncode(sources.map(shareFields).toList());
     final compressed = zlib.encode(utf8.encode(jsonStr));
     return base64Encode(compressed);
   }
 
-  /// Exports Lumina Read sources as human-readable formatted JSON.
+  /// Exports Folilume sources as human-readable formatted JSON.
   static String encodeToPrettyJson(List<BookSource> sources) {
     return const JsonEncoder.withIndent('  ')
         .convert(sources.map(shareFields).toList());

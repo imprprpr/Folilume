@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/scoped_network_image.dart';
 
@@ -29,7 +29,7 @@ class RemoteBookGridTile extends StatelessWidget {
     final badge = entry.isOnlineManga
         ? '在线漫画'
         : entry.formatExtension.toUpperCase();
-    return LuminaSpringPressable(
+    return FolilumeSpringPressable(
       borderRadius: BorderRadius.circular(16),
       pressedScale: 0.955,
       hoverScale: 1.022,
@@ -73,8 +73,8 @@ class RemoteBookGridTile extends StatelessWidget {
                                 ),
                                 AnimatedOpacity(
                                   opacity: frame == null ? 0.0 : 1.0,
-                                  duration: LuminaMotion.shortDuration,
-                                  curve: LuminaMotion.emphasizedDecelerate,
+                                  duration: FolilumeMotion.shortDuration,
+                                  curve: FolilumeMotion.emphasizedDecelerate,
                                   child: child,
                                 ),
                               ],
@@ -208,8 +208,8 @@ class RemoteBookCard extends StatelessWidget {
                                   ),
                                   AnimatedOpacity(
                                     opacity: frame == null ? 0.0 : 1.0,
-                                    duration: LuminaMotion.shortDuration,
-                                    curve: LuminaMotion.emphasizedDecelerate,
+                                    duration: FolilumeMotion.shortDuration,
+                                    curve: FolilumeMotion.emphasizedDecelerate,
                                     child: child,
                                   ),
                                 ],

@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/parsers/comic_parser.dart';
 import '../../core/platform/brightness_service.dart';
 import '../../core/platform/media_save_service.dart';
@@ -250,7 +250,7 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen>
       _pageController.animateToPage(
         nextSlot,
         duration: const Duration(milliseconds: 240),
-        curve: LuminaMotion.emphasizedDecelerate,
+        curve: FolilumeMotion.emphasizedDecelerate,
       );
     } else {
       _jumpToPage(isDouble ? nextSlot * 2 : nextSlot, isDouble: isDouble);
@@ -301,20 +301,20 @@ class _ComicReaderScreenState extends ConsumerState<ComicReaderScreen>
                 ),
               ),
               const SizedBox(height: 8),
-              LuminaSegmentedControl<ComicLayoutMode>(
+              FolilumeSegmentedControl<ComicLayoutMode>(
                 height: 40,
                 options: const [
-                  LuminaSegmentOption(
+                  FolilumeSegmentOption(
                     value: ComicLayoutMode.single,
                     icon: Icons.crop_portrait_rounded,
                     label: '单页',
                   ),
-                  LuminaSegmentOption(
+                  FolilumeSegmentOption(
                     value: ComicLayoutMode.doublePage,
                     icon: Icons.menu_book_rounded,
                     label: '双页',
                   ),
-                  LuminaSegmentOption(
+                  FolilumeSegmentOption(
                     value: ComicLayoutMode.webtoonStrip,
                     icon: Icons.view_day_outlined,
                     label: '条漫',

@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
 import '../../core/models/book_source.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/parsers/media_format_utils.dart';
 import '../../core/sources/user_agent_resolver.dart';
 import '../../core/theme/app_theme.dart';
@@ -241,7 +241,7 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                     const SizedBox(height: 12),
 
                     // Interactive Wallpaper Preview Banner
-                    LuminaSpringPressable(
+                    FolilumeSpringPressable(
                       borderRadius: BorderRadius.circular(18),
                       pressedScale: 0.985,
                       hoverScale: 1.006,
@@ -419,7 +419,7 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                                 final color = Color(argb);
                                 final isSelected =
                                     settings.customAccentColorValue == argb;
-                                return LuminaSpringPressable(
+                                return FolilumeSpringPressable(
                                   borderRadius: BorderRadius.circular(999),
                                   pressedScale: 0.90,
                                   hoverScale: 1.08,
@@ -427,7 +427,7 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                                   onTap: () =>
                                       notifier.setCustomAccentColor(argb),
                                   child: AnimatedContainer(
-                                    duration: LuminaMotion.shortDuration,
+                                    duration: FolilumeMotion.shortDuration,
                                     width: 40,
                                     height: 40,
                                     decoration: BoxDecoration(
@@ -553,19 +553,19 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
                     const SizedBox(height: 10),
-                    LuminaSegmentedControl<PageTurnMode>(
+                    FolilumeSegmentedControl<PageTurnMode>(
                       options: const [
-                        LuminaSegmentOption(
+                        FolilumeSegmentOption(
                           value: PageTurnMode.curl,
                           icon: Icons.auto_stories_outlined,
                           label: '仿真翻页',
                         ),
-                        LuminaSegmentOption(
+                        FolilumeSegmentOption(
                           value: PageTurnMode.slide,
                           icon: Icons.swipe_left_outlined,
                           label: '平滑翻页',
                         ),
-                        LuminaSegmentOption(
+                        FolilumeSegmentOption(
                           value: PageTurnMode.scroll,
                           icon: Icons.swap_vert_rounded,
                           label: '直屏滚动',
@@ -625,15 +625,15 @@ class _AppearanceTabState extends ConsumerState<AppearanceTab> {
                       runSpacing: 8,
                       children: [
                         for (final preset in PaperPreset.presets)
-                          LuminaSpringPressable(
+                          FolilumeSpringPressable(
                             borderRadius: BorderRadius.circular(999),
                             pressedScale: 0.94,
                             hoverScale: 1.03,
                             enableHaptics: true,
                             onTap: () => notifier.setPaperPreset(preset.id),
                             child: AnimatedContainer(
-                              duration: LuminaMotion.shortDuration,
-                              curve: LuminaMotion.emphasizedDecelerate,
+                              duration: FolilumeMotion.shortDuration,
+                              curve: FolilumeMotion.emphasizedDecelerate,
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 13,
                                 vertical: 7,

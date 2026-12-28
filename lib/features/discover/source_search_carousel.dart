@@ -3,7 +3,7 @@ import 'dart:ui' show PointerDeviceKind;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book_source.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/source_cookie_store.dart';
 import 'discover_providers.dart';
@@ -60,7 +60,7 @@ class _SourceSearchCarouselSectionState
     _scrollController.animateTo(
       target,
       duration: const Duration(milliseconds: 300),
-      curve: LuminaMotion.emphasizedDecelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
     );
   }
 

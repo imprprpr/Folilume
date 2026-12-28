@@ -125,7 +125,7 @@ class _GlobalSearchPresetSheetState
             TextField(
               controller: _filterCtrl,
               onChanged: (_) => setState(() {}),
-              decoration: LuminaTheme.searchPillDecoration(
+              decoration: FolilumeTheme.searchPillDecoration(
                 context,
                 hintText: '筛选书源或父书源名称…',
                 prefixIcon: const Icon(Icons.search_rounded, size: 19),

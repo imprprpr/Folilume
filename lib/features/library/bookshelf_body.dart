@@ -4,7 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/widgets/input_dialog.dart';
 import '../../core/models/book.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/paper_theme.dart';
 import '../manga/manga_follow_provider.dart';
@@ -423,7 +423,7 @@ class BookshelfBody extends ConsumerWidget {
                                 onChanged: (v) => ref
                                     .read(libraryProvider.notifier)
                                     .setSearchQuery(v),
-                                decoration: LuminaTheme.searchPillDecoration(
+                                decoration: FolilumeTheme.searchPillDecoration(
                                   context,
                                   hintText: isComicTab
                                       ? '搜索本地 CBZ 或在线漫画…'

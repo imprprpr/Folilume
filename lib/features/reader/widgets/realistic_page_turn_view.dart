@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/models/book.dart';
-import '../../../core/motion/lumina_motion.dart';
+import '../../../core/motion/folilume_motion.dart';
 import '../../../core/theme/paper_theme.dart';
 
 /// Renders paginated book pages with either:
@@ -156,7 +156,7 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
         _slideController.animateToPage(
           widget.currentPage + 1,
           duration: const Duration(milliseconds: 300),
-          curve: LuminaMotion.emphasizedDecelerate,
+          curve: FolilumeMotion.emphasizedDecelerate,
         );
       } else {
         widget.onRequestNextChapter?.call();
@@ -179,7 +179,7 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
     _curlController.animateTo(
       1.0,
       duration: const Duration(milliseconds: 360),
-      curve: LuminaMotion.emphasizedDecelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
     );
   }
 
@@ -191,7 +191,7 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
         _slideController.animateToPage(
           widget.currentPage - 1,
           duration: const Duration(milliseconds: 300),
-          curve: LuminaMotion.emphasizedDecelerate,
+          curve: FolilumeMotion.emphasizedDecelerate,
         );
       } else {
         widget.onRequestPrevChapter?.call();
@@ -212,7 +212,7 @@ class RealisticPageTurnViewState extends State<RealisticPageTurnView>
     _curlController.animateTo(
       1.0,
       duration: const Duration(milliseconds: 360),
-      curve: LuminaMotion.emphasizedDecelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
     );
   }
 

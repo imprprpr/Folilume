@@ -6,7 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/parsers/book_content.dart';
 import '../../core/parsers/lazy_reflowable_book.dart';
 import '../../core/parsers/media_format_utils.dart';
@@ -718,7 +718,7 @@ class _ReflowableReaderScreenState
                         child: IgnorePointer(
                           child: AnimatedOpacity(
                             opacity: _showChrome ? 0.0 : 1.0,
-                            duration: LuminaMotion.microDuration,
+                            duration: FolilumeMotion.microDuration,
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
@@ -1454,7 +1454,7 @@ class _MiniBarAction extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return LuminaSpringPressable(
+    return FolilumeSpringPressable(
       borderRadius: BorderRadius.circular(999),
       pressedScale: 0.93,
       hoverScale: 1.03,

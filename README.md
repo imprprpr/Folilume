@@ -1,6 +1,10 @@
 <div align="center">
 
-# Lumina Read
+# Folilume
+
+**阅读，自有光芒。**
+
+原 Lumina Read 更名为 Folilume。当前正式版 v1.7.1 仍使用旧名称，更名版尚未发布。请保留原应用和书库。
 
 <p align="center">
   <img src="docs/images/bookshelf_dark.png" alt="深色书架主页" width="23.5%" />
@@ -12,7 +16,7 @@
 **专为 Android · Windows · macOS 打造的跨平台电子书与漫画阅读器，融合 Google AI-Era 视觉语言与流式大书库内核**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-3B82F6?style=flat)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.6.0%2B13-10B981?style=flat)](https://github.com/imprprpr/Lumina-Read/releases/tag/v1.6.0)
+[![Release](https://img.shields.io/badge/Release-v1.7.1%2B16-10B981?style=flat)](https://github.com/imprprpr/Folilume/releases/latest)
 [![Flutter](https://img.shields.io/badge/Flutter-3.50%2B-02569B?style=flat)](https://flutter.dev/)
 [![Dart](https://img.shields.io/badge/Dart-3.14%2B-0175C2?style=flat)](https://dart.dev/)
 [![Riverpod](https://img.shields.io/badge/Riverpod-3.5%2B-6366F1?style=flat)](https://riverpod.dev/)
@@ -34,7 +38,7 @@
 - **高频翻页拖慢大书库**：藏书上百本后，每次翻页都整库重写索引，不仅耗时，断电或异常退出还容易损坏整个书架数据。
 - **迁移与护眼体验割裂**：换机备份容易漏原书或误带敏感登录凭据；夜间与长时间阅读缺少真正自然的纸质纹理、壁纸取色与手势控光。
 
-**Lumina Read** 围绕以上痛点构建了一套三端统一的本地优先阅读与管理体系：以 **Flutter + Material 3 Expressive** 驱动界面，以**流式按需解析 + 独立进度索引 + 脱敏整库备份**保障大文件与大书库的流畅与安全，并在 Android 侧内置原生 **Rhino + Jsoup + OkHttp** 网页书源与漫画压缩包引擎。
+**Folilume** 围绕以上痛点构建了一套三端统一的本地优先阅读与管理体系：以 **Flutter + Material 3 Expressive** 驱动界面，以**流式按需解析 + 独立进度索引 + 脱敏整库备份**保障大文件与大书库的流畅与安全，并在 Android 侧内置原生 **Rhino + Jsoup + OkHttp** 网页书源与漫画压缩包引擎。
 
 ---
 
@@ -60,7 +64,7 @@
 ### 2. 漫画按需解码与一键保存图片
 - **本地漫画零全量解压**：CBZ 基于 `InputFileStream` 按需单页解码，结合字节数 + 页数双上限 LRU 缓存、单页损坏隔离重试及 Zip-Slip / 解压上限安全防护；Android 侧原生支持 **CBR (RAR4)** 与 **CB7 (7z)**，同时兼容动图格式展示。
 - **多模式漫画阅读**：支持单页、双页跨页、条漫瀑布流、日漫右→左（RTL）翻页、翻页边缘直跳下一章及护眼纸色滤镜；跨模式共享物理页序定位。
-- **保存读取到的漫画或图片**：支持在**本地漫画**（保存当前页 / 按页序批量导出整本）、**在线漫画**与**轻小说插图灯箱**中一键存图；Android 端通过后台线程写入系统相册 `Pictures/Lumina Read/`（MediaStore），桌面端直接写入本地文件。
+- **保存读取到的漫画或图片**：支持在**本地漫画**（保存当前页 / 按页序批量导出整本）、**在线漫画**与**轻小说插图灯箱**中一键存图；Android 端通过后台线程写入系统相册 `Pictures/Folilume/`（MediaStore），桌面端直接写入本地文件。
 
 ### 3. Google AI-Era 视觉、纸质与护眼体系
 - **7 套护眼纸质材质**：经典白、**牛皮纸（程序化纤维纹理）**、护眼暖黄、羊皮古卷、松烟灰绿、柔暗黑、OLED 纯黑。
@@ -96,11 +100,11 @@
 ## 架构总览
 
 ```text
-Lumina-Read/
+Folilume/
 ├── lib/
 │   ├── core/
 │   │   ├── models/          # BookItem、ReadingLocation、BookSource、Manga 模型
-│   │   ├── motion/          # LuminaMotion 页面衔接与交互动效系统
+│   │   ├── motion/          # FolilumeMotion 页面衔接与交互动效系统
 │   │   ├── parsers/         # EPUB/TXT 懒加载句柄、CBZ 流式解码、MOBI/AZW3/FB2/DOCX/RTF 解析
 │   │   ├── platform/        # 双轨亮度控制、MediaSaveService（跨平台存图/相册导出）
 │   │   ├── sources/         # 分层 UA、隔离 Cookie、作用域图片缓存、任务调度与 N7 诊断
@@ -150,9 +154,9 @@ Lumina-Read/
 
 ### 方式一：直接安装 Android 正式版
 
-前往 [GitHub Releases](https://github.com/imprprpr/Lumina-Read/releases/latest) 下载最新安装包：
+前往 [GitHub Releases](https://github.com/imprprpr/Folilume/releases/latest) 下载最新安装包：
 
-- 安装包：`LuminaRead-v1.6.0+13.apk`（通用架构，支持从旧正式版原地覆盖升级，不丢失书库与阅读进度）
+- 安装包：`LuminaRead-v1.7.1+16.apk`（通用架构，支持从旧正式版原地覆盖升级，不丢失书库与阅读进度）
 - 校验文件：`SHA256SUMS.txt`
 
 ### 方式二：从源码本地运行与测试
@@ -164,10 +168,10 @@ Lumina-Read/
 flutter pub get
 flutter analyze --no-pub
 
-# 2. 运行全量 Flutter 回归测试（145 项）
+# 2. 运行全量 Flutter 回归测试
 flutter test --no-pub
 
-# 3. 运行 Android 原生引擎 JVM 单元测试（11 项）
+# 3. 运行 Android 原生引擎 JVM 单元测试
 cd android
 .\gradlew.bat :app:testDebugUnitTest --offline
 cd ..
@@ -177,7 +181,7 @@ flutter run -d windows       # Windows 首次构建需在系统设置开启“�
 flutter run -d macos         # macOS 环境运行
 flutter run -d <device-id>   # Android 真机/模拟器（先运行 flutter devices 查看 ID）
 
-# 5. 构建 Android 正式包（自动输出带版本号的 LuminaRead-v<ver>+<code>.apk）
+# 5. 构建 Android 正式包（自动输出带版本号的 Folilume-v<ver>+<code>.apk）
 flutter build apk --release
 ```
 
@@ -201,7 +205,17 @@ flutter test --no-pub -r expanded test/benchmarks/v160_baseline_bench_test.dart
 
 ## 版本演进
 
-### v1.6.0+13（当前正式版）
+### v1.7.2+17（开发中）
+
+- 产品更名为 Folilume，更新 Android、Windows 和 macOS 的显示名称及 GitHub 更新入口。
+- 保留原应用标识、书库路径和备份格式。新图片保存到 `Pictures/Folilume/`，已有相册不移动。
+
+### v1.7.1+16
+
+- 支持漫画追更、多页目录、离线下载、断点续传和损坏页修复。改进书源导入、账号隔离与旧版备份兼容性。
+- [查看验收记录](docs/verification-v1.7.1-round2.md)
+
+### v1.6.0+13
 - **P1–P6 性能与数据安全架构升级**：流式 SHA-256 去重导入、EPUB/TXT 按章按需阅读、CBZ 按需流式解码与双上限缓存预算、高频阅读进度独立存储与故障重试、`.lrbak` 脱敏整库备份/只读预检/哈希重绑、存储空间统计与安全清缓存、千本书架记忆化提速。
 - **新增图片与漫画保存**：本地漫画单页/整本导出、在线漫画单页保存与轻小说插图灯箱保存，Android 后台线程直写系统相册 `Pictures/Lumina Read/`。
 - **质量与实机验证**：`flutter analyze` 0 issues、`flutter test` 145 passed、Android JVM 11 passed，并在 Android 17（V2454A）完成非空书库原地升级与 MediaStore 相册落盘全链路验证。
@@ -243,7 +257,7 @@ flutter test --no-pub -r expanded test/benchmarks/v160_baseline_bench_test.dart
 - **恢复 `.lrbak` 备份后为什么部分书源需要重新登录？**
   为防止备份文件泄露隐私，导出时默认剥离密码、Cookie、Token 与 URL 鉴权参数，恢复后在对应书源中重新登录即可。
 - **为什么仓库不附带默认书源？**
-  Lumina Read 定位为通用本地阅读器与可扩展工具，不包含任何第三方内置书源或版权内容，用户可自行按需配置与分组管理。
+  Folilume 定位为通用本地阅读器与可扩展工具，不包含任何第三方内置书源或版权内容，用户可自行按需配置与分组管理。
 - **Android 本地构建签名说明**
   当前公开 Release APK 沿用仓库开发签名以便平滑原地覆盖升级；如需自定义独立分发渠道，请在 `android/app/build.gradle.kts` 中配置独立签名密钥。
 

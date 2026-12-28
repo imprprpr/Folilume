@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/theme/app_theme.dart';
 import 'widgets/book_cover_art.dart';
 
@@ -30,7 +30,7 @@ class ContinueReadingCard extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final pct = (book.progress * 100).round();
 
-    return LuminaSpringPressable(
+    return FolilumeSpringPressable(
       onTap: onContinue,
       onLongPress: onLongPress,
       pressedScale: 0.982,
@@ -208,7 +208,7 @@ class BookGridCard extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final pct = (book.progress * 100).round();
 
-    return LuminaSpringPressable(
+    return FolilumeSpringPressable(
       borderRadius: BorderRadius.circular(18),
       pressedScale: 0.955,
       hoverScale: 1.022,
@@ -219,15 +219,15 @@ class BookGridCard extends StatelessWidget {
           : (onEnterSelection ?? () => _showActions(context)),
       child: AnimatedScale(
         scale: selectionMode && selected ? 0.96 : 1.0,
-        duration: LuminaMotion.microDuration,
-        curve: LuminaMotion.emphasizedDecelerate,
+        duration: FolilumeMotion.microDuration,
+        curve: FolilumeMotion.emphasizedDecelerate,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
               child: AnimatedContainer(
-                duration: LuminaMotion.microDuration,
-                curve: LuminaMotion.emphasizedDecelerate,
+                duration: FolilumeMotion.microDuration,
+                curve: FolilumeMotion.emphasizedDecelerate,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(16),
                   border: selectionMode && selected
@@ -259,7 +259,7 @@ class BookGridCard extends StatelessWidget {
                         top: 8,
                         left: 8,
                         child: AnimatedContainer(
-                          duration: LuminaMotion.microDuration,
+                          duration: FolilumeMotion.microDuration,
                           width: 24,
                           height: 24,
                           decoration: BoxDecoration(
@@ -570,7 +570,7 @@ class EmptyShelfState extends StatelessWidget {
             Text(
               isComicTab
                   ? '漫画书架还是空的'
-                  : (hasAnyBooks ? '当前筛选下暂无书籍' : '欢迎来到 Lumina Read'),
+                  : (hasAnyBooks ? '当前筛选下暂无书籍' : '欢迎来到 Folilume'),
               style: Theme.of(context).textTheme.titleLarge
                   ?.copyWith(fontWeight: FontWeight.w700),
             ),

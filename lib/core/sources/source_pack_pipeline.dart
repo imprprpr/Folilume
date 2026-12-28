@@ -218,7 +218,7 @@ class SourcePackPipeline {
     caseSensitive: false,
   );
 
-  static const Set<String> _knownLuminaFields = {
+  static const Set<String> _knownFolilumeFields = {
     'id',
     'name',
     'description',
@@ -750,13 +750,13 @@ class SourcePackPipeline {
   _normalizeSingleEntry(Map<String, dynamic> map) {
     final diffs = <SourcePackSemanticDiff>[];
 
-    // 1. Native Lumina Read BookSource JSON
+    // 1. Native Folilume BookSource JSON
     if (map.containsKey('baseUrl') && map.containsKey('type')) {
       final name = (map['name'] ?? '').toString().trim();
       final baseUrl = (map['baseUrl'] ?? '').toString().trim();
       final type = (map['type'] ?? 'opds').toString().trim();
       final unknown =
-          map.keys.where((k) => !_knownLuminaFields.contains(k)).toList()
+          map.keys.where((k) => !_knownFolilumeFields.contains(k)).toList()
             ..sort();
       if (name.isEmpty || baseUrl.isEmpty) {
         return (

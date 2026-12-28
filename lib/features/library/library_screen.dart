@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/book.dart';
-import '../../core/motion/lumina_motion.dart';
+import '../../core/motion/folilume_motion.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/update/app_update_provider.dart';
 import '../discover/discover_providers.dart';
@@ -165,7 +165,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     _dismissSearchFocus();
     ref.read(libraryProvider.notifier).markBookOpened(book.id);
     await Navigator.of(context).push(
-      LuminaReaderRoute<void>(
+      FolilumeReaderRoute<void>(
         builder: (_) => ReaderRouter(
           bookId: book.id,
           target: target,
@@ -229,7 +229,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     final customSeedColor = customAccentColorValue != null
         ? Color(customAccentColorValue)
         : null;
-    final gradientColors = LuminaTheme.gradientColorsFor(
+    final gradientColors = FolilumeTheme.gradientColorsFor(
       accent,
       customSeedColor,
     );
@@ -388,15 +388,15 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                       ignoring: !_isDragging,
                       child: AnimatedOpacity(
                         opacity: _isDragging ? 1.0 : 0.0,
-                        duration: LuminaMotion.shortDuration,
-                        curve: LuminaMotion.emphasizedDecelerate,
+                        duration: FolilumeMotion.shortDuration,
+                        curve: FolilumeMotion.emphasizedDecelerate,
                         child: Container(
                           color: scheme.surface.withValues(alpha: 0.90),
                           child: Center(
                             child: AnimatedScale(
                               scale: _isDragging ? 1.0 : 0.92,
-                              duration: LuminaMotion.shortDuration,
-                              curve: LuminaMotion.emphasizedDecelerate,
+                              duration: FolilumeMotion.shortDuration,
+                              curve: FolilumeMotion.emphasizedDecelerate,
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 36,
@@ -428,7 +428,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                                     ),
                                     const SizedBox(height: 12),
                                     Text(
-                                      '松开即可导入到 Lumina 书库',
+                                      '松开即可导入到 Folilume 书库',
                                       style: Theme.of(context)
                                           .textTheme
                                           .titleMedium,
@@ -459,11 +459,11 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   ? null
                   : AnimatedScale(
                       scale: showMobileFab ? 1.0 : 0.72,
-                      duration: LuminaMotion.shortDuration,
-                      curve: LuminaMotion.emphasizedDecelerate,
+                      duration: FolilumeMotion.shortDuration,
+                      curve: FolilumeMotion.emphasizedDecelerate,
                       child: AnimatedOpacity(
                         opacity: showMobileFab ? 1.0 : 0.0,
-                        duration: LuminaMotion.microDuration,
+                        duration: FolilumeMotion.microDuration,
                         child: IgnorePointer(
                           ignoring: !showMobileFab,
                           child: FloatingActionButton.extended(

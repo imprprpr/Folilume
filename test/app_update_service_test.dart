@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -166,6 +168,41 @@ void main() {
   });
 
   group('GitHub Release check, SHA-256 verification, and cancellable download', () {
+    test('v1.7.1 installs can identify the renamed Folilume APK', () async {
+      const apk = 'Folilume-v1.7.2+17.apk';
+      final service = AppUpdateService(
+        appInfoLoader: () async => const InstalledAppInfo(
+          versionName: '1.7.1',
+          buildNumber: 16,
+          packageName: 'com.luminaread.lumina_read',
+          platformName: 'android',
+          supportedAbis: ['arm64-v8a'],
+        ),
+        client: MockClient((request) async {
+          expect(
+            request.url.toString(),
+            'https://api.github.com/repos/imprprpr/Folilume/releases/latest',
+          );
+          return http.Response(jsonEncode({
+            'tag_name': 'v1.7.2',
+            'name': 'Folilume v1.7.2',
+            'assets': [
+              for (final name in ['Folilume-v1.7.2+17-qa132.apk', apk])
+                {
+                  'name': name,
+                  'browser_download_url': 'https://example.test/$name',
+                  'size': 80000000,
+                },
+            ],
+          }), 200);
+        }),
+      );
+      final result = await service.checkForUpdates();
+      expect(result.status, UpdateCheckStatus.updateAvailable);
+      expect(result.latestRelease?.matchedAsset?.name, apk);
+      expect(result.latestRelease?.version.displayLabel, 'v1.7.2+17');
+    });
+
     test(
       'checks GitHub latest release, resolves SHA256SUMS, verifies download, aborts on bad hash, and handles 404/403/cancel',
       () async {
@@ -179,7 +216,7 @@ void main() {
           final base = 'http://127.0.0.1:${server.port}';
 
           server.listen((HttpRequest req) async {
-            if (req.uri.path == '/repos/imprprpr/Lumina-Read/releases/latest') {
+            if (req.uri.path == '/repos/imprprpr/Folilume/releases/latest') {
               if (apiMode == '404') {
                 req.response
                   ..statusCode = 404
@@ -206,7 +243,7 @@ void main() {
                     'tag_name': tag,
                     'name': 'Lumina Read $tag',
                     'body': '新增跨模式精准定位与性能优化',
-                    'html_url': 'https://github.com/imprprpr/Lumina-Read/releases/tag/$tag',
+                    'html_url': 'https://github.com/imprprpr/Folilume/releases/tag/$tag',
                     'published_at': '2026-12-26T10:00:00Z',
                     'prerelease': false,
                     'assets': [
@@ -394,7 +431,7 @@ void main() {
             tagName: 'v1.5.0',
             name: 'Lumina Read v1.5.0',
             body: '- 支持跨布局精准定位\n- 优化漫画翻页缓存',
-            htmlUrl: 'https://github.com/imprprpr/Lumina-Read/releases/tag/v1.5.0',
+            htmlUrl: 'https://github.com/imprprpr/Folilume/releases/tag/v1.5.0',
             publishedAt: DateTime(2026, 12, 26),
             isPrerelease: false,
             version: AppVersion.tryParse('v1.5.0+10')!,

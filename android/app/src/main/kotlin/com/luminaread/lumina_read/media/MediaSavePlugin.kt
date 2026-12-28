@@ -17,7 +17,7 @@ import java.util.concurrent.Executors
 
 /**
  * Lightweight Android MediaStore bridge for saving comic pages, online manga
- * images, and light-novel illustrations to `Pictures/Lumina Read/...`.
+ * images, and light-novel illustrations to `Pictures/Folilume/...`.
  * Disk & MediaStore I/O run on a dedicated background thread so saving large
  * or batch comic images never blocks the Android UI thread.
  */
@@ -41,9 +41,9 @@ class MediaSavePlugin private constructor(
         when (call.method) {
             "saveImageToGallery" -> {
                 val bytes = call.argument<ByteArray>("bytes")
-                val fileName = call.argument<String>("fileName") ?: "lumina_image.jpg"
+                val fileName = call.argument<String>("fileName") ?: "folilume_image.jpg"
                 val mimeType = call.argument<String>("mimeType") ?: "image/jpeg"
-                val subFolder = call.argument<String>("subFolder") ?: "Lumina Read"
+                val subFolder = call.argument<String>("subFolder") ?: "Folilume"
                 if (bytes == null || bytes.isEmpty()) {
                     result.error("EMPTY_BYTES", "图片数据为空", null)
                     return
@@ -74,7 +74,7 @@ class MediaSavePlugin private constructor(
             .split("/")
             .filter { it.isNotBlank() && it != "." && it != ".." }
             .joinToString("/")
-            .ifEmpty { "Lumina Read" }
+            .ifEmpty { "Folilume" }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relativePath = "${Environment.DIRECTORY_PICTURES}/$cleanSub"

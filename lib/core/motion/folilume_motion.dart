@@ -6,8 +6,8 @@ import 'package:material_ui/material_ui.dart';
 /// Material 3 Expressive & Apple Fluid Interfaces inspired motion tokens.
 /// Prioritizes real spring physics, GPU-only transforms, and zero-jank
 /// compositing at 60/120Hz across Android, Windows, and macOS.
-class LuminaMotion {
-  const LuminaMotion._();
+class FolilumeMotion {
+  const FolilumeMotion._();
 
   // M3 Expressive Spring Descriptions (real physics, naturally interruptible)
   static final SpringDescription fastSpatialSpring =
@@ -46,8 +46,8 @@ class LuminaMotion {
 
 /// Seamless Material 3 Shared-Axis (Horizontal + Subtle Scale + Scrim) page
 /// transition so every screen navigation feels continuously linked with zero flash.
-class LuminaSharedAxisTransitionsBuilder extends PageTransitionsBuilder {
-  const LuminaSharedAxisTransitionsBuilder();
+class FolilumeSharedAxisTransitionsBuilder extends PageTransitionsBuilder {
+  const FolilumeSharedAxisTransitionsBuilder();
 
   @override
   Widget buildTransitions<T>(
@@ -59,13 +59,13 @@ class LuminaSharedAxisTransitionsBuilder extends PageTransitionsBuilder {
   ) {
     final enterCurve = CurvedAnimation(
       parent: animation,
-      curve: LuminaMotion.emphasizedDecelerate,
-      reverseCurve: LuminaMotion.emphasizedAccelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
+      reverseCurve: FolilumeMotion.emphasizedAccelerate,
     );
     final exitCurve = CurvedAnimation(
       parent: secondaryAnimation,
-      curve: LuminaMotion.emphasizedDecelerate,
-      reverseCurve: LuminaMotion.emphasizedAccelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
+      reverseCurve: FolilumeMotion.emphasizedAccelerate,
     );
 
     final primarySlide = Tween<Offset>(
@@ -116,8 +116,8 @@ class LuminaSharedAxisTransitionsBuilder extends PageTransitionsBuilder {
 
 /// Dedicated immersive zoom-in route for opening books from the shelf into
 /// any reader, giving a tactile "dive into the page" continuity.
-class LuminaReaderRoute<T> extends PageRouteBuilder<T> {
-  LuminaReaderRoute({required WidgetBuilder builder})
+class FolilumeReaderRoute<T> extends PageRouteBuilder<T> {
+  FolilumeReaderRoute({required WidgetBuilder builder})
       : super(
           transitionDuration: const Duration(milliseconds: 340),
           reverseTransitionDuration: const Duration(milliseconds: 280),
@@ -126,8 +126,8 @@ class LuminaReaderRoute<T> extends PageRouteBuilder<T> {
           transitionsBuilder: (context, animation, secondaryAnimation, child) {
             final curved = CurvedAnimation(
               parent: animation,
-              curve: LuminaMotion.emphasizedDecelerate,
-              reverseCurve: LuminaMotion.emphasizedAccelerate,
+              curve: FolilumeMotion.emphasizedDecelerate,
+              reverseCurve: FolilumeMotion.emphasizedAccelerate,
             );
             final fade = CurvedAnimation(
               parent: animation,
@@ -157,8 +157,8 @@ class LuminaReaderRoute<T> extends PageRouteBuilder<T> {
 /// Tactile spring-physics pressable wrapper for cards, book covers, pills, and
 /// interactive surfaces. Drives GPU-only [Transform.scale] via a real
 /// [SpringSimulation] so release rebounds organically at 120fps without layout work.
-class LuminaSpringPressable extends StatefulWidget {
-  const LuminaSpringPressable({
+class FolilumeSpringPressable extends StatefulWidget {
+  const FolilumeSpringPressable({
     super.key,
     required this.child,
     this.onTap,
@@ -178,10 +178,10 @@ class LuminaSpringPressable extends StatefulWidget {
   final bool enableHaptics;
 
   @override
-  State<LuminaSpringPressable> createState() => _LuminaSpringPressableState();
+  State<FolilumeSpringPressable> createState() => _FolilumeSpringPressableState();
 }
 
-class _LuminaSpringPressableState extends State<LuminaSpringPressable>
+class _FolilumeSpringPressableState extends State<FolilumeSpringPressable>
     with SingleTickerProviderStateMixin {
   late final AnimationController _scaleController;
   bool _hovered = false;
@@ -204,8 +204,8 @@ class _LuminaSpringPressableState extends State<LuminaSpringPressable>
 
   void _animateTo(double target, {bool fast = false}) {
     final spring = fast
-        ? LuminaMotion.fastSpatialSpring
-        : LuminaMotion.defaultSpatialSpring;
+        ? FolilumeMotion.fastSpatialSpring
+        : FolilumeMotion.defaultSpatialSpring;
     final sim = SpringSimulation(
       spring,
       _scaleController.value,
@@ -335,7 +335,7 @@ class _FluidTabSwitcherState extends State<FluidTabSwitcher>
   Widget build(BuildContext context) {
     final curved = CurvedAnimation(
       parent: _controller,
-      curve: LuminaMotion.emphasizedDecelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
     );
 
     return AnimatedBuilder(
@@ -452,8 +452,8 @@ class _FluidOverlayBarState extends State<FluidOverlayBar>
     );
     final curved = CurvedAnimation(
       parent: _controller,
-      curve: LuminaMotion.emphasizedDecelerate,
-      reverseCurve: LuminaMotion.emphasizedAccelerate,
+      curve: FolilumeMotion.emphasizedDecelerate,
+      reverseCurve: FolilumeMotion.emphasizedAccelerate,
     );
     _slide = Tween<Offset>(
       begin: Offset(0, widget.fromTop ? -1.0 : 1.0),
@@ -551,9 +551,9 @@ class FluidIconSwitcher extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AnimatedSwitcher(
-      duration: LuminaMotion.shortDuration,
-      switchInCurve: LuminaMotion.emphasizedDecelerate,
-      switchOutCurve: LuminaMotion.emphasizedAccelerate,
+      duration: FolilumeMotion.shortDuration,
+      switchInCurve: FolilumeMotion.emphasizedDecelerate,
+      switchOutCurve: FolilumeMotion.emphasizedAccelerate,
       transitionBuilder: (child, animation) {
         return RotationTransition(
           turns: Tween<double>(begin: 0.88, end: 1.0).animate(animation),
@@ -573,9 +573,9 @@ class FluidIconSwitcher extends StatelessWidget {
   }
 }
 
-/// Option descriptor for [LuminaSegmentedControl].
-class LuminaSegmentOption<T> {
-  const LuminaSegmentOption({
+/// Option descriptor for [FolilumeSegmentedControl].
+class FolilumeSegmentOption<T> {
+  const FolilumeSegmentOption({
     required this.value,
     required this.label,
     this.icon,
@@ -590,8 +590,8 @@ class LuminaSegmentOption<T> {
 /// fluid sliding indicator pill. Uses [FittedBox] inside each segment so CJK
 /// labels never wrap to 2 lines or clip vertically on any phone width or
 /// accessibility font scale.
-class LuminaSegmentedControl<T> extends StatelessWidget {
-  const LuminaSegmentedControl({
+class FolilumeSegmentedControl<T> extends StatelessWidget {
+  const FolilumeSegmentedControl({
     super.key,
     required this.options,
     required this.selected,
@@ -600,7 +600,7 @@ class LuminaSegmentedControl<T> extends StatelessWidget {
     this.expand = true,
   });
 
-  final List<LuminaSegmentOption<T>> options;
+  final List<FolilumeSegmentOption<T>> options;
   final T selected;
   final ValueChanged<T> onChanged;
   final double height;
@@ -637,7 +637,7 @@ class LuminaSegmentedControl<T> extends StatelessWidget {
             children: [
               AnimatedAlign(
                 duration: const Duration(milliseconds: 240),
-                curve: LuminaMotion.emphasizedDecelerate,
+                curve: FolilumeMotion.emphasizedDecelerate,
                 alignment: Alignment(alignX, 0),
                 child: FractionallySizedBox(
                   widthFactor: 1 / count,
