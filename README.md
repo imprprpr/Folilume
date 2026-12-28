@@ -1,10 +1,15 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/folilume-dark.png">
+  <img src="assets/brand/folilume-light.png" width="108" alt="Folilume">
+</picture>
+
 # Folilume
 
 **阅读，自有光芒。**
 
-原 Lumina Read 更名为 Folilume。当前正式版 v1.7.1 仍使用旧名称，更名版尚未发布。请保留原应用和书库。
+Lumina Read 已更名为 Folilume。旧版用户请保留原应用，直接覆盖安装即可继续使用原书库。
 
 <p align="center">
   <img src="docs/images/bookshelf_dark.png" alt="深色书架主页" width="23.5%" />
@@ -16,7 +21,7 @@
 **专为 Android · Windows · macOS 打造的跨平台电子书与漫画阅读器，融合 Google AI-Era 视觉语言与流式大书库内核**
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-3B82F6?style=flat)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.7.1%2B16-10B981?style=flat)](https://github.com/imprprpr/Folilume/releases/latest)
+[![Release](https://img.shields.io/github/v/release/imprprpr/Folilume?color=10B981)](https://github.com/imprprpr/Folilume/releases/latest)
 [![Flutter](https://img.shields.io/badge/Flutter-3.50%2B-02569B?style=flat)](https://flutter.dev/)
 [![Dart](https://img.shields.io/badge/Dart-3.14%2B-0175C2?style=flat)](https://dart.dev/)
 [![Riverpod](https://img.shields.io/badge/Riverpod-3.5%2B-6366F1?style=flat)](https://riverpod.dev/)
@@ -156,7 +161,7 @@ Folilume/
 
 前往 [GitHub Releases](https://github.com/imprprpr/Folilume/releases/latest) 下载最新安装包：
 
-- 安装包：`LuminaRead-v1.7.1+16.apk`（通用架构，支持从旧正式版原地覆盖升级，不丢失书库与阅读进度）
+- [Folilume-v1.7.2+17.apk](https://github.com/imprprpr/Folilume/releases/download/v1.7.2/Folilume-v1.7.2%2B17.apk) 支持 arm64-v8a、armeabi-v7a 和 x86_64。升级前建议先导出整库备份。
 - 校验文件：`SHA256SUMS.txt`
 
 ### 方式二：从源码本地运行与测试
@@ -205,9 +210,10 @@ flutter test --no-pub -r expanded test/benchmarks/v160_baseline_bench_test.dart
 
 ## 版本演进
 
-### v1.7.2+17（开发中）
+### v1.7.2+17
 
 - 产品更名为 Folilume，更新 Android、Windows 和 macOS 的显示名称及 GitHub 更新入口。
+- 启用黑白折页 F 图标。欢迎页随应用主题切换，Android 桌面图标的显示效果取决于启动器。
 - 保留原应用标识、书库路径和备份格式。新图片保存到 `Pictures/Folilume/`，已有相册不移动。
 
 ### v1.7.1+16

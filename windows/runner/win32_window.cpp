@@ -213,6 +213,9 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
+    case WM_SETTINGCHANGE:
+      UpdateTheme(hwnd);
+      break;
     case WM_DWMCOLORIZATIONCOLORCHANGED:
       UpdateTheme(hwnd);
       return 0;
@@ -282,6 +285,17 @@ void Win32Window::UpdateTheme(HWND const window) {
 
   if (result == ERROR_SUCCESS) {
     BOOL enable_dark_mode = light_mode == 0;
+    const auto icon_id = MAKEINTRESOURCE(
+        enable_dark_mode ? IDI_APP_ICON_DARK : IDI_APP_ICON);
+    for (int kind = ICON_SMALL; kind <= ICON_BIG; ++kind) {
+      const int width = GetSystemMetrics(kind == ICON_BIG ? SM_CXICON : SM_CXSMICON);
+      const int height = GetSystemMetrics(kind == ICON_BIG ? SM_CYICON : SM_CYSMICON);
+      const auto icon = LoadImage(GetModuleHandle(nullptr), icon_id, IMAGE_ICON,
+                                  width, height, LR_SHARED);
+      if (icon) {
+        SendMessage(window, WM_SETICON, kind, reinterpret_cast<LPARAM>(icon));
+      }
+    }
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
                           &enable_dark_mode, sizeof(enable_dark_mode));
   }

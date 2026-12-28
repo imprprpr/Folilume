@@ -547,25 +547,35 @@ class EmptyShelfState extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 60,
-              height: 60,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(20),
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: accent.gradientColors,
+            if (!isComicTab && !hasAnyBooks)
+              Image.asset(
+                scheme.brightness == Brightness.dark
+                    ? 'assets/brand/folilume-dark.png'
+                    : 'assets/brand/folilume-light.png',
+                width: 60,
+                height: 60,
+                excludeFromSemantics: true,
+              )
+            else
+              Container(
+                width: 60,
+                height: 60,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(20),
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: accent.gradientColors,
+                  ),
+                ),
+                child: Icon(
+                  isComicTab
+                      ? Icons.grid_view_rounded
+                      : Icons.auto_stories_rounded,
+                  color: Colors.white,
+                  size: 30,
                 ),
               ),
-              child: Icon(
-                isComicTab
-                    ? Icons.grid_view_rounded
-                    : Icons.auto_stories_rounded,
-                color: Colors.white,
-                size: 30,
-              ),
-            ),
             const SizedBox(height: 16),
             Text(
               isComicTab
