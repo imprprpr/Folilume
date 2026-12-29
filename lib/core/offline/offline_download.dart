@@ -3298,20 +3298,66 @@ class OfflineDownloadManager {
               existingPartLen = 0;
             }
 
-            final req = http.AbortableRequest(
-              'GET',
-              Uri.parse(resolved.url),
-              abortTrigger: token.onCancelled,
-            )..headers.addAll(resolved.headers);
-            if (existingPartLen > 0 && validator != null) {
-              req.headers['Range'] = 'bytes=$existingPartLen-';
-              req.headers['If-Range'] = validator;
-              sentRange = true;
-            }
+            var currentUri = Uri.parse(resolved.url);
+            var strippedByRedirect = false;
+            late http.StreamedResponse streamed;
+            const maxRedirects = 6;
+            for (var hop = 0; ; hop++) {
+              final hopHeaders = resolved.headersForHop(
+                currentUri,
+                stripCredentials: strippedByRedirect,
+              );
+              final req =
+                  http.AbortableRequest(
+                      'GET',
+                      currentUri,
+                      abortTrigger: token.onCancelled,
+                    )
+                    ..followRedirects = false
+                    ..headers.addAll(hopHeaders);
+              if (existingPartLen > 0 && validator != null) {
+                req.headers['Range'] = 'bytes=$existingPartLen-';
+                req.headers['If-Range'] = validator;
+                sentRange = true;
+              }
 
-            final streamed = await _http
-                .send(req)
-                .timeout(const Duration(seconds: 25));
+              streamed = await _http
+                  .send(req)
+                  .timeout(const Duration(seconds: 25));
+              final hopCode = streamed.statusCode;
+              final location = streamed.headers['location']?.trim();
+              final isRedirect =
+                  hopCode == 301 ||
+                  hopCode == 302 ||
+                  hopCode == 303 ||
+                  hopCode == 307 ||
+                  hopCode == 308;
+              if (isRedirect &&
+                  location != null &&
+                  location.isNotEmpty &&
+                  hop < maxRedirects) {
+                await streamed.stream.drain<void>();
+                final nextUri = currentUri.resolve(location);
+                final nextScheme = nextUri.scheme.toLowerCase();
+                if (nextScheme != 'http' && nextScheme != 'https') {
+                  return _SinglePageDownloadResult.fatal(
+                    '不支持的重定向协议：$nextScheme',
+                    retriesUsed: attempts - 1,
+                  );
+                }
+                if (!SourceIdentity.hasSameOriginHost(
+                      currentUri.toString(),
+                      nextUri.toString(),
+                    ) ||
+                    (currentUri.scheme.toLowerCase() == 'https' &&
+                        nextScheme != 'https')) {
+                  strippedByRedirect = true;
+                }
+                currentUri = nextUri;
+                continue;
+              }
+              break;
+            }
             final code = streamed.statusCode;
 
             if (code == 401 || code == 403) {

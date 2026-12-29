@@ -16,6 +16,9 @@ class ResolvedImageRequest {
     required this.url,
     required this.headers,
     required this.cacheScope,
+    this.credentialOrigin,
+    this.requireHttpsForCredentials = false,
+    this.forbidBasicAuth = false,
   });
 
   final String url;
@@ -25,6 +28,34 @@ class ResolvedImageRequest {
   /// and retry attempt so switching sources or refreshing sessions never
   /// serves stale or cross-source cached images for identical URLs.
   final String cacheScope;
+
+  /// Exact origin (`scheme://host[:port]`) allowed to receive `Cookie` or
+  /// `Authorization` headers across hops and redirects. When null, defaults
+  /// to [url]'s own origin.
+  final String? credentialOrigin;
+
+  /// When true, `Cookie` and `Authorization` are stripped on any non-HTTPS hop.
+  final bool requireHttpsForCredentials;
+
+  /// When true, HTTP `Basic` Authorization is unconditionally stripped.
+  final bool forbidBasicAuth;
+
+  /// Returns case-insensitively deduplicated headers safe to send to [hopUri],
+  /// stripping `Cookie` and `Authorization` whenever [hopUri] leaves the
+  /// allowed origin, switches port, downgrades HTTPS -> HTTP, or after an
+  /// earlier redirect already crossed origins ([stripCredentials]).
+  Map<String, String> headersForHop(
+    Uri hopUri, {
+    bool stripCredentials = false,
+  }) => ImageRequestHeaders.sanitizeHeadersForHop(
+    headers: headers,
+    initialUrl: url,
+    hopUri: hopUri,
+    credentialOrigin: credentialOrigin,
+    requireHttpsForCredentials: requireHttpsForCredentials,
+    forbidBasicAuth: forbidBasicAuth,
+    stripCredentials: stripCredentials,
+  );
 }
 
 /// Single source of truth for building image HTTP headers across:
@@ -36,6 +67,97 @@ class ImageRequestHeaders {
 
   static const defaultAccept =
       'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
+
+  static int _effectivePort(Uri uri) {
+    if (uri.hasPort) return uri.port;
+    return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
+  }
+
+  static bool _isSameHostDifferentPort(Uri? a, Uri? b) {
+    if (a == null || b == null || a.host.isEmpty || b.host.isEmpty) {
+      return false;
+    }
+    return a.host.toLowerCase() == b.host.toLowerCase() &&
+        _effectivePort(a) != _effectivePort(b);
+  }
+
+  static bool _isHttpsDowngrade(Uri? from, Uri? to) {
+    if (from == null || to == null) return false;
+    return from.scheme.toLowerCase() == 'https' &&
+        to.scheme.toLowerCase() != 'https';
+  }
+
+  /// Sanitizes [headers] for a specific HTTP hop [hopUri] (initial request or
+  /// redirect target), deduplicating header names case-insensitively and
+  /// enforcing strict origin/port/HTTPS credential isolation (B · P1-03).
+  static Map<String, String> sanitizeHeadersForHop({
+    required Map<String, String>? headers,
+    required String initialUrl,
+    required Uri hopUri,
+    String? credentialOrigin,
+    bool requireHttpsForCredentials = false,
+    bool forbidBasicAuth = false,
+    bool stripCredentials = false,
+  }) {
+    final sanitized = <String, String>{};
+    if (headers != null && headers.isNotEmpty) {
+      for (final entry in headers.entries) {
+        _putIgnoreCase(sanitized, entry.key, entry.value);
+      }
+    }
+    if (forbidBasicAuth) {
+      final existingAuth = _findHeader(sanitized, 'authorization');
+      if (existingAuth != null &&
+          existingAuth.toLowerCase().startsWith('basic ')) {
+        sanitized.removeWhere((k, _) => k.toLowerCase() == 'authorization');
+      }
+    }
+
+    final initialUri = Uri.tryParse(initialUrl.trim());
+    final hopScheme = hopUri.scheme.toLowerCase();
+    final validHttpHop =
+        hopUri.hasScheme &&
+        (hopScheme == 'http' || hopScheme == 'https') &&
+        hopUri.host.isNotEmpty;
+    final allowedOrigin =
+        credentialOrigin != null && credentialOrigin.trim().isNotEmpty
+        ? credentialOrigin.trim()
+        : initialUrl.trim();
+    final allowedOriginUri = Uri.tryParse(allowedOrigin);
+
+    var allowCreds = !stripCredentials && validHttpHop;
+    if (allowCreds && requireHttpsForCredentials && hopScheme != 'https') {
+      allowCreds = false;
+    }
+    if (allowCreds && _isHttpsDowngrade(initialUri, hopUri)) {
+      allowCreds = false;
+    }
+    if (allowCreds && _isHttpsDowngrade(allowedOriginUri, hopUri)) {
+      allowCreds = false;
+    }
+    if (allowCreds &&
+        !SourceIdentity.hasSameOriginHost(allowedOrigin, hopUri.toString())) {
+      allowCreds = false;
+    }
+    if (allowCreds &&
+        initialUri != null &&
+        initialUri.hasScheme &&
+        initialUri.host.isNotEmpty &&
+        !SourceIdentity.hasSameOriginHost(
+          initialUri.toString(),
+          hopUri.toString(),
+        )) {
+      allowCreds = false;
+    }
+
+    if (!allowCreds) {
+      sanitized.removeWhere(
+        (k, _) =>
+            k.toLowerCase() == 'cookie' || k.toLowerCase() == 'authorization',
+      );
+    }
+    return sanitized;
+  }
 
   static ResolvedImageRequest resolve({
     required String imageUrl,
@@ -51,14 +173,21 @@ class ImageRequestHeaders {
   }) {
     final trimmedUrl = imageUrl.trim();
     final imageUri = Uri.tryParse(trimmedUrl);
+    final sourceBaseUri = source != null
+        ? Uri.tryParse(source.baseUrl.trim())
+        : null;
     final sameOriginHost =
         source != null &&
         imageUri != null &&
         imageUri.hasScheme &&
         imageUri.host.isNotEmpty &&
         SourceIdentity.hasSameOriginHost(source.baseUrl, trimmedUrl);
+    final isSessionSource =
+        source != null &&
+        SourceAuthPolicy.authModeFor(source) == SourceAuthMode.sessionLogin;
 
     final headers = <String, String>{};
+    String? snapshotCredentialOrigin;
 
     // 1. If the original source is gone (legacy BookItem), start with safe
     //    non-credential headers from the stored snapshot.
@@ -69,6 +198,9 @@ class ImageRequestHeaders {
           imageUri.hasScheme &&
           snapshotReferer != null &&
           SourceIdentity.hasSameOriginHost(snapshotReferer, trimmedUrl);
+      if (snapshotSameHost) {
+        snapshotCredentialOrigin = snapshotReferer;
+      }
 
       for (final entry in legacySnapshotHeaders.entries) {
         final k = entry.key.trim();
@@ -137,16 +269,36 @@ class ImageRequestHeaders {
 
     // 6. Domain/path/expiry-scoped Cookie & shared auth-policy Basic Auth (N3/N5/B · P1-03).
     if (source != null) {
-      final authMode = SourceAuthPolicy.authModeFor(source);
-      // Session-login sources must never leak Basic Authorization via fallback
-      // or stale snapshot headers, and must never carry credentials across origins.
-      if (authMode == SourceAuthMode.sessionLogin) {
+      final allowSessionCredentials =
+          isSessionSource &&
+          imageUri != null &&
+          SourceAuthPolicy.allowsSameOriginCredentials(source, imageUri);
+
+      if (isSessionSource) {
+        // Session-login sources must NEVER carry Basic Authorization, and must
+        // NEVER carry Cookie/Authorization on cross-origin, cross-port,
+        // sibling-subdomain, or non-HTTPS image URLs (and must NOT re-fill
+        // Cookie from cookieStore after stripping!).
         final existingAuth = _findHeader(headers, 'authorization');
         if (existingAuth != null &&
             existingAuth.toLowerCase().startsWith('basic ')) {
           headers.removeWhere((k, _) => k.toLowerCase() == 'authorization');
         }
-        if (!sameOriginHost || imageUri.scheme.toLowerCase() != 'https') {
+        if (!allowSessionCredentials) {
+          headers.removeWhere(
+            (k, _) =>
+                k.toLowerCase() == 'cookie' ||
+                k.toLowerCase() == 'authorization',
+          );
+        }
+      } else {
+        // Non-session sources still must not leak Authorization cross-origin /
+        // cross-port, nor downgrade HTTPS source credentials to HTTP or cross-port.
+        if (!sameOriginHost) {
+          headers.removeWhere((k, _) => k.toLowerCase() == 'authorization');
+        }
+        if (_isHttpsDowngrade(sourceBaseUri, imageUri) ||
+            _isSameHostDifferentPort(sourceBaseUri, imageUri)) {
           headers.removeWhere(
             (k, _) =>
                 k.toLowerCase() == 'cookie' ||
@@ -155,8 +307,15 @@ class ImageRequestHeaders {
         }
       }
 
-      if (_findHeader(headers, 'cookie') == null &&
-          imageUri != null &&
+      final allowCookieLookup = isSessionSource
+          ? allowSessionCredentials
+          : (imageUri != null &&
+                imageUri.host.isNotEmpty &&
+                !_isHttpsDowngrade(sourceBaseUri, imageUri) &&
+                !_isSameHostDifferentPort(sourceBaseUri, imageUri));
+
+      if (allowCookieLookup &&
+          _findHeader(headers, 'cookie') == null &&
           imageUri.host.isNotEmpty) {
         final cookie = cookieStore != null
             ? cookieStore.cookieHeaderFor(source: source, uri: imageUri)
@@ -185,15 +344,27 @@ class ImageRequestHeaders {
         (fallbackSourceId != null && fallbackSourceId.trim().isNotEmpty
             ? fallbackSourceId.trim()
             : 'legacy');
-    final cacheScope =
-        retryAttempt > 0
+    final cacheScope = retryAttempt > 0
         ? '$scopeSourceId|r$sessionRevision|a$retryAttempt'
         : '$scopeSourceId|r$sessionRevision';
+
+    final credentialOrigin = isSessionSource
+        ? source.baseUrl.trim()
+        : (source != null && sameOriginHost
+              ? source.baseUrl.trim()
+              : (snapshotCredentialOrigin ?? trimmedUrl));
+    final requireHttpsForCredentials =
+        isSessionSource ||
+        (sourceBaseUri?.scheme.toLowerCase() == 'https') ||
+        (imageUri?.scheme.toLowerCase() == 'https');
 
     return ResolvedImageRequest(
       url: trimmedUrl,
       headers: headers,
       cacheScope: cacheScope,
+      credentialOrigin: credentialOrigin,
+      requireHttpsForCredentials: requireHttpsForCredentials,
+      forbidBasicAuth: isSessionSource,
     );
   }
 

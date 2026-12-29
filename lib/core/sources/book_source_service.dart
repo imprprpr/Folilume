@@ -14,6 +14,7 @@ import 'manga_source_engine.dart';
 import 'request_scheduler.dart';
 import 'source_auth_policy.dart';
 import 'source_cookie_store.dart';
+import 'source_identity.dart';
 import 'user_agent_resolver.dart';
 
 /// Raw HTTP snapshot returned by [BookSourceService.fetchRawForDiagnostics]
@@ -298,10 +299,42 @@ class BookSourceService {
       'User-Agent': resolvedUa.value,
       'Accept': 'application/json, application/atom+xml, application/xml, */*',
     };
+    final isSessionSource =
+        source != null &&
+        SourceAuthPolicy.authModeFor(source) == SourceAuthMode.sessionLogin;
     if (source != null && !stripSourceCredentials) {
       final effectiveUri =
           targetUri ?? Uri.tryParse(source.baseUrl.trim()) ?? Uri();
-      if (effectiveUri.host.isNotEmpty) {
+      final sourceBaseUri = Uri.tryParse(source.baseUrl.trim());
+      final sameOrigin = SourceAuthPolicy.allowsSameOriginCredentials(
+        source,
+        effectiveUri,
+      );
+      final isHttpsDowngrade =
+          sourceBaseUri != null &&
+          sourceBaseUri.scheme.toLowerCase() == 'https' &&
+          effectiveUri.scheme.toLowerCase() != 'https';
+      final isSameHostCrossPort =
+          sourceBaseUri != null &&
+          sourceBaseUri.host.isNotEmpty &&
+          effectiveUri.host.isNotEmpty &&
+          sourceBaseUri.host.toLowerCase() ==
+              effectiveUri.host.toLowerCase() &&
+          (sourceBaseUri.hasPort
+                  ? sourceBaseUri.port
+                  : (sourceBaseUri.scheme.toLowerCase() == 'https'
+                        ? 443
+                        : 80)) !=
+              (effectiveUri.hasPort
+                  ? effectiveUri.port
+                  : (effectiveUri.scheme.toLowerCase() == 'https' ? 443 : 80));
+
+      final allowCookieLookup = isSessionSource
+          ? sameOrigin
+          : (effectiveUri.host.isNotEmpty &&
+                !isHttpsDowngrade &&
+                !isSameHostCrossPort);
+      if (allowCookieLookup) {
         final cookie = _cookieStore.cookieHeaderFor(
           source: source,
           uri: effectiveUri,
@@ -310,20 +343,32 @@ class BookSourceService {
           headers['Cookie'] = cookie;
         }
       }
-      if (SourceAuthPolicy.allowsBasicAuth(source) &&
-          SourceAuthPolicy.allowsSameOriginCredentials(source, effectiveUri)) {
+      if (SourceAuthPolicy.allowsBasicAuth(source) && sameOrigin) {
         final raw = '${source.authUsername.trim()}:${source.authPassword}';
         headers['Authorization'] = 'Basic ${base64Encode(utf8.encode(raw))}';
       }
     }
     if (extraHeaders != null && extraHeaders.isNotEmpty) {
+      final effectiveUri = targetUri ?? Uri();
+      final stripCredsFromExtra =
+          stripSourceCredentials ||
+          (isSessionSource &&
+              !SourceAuthPolicy.allowsSameOriginCredentials(
+                source,
+                effectiveUri,
+              ));
       for (final entry in extraHeaders.entries) {
         final key = entry.key.trim();
         final value = entry.value.trim();
         if (key.isEmpty || value.isEmpty) continue;
         final lower = key.toLowerCase();
         if (lower == 'user-agent') continue;
-        if (stripSourceCredentials &&
+        if (isSessionSource &&
+            lower == 'authorization' &&
+            value.toLowerCase().startsWith('basic ')) {
+          continue;
+        }
+        if (stripCredsFromExtra &&
             (lower == 'cookie' ||
                 lower == 'authorization' ||
                 lower == 'origin' ||
@@ -694,10 +739,20 @@ class BookSourceService {
             hop < maxRedirects) {
           final nextUri = currentUri.resolve(location);
           onBeforeRedirect?.call(nextUri);
-          // If a redirect moves away from the source's origin, strip all
-          // source credentials on subsequent hops.
-          if (source != null &&
-              !SourceAuthPolicy.allowsSameOriginCredentials(source, nextUri)) {
+          // If a redirect moves away from the source's origin (or downgrades
+          // HTTPS -> HTTP / changes port even when source == null), latch
+          // credential stripping for all subsequent hops (B · P1-03).
+          if ((source != null &&
+                  !SourceAuthPolicy.allowsSameOriginCredentials(
+                    source,
+                    nextUri,
+                  )) ||
+              !SourceIdentity.hasSameOriginHost(
+                currentUri.toString(),
+                nextUri.toString(),
+              ) ||
+              (currentUri.scheme.toLowerCase() == 'https' &&
+                  nextUri.scheme.toLowerCase() != 'https')) {
             currentStripCreds = true;
           }
           if (response.statusCode == 303 ||
@@ -934,7 +989,8 @@ class BookSourceService {
   }
 
   /// Probes an image URL with its already-resolved N5 [ResolvedImageRequest]
-  /// headers to verify cover/page loading (Referer, UA, scoped Cookie).
+  /// headers to verify cover/page loading (Referer, UA, scoped Cookie) while
+  /// enforcing manual per-hop redirect credential isolation (B · P1-03).
   Future<DiagnosticImageProbe> probeImageForDiagnostics(
     ResolvedImageRequest resolved, {
     RequestToken? token,
@@ -946,38 +1002,81 @@ class BookSourceService {
     final effectiveToken = token ?? RequestToken(timeout: timeout);
     effectiveToken.throwIfCancelled();
     effectiveToken.throwIfTimedOut();
-    final uri = Uri.parse(resolved.url);
-    final hopTimeout = _requireBudget(effectiveToken, timeout);
 
-    final request =
-        http.AbortableRequest(
-            'GET',
-            uri,
-            abortTrigger: effectiveToken.onCancelled,
-          )
-          ..followRedirects = true
-          ..headers.addAll(resolved.headers);
+    var currentUri = Uri.parse(resolved.url);
+    var strippedByRedirect = false;
+    const maxRedirects = 6;
 
     try {
-      final streamed = await _raceAbortOrTimeout(
-        _client.send(request),
-        token: effectiveToken,
-        timeout: hopTimeout,
-        isTimedOut: () => effectiveToken.remainingTimeout == Duration.zero,
-      );
-      final streamBudget = _requireBudget(effectiveToken, timeout);
-      final bytes = await _readStreamBytesBounded(
-        streamed,
-        token: effectiveToken,
-        timeout: streamBudget,
-      );
-      effectiveToken.throwIfCancelled();
-      return DiagnosticImageProbe(
-        statusCode: streamed.statusCode,
-        contentType: streamed.headers['content-type'] ?? '',
-        byteLength: bytes.length,
-        looksLikeImage: MediaFormatUtils.isLikelyImageBytes(bytes),
-      );
+      for (var hop = 0; ; hop++) {
+        effectiveToken.throwIfCancelled();
+        effectiveToken.throwIfTimedOut();
+        final hopTimeout = _requireBudget(effectiveToken, timeout);
+        final hopHeaders = resolved.headersForHop(
+          currentUri,
+          stripCredentials: strippedByRedirect,
+        );
+
+        final request =
+            http.AbortableRequest(
+                'GET',
+                currentUri,
+                abortTrigger: effectiveToken.onCancelled,
+              )
+              ..followRedirects = false
+              ..headers.addAll(hopHeaders);
+
+        final streamed = await _raceAbortOrTimeout(
+          _client.send(request),
+          token: effectiveToken,
+          timeout: hopTimeout,
+          isTimedOut: () => effectiveToken.remainingTimeout == Duration.zero,
+        );
+
+        final code = streamed.statusCode;
+        final location = streamed.headers['location']?.trim();
+        final isRedirect =
+            code == 301 ||
+            code == 302 ||
+            code == 303 ||
+            code == 307 ||
+            code == 308;
+        if (isRedirect &&
+            location != null &&
+            location.isNotEmpty &&
+            hop < maxRedirects) {
+          await streamed.stream.drain<void>();
+          final nextUri = currentUri.resolve(location);
+          final nextScheme = nextUri.scheme.toLowerCase();
+          if (nextScheme != 'http' && nextScheme != 'https') {
+            throw SourceSecurityException('图片重定向协议非法：$nextScheme');
+          }
+          if (!SourceIdentity.hasSameOriginHost(
+                currentUri.toString(),
+                nextUri.toString(),
+              ) ||
+              (currentUri.scheme.toLowerCase() == 'https' &&
+                  nextScheme != 'https')) {
+            strippedByRedirect = true;
+          }
+          currentUri = nextUri;
+          continue;
+        }
+
+        final streamBudget = _requireBudget(effectiveToken, timeout);
+        final bytes = await _readStreamBytesBounded(
+          streamed,
+          token: effectiveToken,
+          timeout: streamBudget,
+        );
+        effectiveToken.throwIfCancelled();
+        return DiagnosticImageProbe(
+          statusCode: streamed.statusCode,
+          contentType: streamed.headers['content-type'] ?? '',
+          byteLength: bytes.length,
+          looksLikeImage: MediaFormatUtils.isLikelyImageBytes(bytes),
+        );
+      }
     } on http.RequestAbortedException {
       throw RequestCancelledException(
         taskId: effectiveToken.taskId,
