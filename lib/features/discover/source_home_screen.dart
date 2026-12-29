@@ -69,6 +69,9 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
     final token = RequestToken(timeout: const Duration(seconds: 20));
     _activeLoadToken = token;
 
+    await ref.read(bookSourcesProvider.notifier).ready;
+    if (!mounted || gen != _loadGeneration || token.isCancelled) return;
+
     final liveSource = ref.read(bookSourcesByIdProvider)[widget.source.id];
     if (liveSource == null) {
       setState(() {
