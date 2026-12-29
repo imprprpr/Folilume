@@ -306,8 +306,8 @@ class AppUpdateService {
 
   static const String defaultRepoOwner = 'imprprpr';
   static const String defaultRepoName = 'Folilume';
-  static const String fallbackVersionName = '1.7.3';
-  static const int fallbackBuildNumber = 18;
+  static const String fallbackVersionName = '1.7.4';
+  static const int fallbackBuildNumber = 19;
   static const String releasesPageUrl =
       'https://github.com/$defaultRepoOwner/$defaultRepoName/releases';
   static const MethodChannel _channel = MethodChannel('lumina_read/app_update');

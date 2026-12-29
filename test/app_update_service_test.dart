@@ -168,6 +168,37 @@ void main() {
   });
 
   group('GitHub Release check, SHA-256 verification, and cancellable download', () {
+    test('v1.7.3+18 finds the v1.7.4+19 universal release and skips QA packages', () async {
+      expect(AppUpdateService.fallbackVersionName, '1.7.4');
+      expect(AppUpdateService.fallbackBuildNumber, 19);
+      const apk = 'Folilume-v1.7.4+19.apk';
+      final service = AppUpdateService(
+        appInfoLoader: () async => const InstalledAppInfo(
+          versionName: '1.7.3',
+          buildNumber: 18,
+          packageName: 'com.luminaread.lumina_read',
+          platformName: 'android',
+          supportedAbis: ['arm64-v8a'],
+        ),
+        client: MockClient((request) async => http.Response(jsonEncode({
+          'tag_name': 'v1.7.4',
+          'name': 'Folilume v1.7.4',
+          'assets': [
+            for (final name in ['Folilume-v1.7.4+19-qa174.apk', apk, 'SHA256SUMS.txt'])
+              {
+                'name': name,
+                'browser_download_url': 'https://github.com/imprprpr/Folilume/releases/download/v1.7.4/${Uri.encodeComponent(name)}',
+                'size': 82000000,
+              },
+          ],
+        }), 200)),
+      );
+      final result = await service.checkForUpdates();
+      expect(result.status, UpdateCheckStatus.updateAvailable);
+      expect(result.latestRelease?.matchedAsset?.name, apk);
+      expect(result.latestRelease?.version.displayLabel, 'v1.7.4+19');
+    });
+
     test('v1.7.2 finds the v1.7.3 universal release and ignores QA packages', () async {
       const apk = 'Folilume-v1.7.3+18.apk';
       final service = AppUpdateService(

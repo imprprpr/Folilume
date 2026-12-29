@@ -210,6 +210,14 @@ flutter test --no-pub -r expanded test/benchmarks/v160_baseline_bench_test.dart
 
 ## 版本演进
 
+### v1.7.4+19
+
+- 将特殊会话书源（Z-Library eAPI）独立拆分至 `lib/core/sources/adapters/`，并抽出与封面加载共用的无副作用识别及认证策略 `SourceAuthPolicy`。
+- 修复清除会话/切号/停用/删除后迟到登录响应重新写入 Cookie 的会话版本竞态，强制会话 Cookie 仅在 HTTPS 传输且拦截明文 HTTP 登录与降级重定向。
+- 修复封面请求对会话登录源错误派生 Basic Authorization 的问题，同时保留普通 Basic 书源与合法同源会话。
+- 收紧特殊书源识别规则，避免普通 customJson 书源因 URL 路径或查询串文本被误判切流。
+- 统一校验直返与二跳电子书下载内容（拦截 200 登录页 HTML、伪装 MIME、错误 JSON、空内容与截断文件），并让 POST、流读取、补全与下载共享调用方剩余超时预算和底层中止机制。
+
 ### v1.7.3+18
 
 - 发现页新增「找图源」，可按名称、分组或域名在本地筛选。全局模式可进入图源首页，单源模式可直接选用，选中项会显示在标签栏首位。
