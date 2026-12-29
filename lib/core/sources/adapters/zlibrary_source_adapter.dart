@@ -324,6 +324,11 @@ class ZLibrarySourceAdapter {
     validateScope();
 
     final response = firstDetailed.response;
+    if (response.statusCode == 206) {
+      throw const InvalidBookPayloadException(
+        '下载返回了分段响应 (HTTP 206 Partial Content)，非完整电子书文件',
+      );
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception('Z-Library 下载接口失败 (HTTP ${response.statusCode})');
     }
@@ -384,7 +389,7 @@ class ZLibrarySourceAdapter {
       validateScope();
 
       final fileResponse = fileDetailed.response;
-      BookPayloadValidator.validate(
+      await BookPayloadValidator.validateAsync(
         bytes: fileResponse.bodyBytes,
         statusCode: fileResponse.statusCode,
         contentType: fileResponse.headers['content-type'] ?? '',
@@ -395,13 +400,15 @@ class ZLibrarySourceAdapter {
         declaredContentLength: int.tryParse(
           fileResponse.headers['content-length'] ?? '',
         ),
+        contentRange: fileResponse.headers['content-range'],
+        contentEncoding: fileResponse.headers['content-encoding'],
       );
       validateScope();
       return fileResponse.bodyBytes;
     }
 
     // Direct binary/book payload response (also validated identically!).
-    BookPayloadValidator.validate(
+    await BookPayloadValidator.validateAsync(
       bytes: bytes,
       statusCode: response.statusCode,
       contentType: response.headers['content-type'] ?? '',
@@ -411,6 +418,8 @@ class ZLibrarySourceAdapter {
       declaredContentLength: int.tryParse(
         response.headers['content-length'] ?? '',
       ),
+      contentRange: response.headers['content-range'],
+      contentEncoding: response.headers['content-encoding'],
     );
     validateScope();
     return bytes;

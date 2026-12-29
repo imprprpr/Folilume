@@ -1289,10 +1289,15 @@ class BookSourceService {
           );
           scope?.validate();
           final response = detailed.response;
+          if (response.statusCode == 206) {
+            throw const InvalidBookPayloadException(
+              '下载返回了分段响应 (HTTP 206 Partial Content)，非完整电子书文件',
+            );
+          }
           if (response.statusCode < 200 || response.statusCode >= 300) {
             throw Exception('下载失败 (HTTP ${response.statusCode})');
           }
-          BookPayloadValidator.validate(
+          await BookPayloadValidator.validateAsync(
             bytes: response.bodyBytes,
             statusCode: response.statusCode,
             contentType: response.headers['content-type'] ?? '',
@@ -1304,6 +1309,8 @@ class BookSourceService {
             declaredContentLength: int.tryParse(
               response.headers['content-length'] ?? '',
             ),
+            contentRange: response.headers['content-range'],
+            contentEncoding: response.headers['content-encoding'],
           );
           scope?.validate();
           return response.bodyBytes;

@@ -1,7 +1,12 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:xml/xml.dart';
+
+import '../../parsers/archive_entry_bytes.dart';
+import '../../parsers/media_format_utils.dart';
 
 /// Thrown when a downloaded payload fails HTTP, MIME, size, truncation, or
 /// structural book format validation (C · P2-01).
@@ -14,6 +19,44 @@ class InvalidBookPayloadException implements Exception {
   String toString() => 'InvalidBookPayloadException: $message';
 }
 
+class _PayloadValidationRequest {
+  const _PayloadValidationRequest({
+    required this.bytes,
+    required this.statusCode,
+    required this.contentType,
+    required this.expectedExtension,
+    required this.contentDisposition,
+    required this.declaredContentLength,
+    required this.contentRange,
+    required this.contentEncoding,
+    required this.maxBytes,
+  });
+
+  final Uint8List bytes;
+  final int statusCode;
+  final String contentType;
+  final String? expectedExtension;
+  final String? contentDisposition;
+  final int? declaredContentLength;
+  final String? contentRange;
+  final String? contentEncoding;
+  final int maxBytes;
+}
+
+void _validatePayloadIsolateEntry(_PayloadValidationRequest req) {
+  BookPayloadValidator.validate(
+    bytes: req.bytes,
+    statusCode: req.statusCode,
+    contentType: req.contentType,
+    expectedExtension: req.expectedExtension,
+    contentDisposition: req.contentDisposition,
+    declaredContentLength: req.declaredContentLength,
+    contentRange: req.contentRange,
+    contentEncoding: req.contentEncoding,
+    maxBytes: req.maxBytes,
+  );
+}
+
 /// Validates downloaded book bytes before returning them to callers or writing
 /// anything into the local library vault.
 ///
@@ -24,9 +67,75 @@ class BookPayloadValidator {
   /// Upper sanity bound (512 MB) preventing runaway/abnormal payload buffering.
   static const int defaultMaxBytes = 512 * 1024 * 1024;
 
+  /// Payloads at or above 2 MiB are validated in a background isolate via
+  /// [validateAsync] so UI animations and scroll frames remain uninterrupted.
+  static const int isolateOffloadThresholdBytes = 2 * 1024 * 1024;
+
+  /// Full-archive CRC verification threshold (4 MiB). Larger ZIP containers
+  /// use lazy Central Directory parsing plus bounded structural/sample entry
+  /// decompression to avoid multi-hundred-MB memory spikes.
+  static const int _fullZipVerifyMaxBytes = 4 * 1024 * 1024;
+  static const int _fullZipVerifyMaxUncompressedBytes = 32 * 1024 * 1024;
+  static const int _maxXmlMetadataEntryBytes = 8 * 1024 * 1024;
+  static const int _maxSampleMediaEntryBytes = 32 * 1024 * 1024;
+
   static const Set<String> _zipContainerExts = {'epub', 'cbz', 'docx', 'zip'};
   static const Set<String> _textExts = {'txt', 'md'};
   static const Set<String> _htmlExts = {'html', 'htm', 'xhtml'};
+  static const Set<String> _comicImageExts = {
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.gif',
+    '.bmp',
+    '.avif',
+    '.heic',
+    '.heif',
+  };
+
+  /// Async wrapper that offloads large payloads (`>= 2 MiB`) to a background
+  /// isolate while keeping small payloads zero-overhead inline.
+  static Future<void> validateAsync({
+    required Uint8List bytes,
+    required int statusCode,
+    String contentType = '',
+    String? expectedExtension,
+    String? contentDisposition,
+    int? declaredContentLength,
+    String? contentRange,
+    String? contentEncoding,
+    int maxBytes = defaultMaxBytes,
+  }) async {
+    if (bytes.length >= isolateOffloadThresholdBytes) {
+      await compute(
+        _validatePayloadIsolateEntry,
+        _PayloadValidationRequest(
+          bytes: bytes,
+          statusCode: statusCode,
+          contentType: contentType,
+          expectedExtension: expectedExtension,
+          contentDisposition: contentDisposition,
+          declaredContentLength: declaredContentLength,
+          contentRange: contentRange,
+          contentEncoding: contentEncoding,
+          maxBytes: maxBytes,
+        ),
+      );
+      return;
+    }
+    validate(
+      bytes: bytes,
+      statusCode: statusCode,
+      contentType: contentType,
+      expectedExtension: expectedExtension,
+      contentDisposition: contentDisposition,
+      declaredContentLength: declaredContentLength,
+      contentRange: contentRange,
+      contentEncoding: contentEncoding,
+      maxBytes: maxBytes,
+    );
+  }
 
   /// Validates [bytes] combined with HTTP status, response headers, and
   /// expected format. Throws [InvalidBookPayloadException] on invalid payloads.
@@ -37,8 +146,15 @@ class BookPayloadValidator {
     String? expectedExtension,
     String? contentDisposition,
     int? declaredContentLength,
+    String? contentRange,
+    String? contentEncoding,
     int maxBytes = defaultMaxBytes,
   }) {
+    if (statusCode == 206) {
+      throw const InvalidBookPayloadException(
+        '下载返回了分段响应 (HTTP 206 Partial Content)，非完整电子书文件',
+      );
+    }
     if (statusCode < 200 || statusCode >= 300 || statusCode == 204) {
       throw InvalidBookPayloadException('下载响应状态异常 (HTTP $statusCode)');
     }
@@ -50,7 +166,17 @@ class BookPayloadValidator {
         '下载文件体积超出允许上限（${bytes.length} 字节）',
       );
     }
-    if (declaredContentLength != null &&
+
+    final isCompressedTransfer = _hasTransportContentEncoding(contentEncoding);
+    if (contentRange != null && contentRange.trim().isNotEmpty) {
+      _validateContentRangeCompleteness(
+        contentRange,
+        actualBytes: bytes.length,
+        isCompressedTransfer: isCompressedTransfer,
+      );
+    }
+    if (!isCompressedTransfer &&
+        declaredContentLength != null &&
         declaredContentLength > 0 &&
         bytes.length < declaredContentLength) {
       throw InvalidBookPayloadException(
@@ -234,9 +360,7 @@ class BookPayloadValidator {
           throw const InvalidBookPayloadException('RTF 文件结构不完整或格式不匹配');
         }
       case 'cbt':
-        if (bytes.length < 512) {
-          throw const InvalidBookPayloadException('CBT 归档不完整或被截断');
-        }
+        _validateTar(bytes);
       default:
         if (_textExts.contains(ext)) {
           _validateTextContent(bytes);
@@ -288,6 +412,47 @@ class BookPayloadValidator {
     throw const InvalidBookPayloadException('下载内容无法识别为有效的电子书格式');
   }
 
+  static bool _hasTransportContentEncoding(String? contentEncoding) {
+    if (contentEncoding == null || contentEncoding.trim().isEmpty) return false;
+    final encodings = contentEncoding
+        .toLowerCase()
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty && e != 'identity');
+    return encodings.isNotEmpty;
+  }
+
+  static void _validateContentRangeCompleteness(
+    String rawHeader, {
+    required int actualBytes,
+    required bool isCompressedTransfer,
+  }) {
+    final trimmed = rawHeader.trim();
+    final match = RegExp(
+      r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (match == null) {
+      throw InvalidBookPayloadException(
+        '下载响应包含异常 Content-Range 头（$trimmed），拒绝视为完整文件',
+      );
+    }
+    final start = int.tryParse(match.group(1) ?? '');
+    final end = int.tryParse(match.group(2) ?? '');
+    final totalStr = match.group(3) ?? '*';
+    final total = totalStr == '*' ? null : int.tryParse(totalStr);
+    if (start == null ||
+        end == null ||
+        total == null ||
+        start != 0 ||
+        end + 1 < total ||
+        (!isCompressedTransfer && actualBytes < total)) {
+      throw InvalidBookPayloadException(
+        '下载响应为残缺分段内容（Content-Range: $trimmed），已拒绝导入',
+      );
+    }
+  }
+
   static void _validateZipArchive(Uint8List bytes, {required String ext}) {
     if (!_startsWithZipSignature(bytes) || bytes.length < 22) {
       throw InvalidBookPayloadException(
@@ -299,39 +464,389 @@ class BookPayloadValidator {
         '${ext.toUpperCase()} 归档缺少结束目录记录，文件已截断',
       );
     }
+
     late final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes, verify: true);
+      final input = InputMemoryStream(bytes);
+      archive = ZipDecoder().decodeStream(input);
     } catch (_) {
       throw InvalidBookPayloadException(
-        '${ext.toUpperCase()} 归档解压校验失败，文件已损坏或截断',
+        '${ext.toUpperCase()} 归档目录解析失败，文件已损坏或截断',
       );
     }
+
     final files = archive.files.where((f) => f.isFile).toList(growable: false);
     if (files.isEmpty) {
       throw InvalidBookPayloadException('${ext.toUpperCase()} 归档不包含任何有效文件');
     }
 
-    if (ext == 'epub') {
-      final hasEpubStructure = files.any((f) {
-        final name = f.name.toLowerCase();
-        return name == 'meta-inf/container.xml' ||
-            name == 'mimetype' ||
-            name.endsWith('.opf') ||
-            name.endsWith('.xhtml') ||
-            name.endsWith('.html');
-      });
-      if (!hasEpubStructure) {
-        throw const InvalidBookPayloadException('EPUB 归档缺少标准书籍结构');
+    final fileMap = <String, ArchiveFile>{};
+    var totalDeclaredUncompressed = 0;
+    for (final f in files) {
+      final normalized = _normalizeZipPath(f.name);
+      if (normalized == null) {
+        throw InvalidBookPayloadException(
+          '${ext.toUpperCase()} 归档包含非法越界路径：${f.name}',
+        );
       }
-    } else if (ext == 'docx') {
-      final hasDocxStructure = files.any((f) {
-        final name = f.name.toLowerCase();
-        return name == '[content_types].xml' || name == 'word/document.xml';
-      });
-      if (!hasDocxStructure) {
-        throw const InvalidBookPayloadException('DOCX 归档缺少标准文档结构');
+      totalDeclaredUncompressed += f.size;
+      fileMap[normalized.toLowerCase()] = f;
+    }
+
+    // For small archives (<= 4 MiB compressed and <= 32 MiB uncompressed),
+    // verify full ZIP CRC32 integrity to catch even single-bit corruption.
+    if (bytes.length <= _fullZipVerifyMaxBytes &&
+        totalDeclaredUncompressed <= _fullZipVerifyMaxUncompressedBytes) {
+      try {
+        ZipDecoder().decodeBytes(bytes, verify: true);
+      } catch (_) {
+        throw InvalidBookPayloadException(
+          '${ext.toUpperCase()} 归档解压校验失败，文件已损坏或截断',
+        );
       }
+    }
+
+    switch (ext) {
+      case 'epub':
+        _validateEpubStructure(
+          fileMap,
+          verifyTailSpine: bytes.length > _fullZipVerifyMaxBytes,
+        );
+      case 'docx':
+        _validateDocxStructure(fileMap);
+      case 'cbz':
+        _validateCbzStructure(files);
+      default:
+        // Generic ZIP: ensure at least first & last entries decompress cleanly.
+        _readBoundedZipEntry(
+          files.first,
+          maxBytes: _maxSampleMediaEntryBytes,
+          label: 'ZIP 首文件',
+        );
+        if (files.length > 1) {
+          _readBoundedZipEntry(
+            files.last,
+            maxBytes: _maxSampleMediaEntryBytes,
+            label: 'ZIP 末文件',
+          );
+        }
+    }
+  }
+
+  static void _validateEpubStructure(
+    Map<String, ArchiveFile> fileMap, {
+    required bool verifyTailSpine,
+  }) {
+    final mimetypeEntry = fileMap['mimetype'];
+    if (mimetypeEntry != null) {
+      if (mimetypeEntry.size > 256) {
+        throw const InvalidBookPayloadException('EPUB mimetype 声明异常');
+      }
+      final mimeBytes = _readBoundedZipEntry(
+        mimetypeEntry,
+        maxBytes: 256,
+        label: 'EPUB mimetype',
+      );
+      final declared = utf8.decode(mimeBytes, allowMalformed: true).trim();
+      if (declared != 'application/epub+zip') {
+        throw const InvalidBookPayloadException('EPUB mimetype 标识无效');
+      }
+    }
+
+    final containerEntry = fileMap['meta-inf/container.xml'];
+    if (containerEntry == null) {
+      throw const InvalidBookPayloadException(
+        'EPUB 缺少 META-INF/container.xml 容器清单，拒绝导入伪装归档',
+      );
+    }
+    final containerBytes = _readBoundedZipEntry(
+      containerEntry,
+      maxBytes: 1024 * 1024,
+      label: 'META-INF/container.xml',
+    );
+    late final XmlDocument containerXml;
+    try {
+      containerXml = XmlDocument.parse(
+        utf8.decode(containerBytes, allowMalformed: false),
+      );
+    } catch (_) {
+      throw const InvalidBookPayloadException(
+        'EPUB META-INF/container.xml XML 结构损坏',
+      );
+    }
+
+    String? rawOpfPath;
+    for (final el in containerXml.descendants.whereType<XmlElement>()) {
+      if (el.name.local.toLowerCase() != 'rootfile') continue;
+      final fullPath = el.getAttribute('full-path')?.trim() ?? '';
+      if (fullPath.isEmpty) continue;
+      final mediaType = el.getAttribute('media-type')?.trim().toLowerCase();
+      if (mediaType == 'application/oebps-package+xml') {
+        rawOpfPath = fullPath;
+        break;
+      }
+      rawOpfPath ??= fullPath;
+    }
+    if (rawOpfPath == null || rawOpfPath.isEmpty) {
+      throw const InvalidBookPayloadException(
+        'EPUB container.xml 缺少有效的 rootfile full-path 指向',
+      );
+    }
+
+    String decodedOpfPath;
+    try {
+      decodedOpfPath = Uri.decodeFull(rawOpfPath);
+    } catch (_) {
+      decodedOpfPath = rawOpfPath;
+    }
+    final normalizedOpfPath = _normalizeZipPath(decodedOpfPath);
+    if (normalizedOpfPath == null) {
+      throw const InvalidBookPayloadException('EPUB OPF 路径包含非法越界段');
+    }
+
+    final opfEntry = fileMap[normalizedOpfPath.toLowerCase()];
+    if (opfEntry == null) {
+      throw const InvalidBookPayloadException('EPUB 缺少 container.xml 指向的 OPF 清单文件');
+    }
+    final opfBytes = _readBoundedZipEntry(
+      opfEntry,
+      maxBytes: _maxXmlMetadataEntryBytes,
+      label: 'OPF 清单',
+    );
+    late final XmlDocument opfXml;
+    try {
+      opfXml = XmlDocument.parse(utf8.decode(opfBytes, allowMalformed: true));
+    } catch (_) {
+      throw const InvalidBookPayloadException('EPUB OPF 清单 XML 解析失败');
+    }
+    if (opfXml.rootElement.name.local.toLowerCase() != 'package') {
+      throw const InvalidBookPayloadException('EPUB OPF 根节点不是有效的 package 定义');
+    }
+
+    final manifest = <String, String>{};
+    for (final item in opfXml.descendants.whereType<XmlElement>()) {
+      if (item.name.local.toLowerCase() != 'item') continue;
+      final id = item.getAttribute('id')?.trim();
+      final href = item.getAttribute('href')?.trim();
+      if (id == null || id.isEmpty || href == null || href.isEmpty) continue;
+      manifest[id] = href;
+    }
+    if (manifest.isEmpty) {
+      throw const InvalidBookPayloadException('EPUB OPF 清单缺少有效 manifest 资源项');
+    }
+
+    final opfDir = p.posix.dirname(normalizedOpfPath);
+    final resolvedSpineEntries = <ArchiveFile>[];
+    var spineRefCount = 0;
+    for (final ref in opfXml.descendants.whereType<XmlElement>()) {
+      if (ref.name.local.toLowerCase() != 'itemref') continue;
+      final idref = ref.getAttribute('idref')?.trim();
+      if (idref == null || idref.isEmpty) continue;
+      spineRefCount++;
+      final href = manifest[idref];
+      if (href == null) continue;
+      final cleanHref = href.split('#').first.split('?').first.trim();
+      if (cleanHref.isEmpty) continue;
+      String decodedHref;
+      try {
+        decodedHref = Uri.decodeFull(cleanHref);
+      } catch (_) {
+        decodedHref = cleanHref;
+      }
+      final resolved = _resolveRelativeZipPath(opfDir, decodedHref);
+      if (resolved == null) continue;
+      final entry = fileMap[resolved.toLowerCase()];
+      if (entry != null) {
+        resolvedSpineEntries.add(entry);
+      }
+    }
+    if (spineRefCount == 0 || resolvedSpineEntries.isEmpty) {
+      throw const InvalidBookPayloadException(
+        'EPUB OPF spine 未指向归档内任何可读章节文档',
+      );
+    }
+
+    // Verify first readable spine document actually decompresses cleanly and
+    // is non-empty (and last spine item on large archives).
+    final firstBytes = _readBoundedZipEntry(
+      resolvedSpineEntries.first,
+      maxBytes: _maxXmlMetadataEntryBytes,
+      label: 'EPUB 首个章节资源',
+    );
+    if (firstBytes.isEmpty) {
+      throw const InvalidBookPayloadException('EPUB 首个章节资源为空');
+    }
+    if (verifyTailSpine && resolvedSpineEntries.length > 1) {
+      final lastBytes = _readBoundedZipEntry(
+        resolvedSpineEntries.last,
+        maxBytes: _maxXmlMetadataEntryBytes,
+        label: 'EPUB 末尾章节资源',
+      );
+      if (lastBytes.isEmpty) {
+        throw const InvalidBookPayloadException('EPUB 末尾章节资源为空');
+      }
+    }
+  }
+
+  static void _validateDocxStructure(Map<String, ArchiveFile> fileMap) {
+    final contentTypes = fileMap['[content_types].xml'];
+    final document = fileMap['word/document.xml'];
+    if (contentTypes == null || document == null) {
+      throw const InvalidBookPayloadException(
+        'DOCX 归档缺少必需的 [Content_Types].xml 或 word/document.xml 结构',
+      );
+    }
+    try {
+      final ctBytes = _readBoundedZipEntry(
+        contentTypes,
+        maxBytes: _maxXmlMetadataEntryBytes,
+        label: 'DOCX [Content_Types].xml',
+      );
+      final ctDoc = XmlDocument.parse(
+        utf8.decode(ctBytes, allowMalformed: false),
+      );
+      if (ctDoc.rootElement.name.local.toLowerCase() != 'types') {
+        throw const FormatException('invalid content types root');
+      }
+      final docBytes = _readBoundedZipEntry(
+        document,
+        maxBytes: _maxXmlMetadataEntryBytes,
+        label: 'DOCX word/document.xml',
+      );
+      final xmlDoc = XmlDocument.parse(
+        utf8.decode(docBytes, allowMalformed: true),
+      );
+      if (xmlDoc.rootElement.name.local.toLowerCase() != 'document') {
+        throw const FormatException('invalid document root');
+      }
+    } on InvalidBookPayloadException {
+      rethrow;
+    } catch (_) {
+      throw const InvalidBookPayloadException('DOCX 核心 XML 文档解析失败');
+    }
+  }
+
+  static void _validateCbzStructure(List<ArchiveFile> files) {
+    final imageEntries = files.where((f) {
+      final lower = f.name.replaceAll('\\', '/').toLowerCase();
+      if (lower.startsWith('__macosx/') ||
+          lower.contains('/__macosx/') ||
+          p.posix.basename(lower).startsWith('._')) {
+        return false;
+      }
+      final ext = p.posix.extension(lower);
+      return _comicImageExts.contains(ext);
+    }).toList(growable: false);
+
+    if (imageEntries.isEmpty) {
+      throw const InvalidBookPayloadException('CBZ 归档不包含任何可识别的漫画图片文件');
+    }
+
+    final firstBytes = _readBoundedZipEntry(
+      imageEntries.first,
+      maxBytes: _maxSampleMediaEntryBytes,
+      label: 'CBZ 首页图片',
+    );
+    if (!MediaFormatUtils.isLikelyImageBytes(firstBytes)) {
+      throw const InvalidBookPayloadException('CBZ 首页图片数据损坏或非有效图片格式');
+    }
+    if (imageEntries.length > 1) {
+      final lastBytes = _readBoundedZipEntry(
+        imageEntries.last,
+        maxBytes: _maxSampleMediaEntryBytes,
+        label: 'CBZ 末页图片',
+      );
+      if (!MediaFormatUtils.isLikelyImageBytes(lastBytes)) {
+        throw const InvalidBookPayloadException('CBZ 末页图片数据损坏或非有效图片格式');
+      }
+    }
+  }
+
+  static Uint8List _readBoundedZipEntry(
+    ArchiveFile entry, {
+    required int maxBytes,
+    required String label,
+  }) {
+    if (entry.size > maxBytes) {
+      throw InvalidBookPayloadException('$label 单项解压体积超过安全上限');
+    }
+    late final Uint8List data;
+    try {
+      data = readEntryBytes(entry);
+    } catch (_) {
+      throw InvalidBookPayloadException('$label 解压失败，归档已损坏或截断');
+    }
+    if (data.length > maxBytes) {
+      throw InvalidBookPayloadException('$label 实际解压体积超过安全上限');
+    }
+    if (entry.crc32 != 0 && getCrc32(data) != entry.crc32) {
+      throw InvalidBookPayloadException('$label CRC32 校验不匹配，归档数据已损坏');
+    }
+    return data;
+  }
+
+  static String? _normalizeZipPath(String rawPath) {
+    final replaced = rawPath.replaceAll('\\', '/').trim();
+    if (replaced.isEmpty || replaced.startsWith('/')) return null;
+    if (RegExp(r'^[a-zA-Z]:').hasMatch(replaced)) return null;
+    final parts = <String>[];
+    for (final seg in replaced.split('/')) {
+      if (seg.isEmpty || seg == '.') continue;
+      if (seg == '..') return null;
+      parts.add(seg);
+    }
+    if (parts.isEmpty) return null;
+    return parts.join('/');
+  }
+
+  static String? _resolveRelativeZipPath(String baseDir, String relativeHref) {
+    final cleaned = relativeHref.replaceAll('\\', '/').trim();
+    if (cleaned.isEmpty) return null;
+    final joined = (baseDir.isEmpty || baseDir == '.')
+        ? cleaned
+        : p.posix.normalize(p.posix.join(baseDir, cleaned));
+    return _normalizeZipPath(joined);
+  }
+
+  static void _validateTar(Uint8List bytes) {
+    if (bytes.length < 512) {
+      throw const InvalidBookPayloadException('CBT/TAR 归档不完整或被截断');
+    }
+    var anyNonZero = false;
+    for (var i = 0; i < 512; i++) {
+      if (bytes[i] != 0) {
+        anyNonZero = true;
+        break;
+      }
+    }
+    if (!anyNonZero) {
+      throw const InvalidBookPayloadException('CBT/TAR 首块为空，非有效 TAR 归档');
+    }
+
+    // Parse octal checksum stored at bytes [148..156].
+    final rawChecksumField = String.fromCharCodes(
+      bytes.sublist(148, 156).takeWhile((b) => b != 0),
+    ).trim();
+    final storedChecksum = int.tryParse(rawChecksumField, radix: 8);
+    if (storedChecksum == null) {
+      throw const InvalidBookPayloadException('CBT/TAR 头部校验和格式无效');
+    }
+
+    var unsignedSum = 0;
+    var signedSum = 0;
+    for (var i = 0; i < 512; i++) {
+      final b = (i >= 148 && i < 156) ? 0x20 : bytes[i];
+      unsignedSum += b;
+      signedSum += b >= 128 ? b - 256 : b;
+    }
+    if (storedChecksum != unsignedSum && storedChecksum != signedSum) {
+      throw const InvalidBookPayloadException('CBT/TAR 头部校验和不匹配，非有效 TAR 容器');
+    }
+
+    // Require a non-empty valid filename in [0..100].
+    final nameBytes = bytes.sublist(0, 100).takeWhile((b) => b != 0).toList();
+    if (nameBytes.isEmpty) {
+      throw const InvalidBookPayloadException('CBT/TAR 归档首项缺少有效文件名');
     }
   }
 
