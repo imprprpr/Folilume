@@ -122,16 +122,26 @@ class SourceAuthPolicy {
     return null;
   }
 
+  static final RegExp _singleDnsLabelRegex = RegExp(
+    r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$',
+  );
+
   /// Classifies whether [source] belongs to a specialized adapter.
   ///
   /// Priority:
-  /// 1. Explicit `ruleJson["engine"]` declaration (`"zlibrary"`).
-  ///    If `ruleJson` is non-empty and malformed, or specifies a different
-  ///    non-empty engine, returns `null` (never guesses).
-  /// 2. Strict legacy compatibility ONLY when `ruleJson` has no `engine` key:
-  ///    requires `https://` baseUrl whose host is an exact known Z-Library
-  ///    apex domain (or direct subdomain) AND a same-origin `searchUrlTemplate`
-  ///    whose path starts with `/eapi/book/`.
+  /// 1. Explicit `ruleJson["engine"]` key:
+  ///    - If `ruleJson` is non-empty and malformed (or not a JSON object),
+  ///      returns `null` (never guesses).
+  ///    - If the `"engine"` key is PRESENT at all, ONLY an exact string value
+  ///      `"zlibrary"` (case-insensitive, trimmed) routes to the specialized
+  ///      adapter. Empty string `""`, whitespace, `null`, non-string values,
+  ///      or any other engine name MUST stay on the ordinary customJson path
+  ///      and NEVER fall back to legacy heuristics (E · P1-04).
+  /// 2. Strict legacy compatibility ONLY when `ruleJson` has NO `"engine"` key:
+  ///    requires an `https://` `baseUrl` (no userinfo, valid port) whose host
+  ///    is an exact allowlisted apex domain OR a single-label direct subdomain
+  ///    (rejecting multi-level subdomains such as `a.b.z-lib.org`) AND a
+  ///    same-origin `searchUrlTemplate` whose path starts with `/eapi/book/`.
   static SpecialSourceEngine? detectSpecialEngine(BookSource? source) {
     if (source == null || source.type != BookSourceType.customJson) {
       return null;
@@ -141,13 +151,18 @@ class SourceAuthPolicy {
     if (rawRule.isNotEmpty) {
       final config = tryParseRuleConfig(source);
       if (config == null) {
-        // Corrupted ruleJson must stay on ordinary path and never reroute.
+        // Corrupted or non-object ruleJson must stay on ordinary path.
         return null;
       }
       if (config.containsKey('engine')) {
-        final engine = (config['engine'] ?? '').toString().trim().toLowerCase();
-        if (engine == 'zlibrary') return SpecialSourceEngine.zlibrary;
-        if (engine.isNotEmpty) return null;
+        final rawEngine = config['engine'];
+        if (rawEngine is String &&
+            rawEngine.trim().toLowerCase() == 'zlibrary') {
+          return SpecialSourceEngine.zlibrary;
+        }
+        // Any other value (`""`, whitespace, `null`, non-string, other engine)
+        // explicitly opts out of legacy heuristic routing.
+        return null;
       }
     }
 
@@ -159,23 +174,41 @@ class SourceAuthPolicy {
   static bool isZLibrarySource(BookSource? source) =>
       detectSpecialEngine(source) == SpecialSourceEngine.zlibrary;
 
+  static bool _isStrictLegacyZLibraryHost(String host) {
+    for (final domain in _legacyZLibraryDomains) {
+      if (host == domain) return true;
+      final suffix = '.$domain';
+      if (host.endsWith(suffix)) {
+        final prefix = host.substring(0, host.length - suffix.length);
+        // Single-label direct subdomain ONLY: no nested dots (`a.b.z-lib.org`).
+        if (!prefix.contains('.') && _singleDnsLabelRegex.hasMatch(prefix)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   static bool _matchesStrictLegacyZLibrary(BookSource source) {
     final baseUri = Uri.tryParse(source.baseUrl.trim());
     if (baseUri == null ||
         baseUri.scheme.toLowerCase() != 'https' ||
-        baseUri.host.isEmpty) {
+        baseUri.host.isEmpty ||
+        baseUri.userInfo.isNotEmpty ||
+        (baseUri.hasPort && (baseUri.port < 1 || baseUri.port > 65535))) {
       return false;
     }
     final host = baseUri.host.toLowerCase();
-    final hostMatched = _legacyZLibraryDomains.any(
-      (domain) => host == domain || host.endsWith('.$domain'),
-    );
-    if (!hostMatched) return false;
+    if (!_isStrictLegacyZLibraryHost(host)) return false;
 
     final rawSearch = source.searchUrlTemplate.trim();
-    if (rawSearch.isEmpty) return false;
+    if (rawSearch.isEmpty || rawSearch.startsWith('//')) return false;
     final parsedSearch = Uri.tryParse(rawSearch);
-    if (parsedSearch == null) return false;
+    if (parsedSearch == null ||
+        parsedSearch.userInfo.isNotEmpty ||
+        parsedSearch.pathSegments.any((seg) => seg == '..')) {
+      return false;
+    }
 
     if (parsedSearch.hasScheme) {
       if (parsedSearch.scheme.toLowerCase() != 'https' ||
@@ -188,7 +221,6 @@ class SourceAuthPolicy {
       return parsedSearch.path.toLowerCase().startsWith('/eapi/book/');
     }
 
-    if (rawSearch.startsWith('//')) return false;
     return parsedSearch.path.toLowerCase().startsWith('/eapi/book/');
   }
 
