@@ -629,7 +629,7 @@ Future<BulkSourceImportReport?> runBulkSourceImportWithProgress({
   final executor = BulkSourceImportExecutor(
     store: ref.read(libraryStoreProvider),
     onSessionInvalidated: (sid) async {
-      ref.read(sourceCookieStoreProvider).clearSession(sid);
+      ref.read(bookSourceServiceProvider).clearSession(sid);
       await ref.read(mangaSourceEngineProvider).clearSession(sid);
       await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sid');
       await ref

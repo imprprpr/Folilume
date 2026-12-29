@@ -75,6 +75,8 @@ class BookSourceService {
        _cookieStore = cookieStore ?? SourceCookieStore(),
        _scheduler = scheduler ?? SourceRequestScheduler(),
        _ensureNetworkAllowed = ensureNetworkAllowed,
+       _hasPersistedSource = hasPersistedSource,
+       _isSessionScopeValid = isSessionScopeValid,
        _mangaEngine =
            mangaEngine ??
            MangaSourceEngine(
@@ -94,33 +96,85 @@ class BookSourceService {
   final SourceCookieStore _cookieStore;
   final SourceRequestScheduler _scheduler;
   final Future<bool> Function()? _ensureNetworkAllowed;
+  final bool Function(String sourceId)? _hasPersistedSource;
+  final bool Function(String sourceId, String expectedAccountKey)?
+      _isSessionScopeValid;
   final MangaSourceEngine _mangaEngine;
   late final ZLibrarySourceAdapter _zLibraryAdapter;
 
-  final Map<String, Set<RequestToken>> _activeTokensBySource =
-      <String, Set<RequestToken>>{};
+  final Map<String, Set<_TrackedTokenEntry>> _activeTokensBySource =
+      <String, Set<_TrackedTokenEntry>>{};
+  final Set<String> _deletedSourceIds = <String>{};
 
   SourceCookieStore get cookieStore => _cookieStore;
   SourceRequestScheduler get scheduler => _scheduler;
   MangaSourceEngine get mangaEngine => _mangaEngine;
 
   /// Clears runtime session cookies for [sourceId] without touching manual
-  /// config and cancels all in-flight Dart requests bound to [sourceId] so
-  /// stale responses cannot restore sessions or update UI (A · P1-01).
+  /// config and cancels all queued & in-flight Dart requests bound to
+  /// [sourceId] so stale responses cannot restore sessions or update UI
+  /// (A · P1-01).
   void clearSession(String sourceId) {
     _cookieStore.clearSession(sourceId);
     cancelRequestsForSource(sourceId, reason: 'session_cleared');
   }
 
-  /// Cancels all active in-flight Dart requests tracked for [sourceId]
-  /// (e.g. when disabling, deleting, or switching accounts on a source).
-  void cancelRequestsForSource(String sourceId, {String reason = 'source_changed'}) {
+  /// Marks [sourceId] as deleted, bumps its session epoch, and immediately
+  /// cancels all queued & in-flight requests so old tasks cannot run or revive.
+  void markSourceDeleted(String sourceId) {
     final trimmed = sourceId.trim();
     if (trimmed.isEmpty) return;
-    final tokens = _activeTokensBySource.remove(trimmed);
-    if (tokens == null || tokens.isEmpty) return;
-    for (final token in List<RequestToken>.from(tokens)) {
-      token.cancel(reason: reason);
+    _deletedSourceIds.add(trimmed);
+    _cookieStore.clearSession(trimmed);
+    cancelRequestsForSource(trimmed, reason: 'source_deleted');
+  }
+
+  /// Notifies the service that [sourceId] was freshly added (including
+  /// recreating a previously deleted ID). Clears its tombstone while bumping
+  /// epoch and cancelling any lingering pre-add tasks so old queued requests
+  /// can NEVER resurrect under the recreated ID.
+  void notifySourceAdded(String sourceId) {
+    final trimmed = sourceId.trim();
+    if (trimmed.isEmpty) return;
+    _deletedSourceIds.remove(trimmed);
+    _cookieStore.clearSession(trimmed);
+    cancelRequestsForSource(trimmed, reason: 'source_recreated');
+  }
+
+  /// Cancels all active queued & in-flight Dart requests tracked for [sourceId]
+  /// (e.g. when disabling, deleting, or switching accounts on a source).
+  void cancelRequestsForSource(
+    String sourceId, {
+    String reason = 'source_changed',
+  }) {
+    final trimmed = sourceId.trim();
+    if (trimmed.isEmpty) return;
+    final entries = _activeTokensBySource.remove(trimmed);
+    if (entries == null || entries.isEmpty) return;
+    for (final entry in List<_TrackedTokenEntry>.from(entries)) {
+      entry.token.cancel(reason: reason);
+    }
+  }
+
+  _TrackedTokenEntry? _registerSourceToken(
+    String? sourceId,
+    RequestToken token,
+  ) {
+    final key = sourceId?.trim() ?? '';
+    if (key.isEmpty) return null;
+    final entry = _TrackedTokenEntry(key, token);
+    _activeTokensBySource
+        .putIfAbsent(key, () => <_TrackedTokenEntry>{})
+        .add(entry);
+    return entry;
+  }
+
+  void _unregisterSourceToken(_TrackedTokenEntry? entry) {
+    if (entry == null) return;
+    final current = _activeTokensBySource[entry.sourceId];
+    current?.remove(entry);
+    if (current != null && current.isEmpty) {
+      _activeTokensBySource.remove(entry.sourceId);
     }
   }
 
@@ -129,19 +183,90 @@ class BookSourceService {
     RequestToken token,
     Future<T> Function() body,
   ) async {
-    final key = sourceId?.trim() ?? '';
-    if (key.isEmpty) return body();
-    final set = _activeTokensBySource.putIfAbsent(key, () => <RequestToken>{});
-    set.add(token);
+    final entry = _registerSourceToken(sourceId, token);
     try {
       return await body();
     } finally {
-      final current = _activeTokensBySource[key];
-      current?.remove(token);
-      if (current != null && current.isEmpty) {
-        _activeTokensBySource.remove(key);
+      _unregisterSourceToken(entry);
+    }
+  }
+
+  /// Synchronously binds source identity, session epoch, account fingerprint,
+  /// persistence scope, and an operation-scoped child [RequestToken] BEFORE the
+  /// first `await` or scheduler enqueue (A · P1-01).
+  SourceOperationScope _captureOperationScope(
+    BookSource source, {
+    required RequestToken? callerToken,
+    required Duration defaultTimeout,
+    required bool isTemporaryPreview,
+  }) {
+    final opToken = callerToken != null
+        ? callerToken.createChild()
+        : RequestToken(timeout: defaultTimeout);
+    final sourceId = source.id.trim();
+    final startEpoch = _cookieStore.sessionEpoch(sourceId);
+    final accountKey = SourceAuthPolicy.accountFingerprint(source);
+    final isSessionSource =
+        SourceAuthPolicy.authModeFor(source) == SourceAuthMode.sessionLogin;
+    final hasPersistenceHooks =
+        _hasPersistedSource != null || _isSessionScopeValid != null;
+    final wasDeleted = _deletedSourceIds.contains(sourceId);
+
+    // Explicitly distinguish temporary previews from persisted sources:
+    // - Session-login sources ALWAYS enforce persistence hooks unless explicitly
+    //   marked `isTemporaryPreview: true` (a deleted source must NEVER masquerade
+    //   as an unsaved preview).
+    // - Ordinary sources enforce persistence when currently persisted or marked
+    //   deleted, preserving standalone ad-hoc OPDS/JSON invocations in callers
+    //   without a source store.
+    final enforcePersistedScope =
+        !isTemporaryPreview &&
+        hasPersistenceHooks &&
+        (isSessionSource ||
+            wasDeleted ||
+            (_hasPersistedSource?.call(sourceId) ?? false));
+
+    void validate() {
+      opToken.throwIfCancelled();
+      opToken.throwIfTimedOut();
+      if (isSessionSource && _cookieStore.sessionEpoch(sourceId) != startEpoch) {
+        throw RequestCancelledException(
+          taskId: opToken.taskId,
+          reason: '会话已清理或变更，已放弃过期操作',
+        );
+      }
+      if (!isTemporaryPreview && _deletedSourceIds.contains(sourceId)) {
+        throw RequestCancelledException(
+          taskId: opToken.taskId,
+          reason: '书源已删除，已中止旧操作',
+        );
+      }
+      if (enforcePersistedScope) {
+        if (_hasPersistedSource != null && !_hasPersistedSource(sourceId)) {
+          throw RequestCancelledException(
+            taskId: opToken.taskId,
+            reason: '书源已不存在，已中止旧操作',
+          );
+        }
+        if (_isSessionScopeValid != null &&
+            !_isSessionScopeValid(sourceId, accountKey)) {
+          throw RequestCancelledException(
+            taskId: opToken.taskId,
+            reason: '书源状态或账号已变更，已中止旧操作',
+          );
+        }
       }
     }
+
+    return SourceOperationScope(
+      sourceId: sourceId,
+      startEpoch: startEpoch,
+      accountKey: accountKey,
+      enforcePersistedScope: enforcePersistedScope,
+      isTemporaryPreview: isTemporaryPreview,
+      token: opToken,
+      validate: validate,
+    );
   }
 
   @visibleForTesting
@@ -244,6 +369,7 @@ class BookSourceService {
     required bool stripSourceCredentials,
     required bool forceSecureCookies,
     int? expectedSessionEpoch,
+    void Function()? validateScope,
     void Function(Uri nextUri)? onBeforeRedirect,
     int? maxResponseBytes,
   }) => _sendWithSessionDetailed(
@@ -259,6 +385,7 @@ class BookSourceService {
     stripSourceCredentials: stripSourceCredentials,
     forceSecureCookies: forceSecureCookies,
     expectedSessionEpoch: expectedSessionEpoch,
+    validateScope: validateScope,
     onBeforeRedirect: onBeforeRedirect,
     maxResponseBytes: maxResponseBytes,
   );
@@ -272,6 +399,8 @@ class BookSourceService {
     required Duration timeout,
     RequestToken? token,
     bool allowRetry = true,
+    int? expectedSessionEpoch,
+    void Function()? validateScope,
   }) async {
     final result = await _getWithSessionDetailed(
       uri,
@@ -280,6 +409,8 @@ class BookSourceService {
       timeout: timeout,
       token: token,
       allowRetry: allowRetry,
+      expectedSessionEpoch: expectedSessionEpoch,
+      validateScope: validateScope,
     );
     return result.response;
   }
@@ -291,6 +422,8 @@ class BookSourceService {
     required Duration timeout,
     RequestToken? token,
     bool allowRetry = true,
+    int? expectedSessionEpoch,
+    void Function()? validateScope,
     int? maxResponseBytes,
   }) => _sendWithSessionDetailed(
     method: 'GET',
@@ -303,6 +436,8 @@ class BookSourceService {
     followRedirects: true,
     stripSourceCredentials: false,
     forceSecureCookies: false,
+    expectedSessionEpoch: expectedSessionEpoch,
+    validateScope: validateScope,
     maxResponseBytes: maxResponseBytes,
   );
 
@@ -329,21 +464,24 @@ class BookSourceService {
     bool stripSourceCredentials = false,
     bool forceSecureCookies = false,
     int? expectedSessionEpoch,
+    void Function()? validateScope,
     void Function(Uri nextUri)? onBeforeRedirect,
     int? maxResponseBytes,
   }) async {
-    if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
-      throw OfflineModeBlockedException();
-    }
     final effectiveToken = token ?? RequestToken(timeout: timeout);
 
     return _trackSourceToken(source?.id, effectiveToken, () async {
+      if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+        throw OfflineModeBlockedException();
+      }
       for (var attempt = 0; ; attempt++) {
         effectiveToken.throwIfCancelled();
         effectiveToken.throwIfTimedOut();
+        validateScope?.call();
         if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
           throw OfflineModeBlockedException();
         }
+        validateScope?.call();
 
         try {
           final detailed = await _sendWithRedirectsOnce(
@@ -358,6 +496,7 @@ class BookSourceService {
             stripSourceCredentials: stripSourceCredentials,
             forceSecureCookies: forceSecureCookies,
             expectedSessionEpoch: expectedSessionEpoch,
+            validateScope: validateScope,
             onBeforeRedirect: onBeforeRedirect,
             maxResponseBytes: maxResponseBytes,
           );
@@ -445,6 +584,7 @@ class BookSourceService {
     required bool stripSourceCredentials,
     required bool forceSecureCookies,
     int? expectedSessionEpoch,
+    void Function()? validateScope,
     void Function(Uri nextUri)? onBeforeRedirect,
     int? maxResponseBytes,
   }) async {
@@ -456,9 +596,11 @@ class BookSourceService {
 
     for (var hop = 0; hop <= maxRedirects; hop++) {
       token.throwIfCancelled();
+      validateScope?.call();
       if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
         throw OfflineModeBlockedException();
       }
+      validateScope?.call();
       final sendBudget = _requireBudget(token, defaultTimeout);
 
       final hopAbort = Completer<void>();
@@ -523,6 +665,7 @@ class BookSourceService {
 
         token.throwIfCancelled();
         token.throwIfTimedOut();
+        validateScope?.call();
 
         if (source != null && !currentStripCreds) {
           final rawSetCookie = response.headers['set-cookie'];
@@ -849,96 +992,139 @@ class BookSourceService {
     Map<String, String>? requestHeaders,
     RequestToken? token,
     RequestPriority priority = RequestPriority.interactive,
+    bool isTemporaryPreview = false,
   }) async {
     final trimmed = query.trim();
     if (source.type == BookSourceType.legadoJs) {
-      final mangaResults = trimmed.isEmpty
-          ? await _mangaEngine.explore(
-              source,
-              token: token,
-              priority: priority,
-            )
-          : await _mangaEngine.search(
-              source,
-              trimmed,
-              token: token,
-              priority: priority,
-            );
-      return mangaResults.map((r) {
-        final summaryParts = <String>[
-          if (r.latestChapter.isNotEmpty) '最新：${r.latestChapter}',
-          if (r.intro.isNotEmpty) r.intro,
-        ];
-        return RemoteBookEntry(
-          id: '${source.id}_${r.bookUrl.hashCode}',
-          title: r.title,
-          author: r.author,
-          summary: summaryParts.join(' · '),
-          coverUrl: r.coverUrl,
-          downloadUrl: r.bookUrl,
-          formatExtension: 'manga',
-          sourceId: source.id,
-          sourceName: source.name,
-          language: r.kind,
-        );
-      }).toList();
+      final scope = _captureOperationScope(
+        source,
+        callerToken: token,
+        defaultTimeout: const Duration(seconds: 25),
+        isTemporaryPreview: isTemporaryPreview,
+      );
+      scope.validate();
+      return _trackSourceToken(source.id, scope.token, () async {
+        final mangaResults = trimmed.isEmpty
+            ? await _mangaEngine.explore(
+                source,
+                token: scope.token,
+                priority: priority,
+              )
+            : await _mangaEngine.search(
+                source,
+                trimmed,
+                token: scope.token,
+                priority: priority,
+              );
+        scope.validate();
+        return mangaResults.map((r) {
+          final summaryParts = <String>[
+            if (r.latestChapter.isNotEmpty) '最新：${r.latestChapter}',
+            if (r.intro.isNotEmpty) r.intro,
+          ];
+          return RemoteBookEntry(
+            id: '${source.id}_${r.bookUrl.hashCode}',
+            title: r.title,
+            author: r.author,
+            summary: summaryParts.join(' · '),
+            coverUrl: r.coverUrl,
+            downloadUrl: r.bookUrl,
+            formatExtension: 'manga',
+            sourceId: source.id,
+            sourceName: source.name,
+            language: r.kind,
+          );
+        }).toList();
+      });
     }
 
-    if (SourceAuthPolicy.isZLibrarySource(source)) {
-      final effectiveToken =
-          token ?? RequestToken(timeout: const Duration(seconds: 30));
-      return _scheduler.run(
+    final isZLib = SourceAuthPolicy.isZLibrarySource(source);
+    final defaultTimeout = isZLib
+        ? const Duration(seconds: 30)
+        : const Duration(seconds: 20);
+    // Synchronously capture session epoch, account fingerprint, persistence
+    // scope, and register the operation token BEFORE enqueueing into the
+    // scheduler so immediate clearSession/disable/delete/recreate cancels
+    // queued tasks with 0 requests (A · P1-01).
+    final scope = _captureOperationScope(
+      source,
+      callerToken: token,
+      defaultTimeout: defaultTimeout,
+      isTemporaryPreview: isTemporaryPreview,
+    );
+    scope.validate();
+    final tracked = _registerSourceToken(source.id, scope.token);
+
+    try {
+      if (isZLib) {
+        return await _scheduler.run(
+          sourceId: source.id,
+          priority: priority,
+          rateLimited: source.rateLimitDownload,
+          token: scope.token,
+          action: () async {
+            scope.validate();
+            final results = await _zLibraryAdapter.searchOrBrowse(
+              source,
+              query: trimmed,
+              token: scope.token,
+              operationScope: scope,
+            );
+            scope.validate();
+            return results;
+          },
+        );
+      }
+
+      final targetUrl = trimmed.isEmpty
+          ? source.baseUrl
+          : source.searchUrlTemplate.replaceAll(
+              '{query}',
+              Uri.encodeQueryComponent(trimmed),
+            );
+      final uri = Uri.parse(targetUrl);
+
+      return await _scheduler.run(
         sourceId: source.id,
         priority: priority,
         rateLimited: source.rateLimitDownload,
-        token: effectiveToken,
-        action: () => _zLibraryAdapter.searchOrBrowse(
-          source,
-          query: trimmed,
-          token: effectiveToken,
-        ),
-      );
-    }
-
-    final targetUrl = trimmed.isEmpty
-        ? source.baseUrl
-        : source.searchUrlTemplate.replaceAll(
-            '{query}',
-            Uri.encodeQueryComponent(trimmed),
+        token: scope.token,
+        action: () async {
+          scope.validate();
+          final response = await _getWithSession(
+            uri,
+            source: source,
+            extraHeaders: requestHeaders,
+            timeout: defaultTimeout,
+            token: scope.token,
+            expectedSessionEpoch: scope.startEpoch,
+            validateScope: scope.validate,
           );
-    final uri = Uri.parse(targetUrl);
+          scope.validate();
 
-    return _scheduler.run(
-      sourceId: source.id,
-      priority: priority,
-      rateLimited: source.rateLimitDownload,
-      token: token,
-      action: () async {
-        final response = await _getWithSession(
-          uri,
-          source: source,
-          extraHeaders: requestHeaders,
-          timeout: const Duration(seconds: 20),
-          token: token,
-        );
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            throw Exception('书源响应错误 (HTTP ${response.statusCode})');
+          }
 
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw Exception('书源响应错误 (HTTP ${response.statusCode})');
-        }
-
-        final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
-        switch (source.type) {
-          case BookSourceType.gutendex:
-            return parseGutendexJson(bodyText, source);
-          case BookSourceType.opds:
-            return parseOpdsXml(bodyText, source, baseUri: uri);
-          case BookSourceType.customJson:
-            return parseCustomJson(bodyText, source, baseUri: uri);
-          case BookSourceType.legadoJs:
-            throw StateError('JS/Jsoup 网页书源应由 MangaSourceEngine 处理');
-        }
-      },
-    );
+          final bodyText = utf8.decode(
+            response.bodyBytes,
+            allowMalformed: true,
+          );
+          switch (source.type) {
+            case BookSourceType.gutendex:
+              return parseGutendexJson(bodyText, source);
+            case BookSourceType.opds:
+              return parseOpdsXml(bodyText, source, baseUri: uri);
+            case BookSourceType.customJson:
+              return parseCustomJson(bodyText, source, baseUri: uri);
+            case BookSourceType.legadoJs:
+              throw StateError('JS/Jsoup 网页书源应由 MangaSourceEngine 处理');
+          }
+        },
+      );
+    } finally {
+      _unregisterSourceToken(tracked);
+    }
   }
 
   Future<Uint8List> downloadBytes(
@@ -947,52 +1133,86 @@ class BookSourceService {
     Map<String, String>? requestHeaders,
     RequestToken? token,
     String? expectedExtension,
+    bool isTemporaryPreview = false,
   }) async {
+    final scope = source != null
+        ? _captureOperationScope(
+            source,
+            callerToken: token,
+            defaultTimeout: const Duration(seconds: 45),
+            isTemporaryPreview: isTemporaryPreview,
+          )
+        : null;
     final effectiveToken =
-        token ?? RequestToken(timeout: const Duration(seconds: 45));
-    return _scheduler.run(
-      sourceId: source?.id ?? '_download',
-      priority: RequestPriority.interactive,
-      rateLimited: source?.rateLimitDownload ?? false,
-      token: effectiveToken,
-      action: () async {
-        if (source != null && SourceAuthPolicy.isZLibrarySource(source)) {
-          return _zLibraryAdapter.downloadBytes(
-            url,
+        scope?.token ??
+        (token != null
+            ? token.createChild()
+            : RequestToken(timeout: const Duration(seconds: 45)));
+    if (scope != null) {
+      scope.validate();
+    } else {
+      effectiveToken.throwIfCancelled();
+      effectiveToken.throwIfTimedOut();
+    }
+    final tracked = source != null
+        ? _registerSourceToken(source.id, effectiveToken)
+        : null;
+
+    try {
+      return await _scheduler.run(
+        sourceId: source?.id ?? '_download',
+        priority: RequestPriority.interactive,
+        rateLimited: source?.rateLimitDownload ?? false,
+        token: effectiveToken,
+        action: () async {
+          scope?.validate();
+          if (source != null && SourceAuthPolicy.isZLibrarySource(source)) {
+            final bytes = await _zLibraryAdapter.downloadBytes(
+              url,
+              source: source,
+              token: effectiveToken,
+              expectedExtension: expectedExtension,
+              operationScope: scope,
+            );
+            scope?.validate();
+            return bytes;
+          }
+          final uri = Uri.parse(url);
+          final detailed = await _getWithSessionDetailed(
+            uri,
             source: source,
+            extraHeaders: requestHeaders,
+            timeout: const Duration(seconds: 45),
             token: effectiveToken,
-            expectedExtension: expectedExtension,
+            expectedSessionEpoch: scope?.startEpoch,
+            validateScope: scope?.validate,
+            maxResponseBytes: BookPayloadValidator.defaultMaxBytes,
           );
-        }
-        final uri = Uri.parse(url);
-        final detailed = await _getWithSessionDetailed(
-          uri,
-          source: source,
-          extraHeaders: requestHeaders,
-          timeout: const Duration(seconds: 45),
-          token: effectiveToken,
-          maxResponseBytes: BookPayloadValidator.defaultMaxBytes,
-        );
-        final response = detailed.response;
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          throw Exception('下载失败 (HTTP ${response.statusCode})');
-        }
-        BookPayloadValidator.validate(
-          bytes: response.bodyBytes,
-          statusCode: response.statusCode,
-          contentType: response.headers['content-type'] ?? '',
-          expectedExtension:
-              expectedExtension ??
-              _extractExtensionFromUri(detailed.finalUri) ??
-              _extractExtensionFromUri(uri),
-          contentDisposition: response.headers['content-disposition'],
-          declaredContentLength: int.tryParse(
-            response.headers['content-length'] ?? '',
-          ),
-        );
-        return response.bodyBytes;
-      },
-    );
+          scope?.validate();
+          final response = detailed.response;
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            throw Exception('下载失败 (HTTP ${response.statusCode})');
+          }
+          BookPayloadValidator.validate(
+            bytes: response.bodyBytes,
+            statusCode: response.statusCode,
+            contentType: response.headers['content-type'] ?? '',
+            expectedExtension:
+                expectedExtension ??
+                _extractExtensionFromUri(detailed.finalUri) ??
+                _extractExtensionFromUri(uri),
+            contentDisposition: response.headers['content-disposition'],
+            declaredContentLength: int.tryParse(
+              response.headers['content-length'] ?? '',
+            ),
+          );
+          scope?.validate();
+          return response.bodyBytes;
+        },
+      );
+    } finally {
+      _unregisterSourceToken(tracked);
+    }
   }
 
   Future<Uint8List?> downloadOptionalCover(
@@ -1353,4 +1573,13 @@ class BookSourceService {
     }
     return null;
   }
+}
+
+/// Unique registration handle so nested `_trackSourceToken` calls sharing the
+/// same [RequestToken] never unregister an outer operation's tracking entry.
+class _TrackedTokenEntry {
+  _TrackedTokenEntry(this.sourceId, this.token);
+
+  final String sourceId;
+  final RequestToken token;
 }

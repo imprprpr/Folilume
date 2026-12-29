@@ -3,7 +3,34 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 
 import '../models/book_source.dart';
+import 'request_scheduler.dart';
 import 'source_identity.dart';
+
+/// Immutable session/lifecycle snapshot bound synchronously BEFORE a source
+/// operation is enqueued or awaits its first async boundary (A · P1-01).
+class SourceOperationScope {
+  const SourceOperationScope({
+    required this.sourceId,
+    required this.startEpoch,
+    required this.accountKey,
+    required this.enforcePersistedScope,
+    required this.isTemporaryPreview,
+    required this.token,
+    required this.validate,
+  });
+
+  final String sourceId;
+  final int startEpoch;
+  final String accountKey;
+  final bool enforcePersistedScope;
+  final bool isTemporaryPreview;
+  final RequestToken token;
+
+  /// Throws [RequestCancelledException] or [TimeoutException] if the operation
+  /// token was cancelled/expired, the source's session epoch changed, or its
+  /// persisted enabled/account scope became invalid.
+  final void Function() validate;
+}
 
 /// Identifies specialized custom-JSON adapters that use their own protocol
 /// and session authentication flow rather than generic REST + HTTP Basic Auth.

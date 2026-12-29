@@ -6,6 +6,7 @@ import '../../core/models/book_source.dart';
 import '../../core/motion/folilume_motion.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/request_scheduler.dart';
+import '../../core/sources/source_auth_policy.dart';
 import '../../core/theme/app_theme.dart';
 import '../settings/settings_provider.dart';
 import 'book_source_detail_screen.dart';
@@ -40,7 +41,11 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
   void initState() {
     super.initState();
     _gridMode = widget.source.type == BookSourceType.legadoJs;
-    _load('');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _load('');
+      }
+    });
   }
 
   @override
@@ -64,6 +69,30 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
     final token = RequestToken(timeout: const Duration(seconds: 20));
     _activeLoadToken = token;
 
+    final liveSource = ref.read(bookSourcesByIdProvider)[widget.source.id];
+    if (liveSource == null) {
+      setState(() {
+        _loadedQuery = trimmed;
+        _results = const [];
+        _isLoading = false;
+        _error = '该书源已删除，无法继续加载';
+      });
+      return;
+    }
+    if (!liveSource.enabled) {
+      setState(() {
+        _loadedQuery = trimmed;
+        _results = const [];
+        _isLoading = false;
+        _error = '该书源已停用，请启用后重试';
+      });
+      return;
+    }
+
+    final svc = ref.read(bookSourceServiceProvider);
+    final startEpoch = svc.cookieStore.sessionEpoch(liveSource.id);
+    final startAccountKey = SourceAuthPolicy.accountFingerprint(liveSource);
+
     setState(() {
       _loadedQuery = trimmed;
       if (showLoading) {
@@ -72,20 +101,32 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
       _error = null;
     });
     try {
-      final list = await ref
-          .read(bookSourceServiceProvider)
-          .searchOrBrowse(
-            widget.source,
-            query: trimmed,
-            token: token,
-            priority: RequestPriority.interactive,
-          );
+      final list = await svc.searchOrBrowse(
+        liveSource,
+        query: trimmed,
+        token: token,
+        priority: RequestPriority.interactive,
+      );
       if (!mounted || gen != _loadGeneration || token.isCancelled) return;
+      final latest = ref.read(bookSourcesByIdProvider)[widget.source.id];
+      if (latest == null ||
+          !latest.enabled ||
+          svc.cookieStore.sessionEpoch(liveSource.id) != startEpoch ||
+          SourceAuthPolicy.accountFingerprint(latest) != startAccountKey) {
+        setState(() {
+          _results = const [];
+          _isLoading = false;
+        });
+        return;
+      }
       setState(() {
         _results = list;
         _isLoading = false;
       });
     } on RequestCancelledException {
+      if (mounted && gen == _loadGeneration) {
+        setState(() => _isLoading = false);
+      }
       return;
     } catch (e) {
       if (!mounted || gen != _loadGeneration || token.isCancelled) return;
@@ -153,14 +194,53 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final liveSource = ref.watch(
-      bookSourcesProvider.select(
-        (list) => list.cast<BookSource?>().firstWhere(
-          (s) => s?.id == widget.source.id,
-          orElse: () => widget.source,
-        ),
-      ),
-    )!;
+    ref.listen<int>(
+      sourceSessionRevisionsProvider.select((m) => m[widget.source.id] ?? 0),
+      (prev, next) {
+        if (prev != null && prev != next) {
+          _loadGeneration++;
+          _activeLoadToken?.cancel(reason: 'session_changed');
+          if (mounted) {
+            setState(() {
+              _results = const [];
+              _isLoading = false;
+            });
+          }
+        }
+      },
+    );
+    ref.listen<BookSource?>(
+      bookSourcesByIdProvider.select((m) => m[widget.source.id]),
+      (prev, next) {
+        final deletedOrDisabled = next == null || !next.enabled;
+        final accountChanged =
+            prev != null &&
+            next != null &&
+            SourceAuthPolicy.accountFingerprint(prev) !=
+                SourceAuthPolicy.accountFingerprint(next);
+        if (deletedOrDisabled || accountChanged) {
+          _loadGeneration++;
+          _activeLoadToken?.cancel(
+            reason: deletedOrDisabled ? 'source_unavailable' : 'account_changed',
+          );
+          if (mounted) {
+            setState(() {
+              _results = const [];
+              _isLoading = false;
+              if (next == null) {
+                _error = '该书源已删除';
+              } else if (!next.enabled) {
+                _error = '该书源已停用';
+              }
+            });
+          }
+        }
+      },
+    );
+    final persistedSource = ref.watch(
+      bookSourcesByIdProvider.select((m) => m[widget.source.id]),
+    );
+    final liveSource = persistedSource ?? widget.source;
     final globalDefaultUa = ref.watch(
       settingsProvider.select((s) => s.defaultUserAgent),
     );
@@ -171,7 +251,8 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
       if (url == null || url.trim().isEmpty) return null;
       return ImageRequestHeaders.resolve(
         imageUrl: url,
-        source: liveSource,
+        source: persistedSource,
+        fallbackSourceId: liveSource.id,
         globalDefaultUserAgent: globalDefaultUa,
         cookieStore: ref.read(sourceCookieStoreProvider),
         sessionRevision: sessionRev,

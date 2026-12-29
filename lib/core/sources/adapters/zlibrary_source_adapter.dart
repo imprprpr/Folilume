@@ -28,6 +28,7 @@ typedef AdapterHttpSender = Future<({http.Response response, Uri finalUri})>
       required bool stripSourceCredentials,
       required bool forceSecureCookies,
       int? expectedSessionEpoch,
+      void Function()? validateScope,
       void Function(Uri nextUri)? onBeforeRedirect,
       int? maxResponseBytes,
     });
@@ -76,13 +77,36 @@ class ZLibrarySourceAdapter {
     BookSource source, {
     required String query,
     required RequestToken token,
+    SourceOperationScope? operationScope,
+    bool isTemporaryPreview = false,
   }) async {
     token.throwIfCancelled();
     token.throwIfTimedOut();
 
-    final startEpoch = cookieStore.sessionEpoch(source.id);
-    final accountKey = SourceAuthPolicy.accountFingerprint(source);
-    final enforcePersistedScope = hasPersistedSource?.call(source.id) ?? false;
+    final startEpoch =
+        operationScope?.startEpoch ?? cookieStore.sessionEpoch(source.id);
+    final accountKey =
+        operationScope?.accountKey ??
+        SourceAuthPolicy.accountFingerprint(source);
+    final enforcePersistedScope =
+        operationScope?.enforcePersistedScope ??
+        (!isTemporaryPreview &&
+            (hasPersistedSource != null || isSessionScopeValid != null));
+    void validateScope() {
+      if (operationScope != null) {
+        operationScope.validate();
+        return;
+      }
+      _assertSessionUnchanged(
+        source: source,
+        startEpoch: startEpoch,
+        accountKey: accountKey,
+        enforcePersistedScope: enforcePersistedScope,
+        token: token,
+      );
+    }
+
+    validateScope();
     final baseOrigin = SourceAuthPolicy.requireHttpsOrigin(
       source.baseUrl,
       label: 'Z-Library 书源地址',
@@ -104,17 +128,12 @@ class ZLibrarySourceAdapter {
         startEpoch: startEpoch,
         accountKey: accountKey,
         enforcePersistedScope: enforcePersistedScope,
+        validateScope: validateScope,
         strict: true,
       );
     }
 
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
 
     if (trimmed.isEmpty) {
       final popularUri = SourceAuthPolicy.resolveHttpsSameOriginEndpoint(
@@ -140,7 +159,9 @@ class ZLibrarySourceAdapter {
         stripSourceCredentials: false,
         forceSecureCookies: true,
         expectedSessionEpoch: startEpoch,
+        validateScope: validateScope,
         onBeforeRedirect: (nextUri) {
+          validateScope();
           SourceAuthPolicy.validateSessionTargetUri(
             nextUri,
             baseOriginUri: baseOrigin,
@@ -149,13 +170,7 @@ class ZLibrarySourceAdapter {
           );
         },
       );
-      _assertSessionUnchanged(
-        source: source,
-        startEpoch: startEpoch,
-        accountKey: accountKey,
-        enforcePersistedScope: enforcePersistedScope,
-        token: token,
-      );
+      validateScope();
       return _parseBooks(
         detailed.response,
         source: source,
@@ -166,6 +181,7 @@ class ZLibrarySourceAdapter {
         startEpoch: startEpoch,
         accountKey: accountKey,
         enforcePersistedScope: enforcePersistedScope,
+        validateScope: validateScope,
         token: token,
       );
     }
@@ -187,6 +203,7 @@ class ZLibrarySourceAdapter {
       startEpoch: startEpoch,
       accountKey: accountKey,
       enforcePersistedScope: enforcePersistedScope,
+      validateScope: validateScope,
       token: token,
     );
     return _parseBooks(
@@ -199,6 +216,7 @@ class ZLibrarySourceAdapter {
       startEpoch: startEpoch,
       accountKey: accountKey,
       enforcePersistedScope: enforcePersistedScope,
+      validateScope: validateScope,
       token: token,
     );
   }
@@ -211,13 +229,36 @@ class ZLibrarySourceAdapter {
     required BookSource source,
     required RequestToken token,
     String? expectedExtension,
+    SourceOperationScope? operationScope,
+    bool isTemporaryPreview = false,
   }) async {
     token.throwIfCancelled();
     token.throwIfTimedOut();
 
-    final startEpoch = cookieStore.sessionEpoch(source.id);
-    final accountKey = SourceAuthPolicy.accountFingerprint(source);
-    final enforcePersistedScope = hasPersistedSource?.call(source.id) ?? false;
+    final startEpoch =
+        operationScope?.startEpoch ?? cookieStore.sessionEpoch(source.id);
+    final accountKey =
+        operationScope?.accountKey ??
+        SourceAuthPolicy.accountFingerprint(source);
+    final enforcePersistedScope =
+        operationScope?.enforcePersistedScope ??
+        (!isTemporaryPreview &&
+            (hasPersistedSource != null || isSessionScopeValid != null));
+    void validateScope() {
+      if (operationScope != null) {
+        operationScope.validate();
+        return;
+      }
+      _assertSessionUnchanged(
+        source: source,
+        startEpoch: startEpoch,
+        accountKey: accountKey,
+        enforcePersistedScope: enforcePersistedScope,
+        token: token,
+      );
+    }
+
+    validateScope();
     final baseOrigin = SourceAuthPolicy.requireHttpsOrigin(
       source.baseUrl,
       label: 'Z-Library 书源地址',
@@ -241,6 +282,7 @@ class ZLibrarySourceAdapter {
         startEpoch: startEpoch,
         accountKey: accountKey,
         enforcePersistedScope: enforcePersistedScope,
+        validateScope: validateScope,
         strict: hasCredentials,
       );
       if (!authenticated) {
@@ -251,13 +293,7 @@ class ZLibrarySourceAdapter {
       }
     }
 
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
 
     final firstDetailed = await sendRequest(
       method: 'GET',
@@ -270,8 +306,10 @@ class ZLibrarySourceAdapter {
       stripSourceCredentials: false,
       forceSecureCookies: true,
       expectedSessionEpoch: startEpoch,
+      validateScope: validateScope,
       maxResponseBytes: BookPayloadValidator.defaultMaxBytes,
       onBeforeRedirect: (nextUri) {
+        validateScope();
         // First hop may either stay same-origin or redirect directly to a
         // public HTTPS CDN; validate HTTPS strictly (no downgrade).
         SourceAuthPolicy.validateSessionTargetUri(
@@ -283,13 +321,7 @@ class ZLibrarySourceAdapter {
       },
     );
 
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
 
     final response = firstDetailed.response;
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -336,8 +368,10 @@ class ZLibrarySourceAdapter {
         stripSourceCredentials: !target.isSameOrigin,
         forceSecureCookies: target.isSameOrigin,
         expectedSessionEpoch: target.isSameOrigin ? startEpoch : null,
+        validateScope: validateScope,
         maxResponseBytes: BookPayloadValidator.defaultMaxBytes,
         onBeforeRedirect: (nextUri) {
+          validateScope();
           SourceAuthPolicy.validateSessionTargetUri(
             nextUri,
             baseOriginUri: baseOrigin,
@@ -347,13 +381,7 @@ class ZLibrarySourceAdapter {
         },
       );
 
-      _assertSessionUnchanged(
-        source: source,
-        startEpoch: startEpoch,
-        accountKey: accountKey,
-        enforcePersistedScope: enforcePersistedScope,
-        token: token,
-      );
+      validateScope();
 
       final fileResponse = fileDetailed.response;
       BookPayloadValidator.validate(
@@ -368,6 +396,7 @@ class ZLibrarySourceAdapter {
           fileResponse.headers['content-length'] ?? '',
         ),
       );
+      validateScope();
       return fileResponse.bodyBytes;
     }
 
@@ -383,6 +412,7 @@ class ZLibrarySourceAdapter {
         response.headers['content-length'] ?? '',
       ),
     );
+    validateScope();
     return bytes;
   }
 
@@ -393,10 +423,10 @@ class ZLibrarySourceAdapter {
     required int startEpoch,
     required String accountKey,
     required bool enforcePersistedScope,
+    required void Function() validateScope,
     required bool strict,
   }) async {
-    token.throwIfCancelled();
-    token.throwIfTimedOut();
+    validateScope();
 
     final currentCookie = cookieStore.cookieHeaderFor(
       source: source,
@@ -432,18 +462,13 @@ class ZLibrarySourceAdapter {
         startEpoch: startEpoch,
         accountKey: accountKey,
         enforcePersistedScope: enforcePersistedScope,
+        validateScope: validateScope,
         token: token,
       );
 
       // Re-verify session epoch, account identity, and cancellation AFTER
       // response arrival and BEFORE parsing or persisting ANY cookie (A · P1-01).
-      _assertSessionUnchanged(
-        source: source,
-        startEpoch: startEpoch,
-        accountKey: accountKey,
-        enforcePersistedScope: enforcePersistedScope,
-        token: token,
-      );
+      validateScope();
 
       final decoded = jsonDecode(
         utf8.decode(response.bodyBytes, allowMalformed: true),
@@ -457,13 +482,7 @@ class ZLibrarySourceAdapter {
         final userId = user['id']?.toString().trim() ?? '';
         final userKey = user['remix_userkey']?.toString().trim() ?? '';
         if (userId.isNotEmpty && userKey.isNotEmpty) {
-          _assertSessionUnchanged(
-            source: source,
-            startEpoch: startEpoch,
-            accountKey: accountKey,
-            enforcePersistedScope: enforcePersistedScope,
-            token: token,
-          );
+          validateScope();
           cookieStore.setScriptCookie(
             source.id,
             baseOrigin,
@@ -472,13 +491,7 @@ class ZLibrarySourceAdapter {
             secure: true,
           );
           // Double-check after write in case clearSession raced concurrently.
-          _assertSessionUnchanged(
-            source: source,
-            startEpoch: startEpoch,
-            accountKey: accountKey,
-            enforcePersistedScope: enforcePersistedScope,
-            token: token,
-          );
+          validateScope();
           return true;
         }
       }
@@ -510,6 +523,7 @@ class ZLibrarySourceAdapter {
     required int startEpoch,
     required String accountKey,
     required bool enforcePersistedScope,
+    required void Function() validateScope,
     required RequestToken token,
     Duration defaultTimeout = const Duration(seconds: 30),
   }) async {
@@ -519,13 +533,7 @@ class ZLibrarySourceAdapter {
       allowCrossOriginPublicCdn: false,
       label: 'Z-Library 接口',
     );
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
 
     final encodedBody = fields.entries
         .map(
@@ -553,15 +561,10 @@ class ZLibrarySourceAdapter {
       stripSourceCredentials: false,
       forceSecureCookies: true,
       expectedSessionEpoch: startEpoch,
+      validateScope: validateScope,
     );
 
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
 
     final response = detailed.response;
     if (response.statusCode >= 300 && response.statusCode < 400) {
@@ -600,10 +603,10 @@ class ZLibrarySourceAdapter {
     required int startEpoch,
     required String accountKey,
     required bool enforcePersistedScope,
+    required void Function() validateScope,
     required RequestToken token,
   }) async {
-    token.throwIfCancelled();
-    token.throwIfTimedOut();
+    validateScope();
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception('Z-Library 响应错误 (HTTP ${response.statusCode})');
@@ -699,18 +702,13 @@ class ZLibrarySourceAdapter {
           startEpoch: startEpoch,
           accountKey: accountKey,
           enforcePersistedScope: enforcePersistedScope,
+          validateScope: validateScope,
           token: token,
         );
       }
     }
 
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
 
     final entries = <RemoteBookEntry>[];
     for (final item in parsedItems) {
@@ -770,6 +768,7 @@ class ZLibrarySourceAdapter {
     required int startEpoch,
     required String accountKey,
     required bool enforcePersistedScope,
+    required void Function() validateScope,
     required RequestToken token,
   }) async {
     final workerCount = source.rateLimitDownload
@@ -785,8 +784,19 @@ class ZLibrarySourceAdapter {
     Future<void> runWorker() async {
       while (true) {
         if (fatalError != null || batchToken.isCancelled) return;
-        token.throwIfCancelled();
-        token.throwIfTimedOut();
+        try {
+          validateScope();
+        } on RequestCancelledException catch (e, st) {
+          fatalError ??= e;
+          fatalStack ??= st;
+          batchToken.cancel(reason: e.reason);
+          return;
+        } on TimeoutException catch (e, st) {
+          fatalError ??= e;
+          fatalStack ??= st;
+          batchToken.cancel(reason: 'timeout');
+          return;
+        }
         if (!_hasBudgetForEnrichment(token)) return;
 
         final idx = nextIndex++;
@@ -802,6 +812,7 @@ class ZLibrarySourceAdapter {
             startEpoch: startEpoch,
             accountKey: accountKey,
             enforcePersistedScope: enforcePersistedScope,
+            validateScope: validateScope,
             token: batchToken,
           );
           if (ext != null && ext.isNotEmpty) {
@@ -850,15 +861,10 @@ class ZLibrarySourceAdapter {
     required int startEpoch,
     required String accountKey,
     required bool enforcePersistedScope,
+    required void Function() validateScope,
     required RequestToken token,
   }) async {
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
     final detailUri = SourceAuthPolicy.resolveHttpsSameOriginEndpoint(
       source,
       '/eapi/book/${Uri.encodeComponent(id)}/${Uri.encodeComponent(hash)}',
@@ -875,7 +881,9 @@ class ZLibrarySourceAdapter {
       stripSourceCredentials: false,
       forceSecureCookies: true,
       expectedSessionEpoch: startEpoch,
+      validateScope: validateScope,
       onBeforeRedirect: (nextUri) {
+        validateScope();
         SourceAuthPolicy.validateSessionTargetUri(
           nextUri,
           baseOriginUri: baseOrigin,
@@ -884,13 +892,7 @@ class ZLibrarySourceAdapter {
         );
       },
     );
-    _assertSessionUnchanged(
-      source: source,
-      startEpoch: startEpoch,
-      accountKey: accountKey,
-      enforcePersistedScope: enforcePersistedScope,
-      token: token,
-    );
+    validateScope();
     final response = detailed.response;
     if (response.statusCode < 200 || response.statusCode >= 300) return null;
     final decoded = jsonDecode(
@@ -930,13 +932,19 @@ class ZLibrarySourceAdapter {
       );
     }
     final validator = isSessionScopeValid;
-    if (enforcePersistedScope &&
-        validator != null &&
-        !validator(source.id, accountKey)) {
-      throw RequestCancelledException(
-        taskId: token.taskId,
-        reason: '书源状态或账号已变更，已中止旧请求',
-      );
+    if (enforcePersistedScope) {
+      if (hasPersistedSource != null && !hasPersistedSource!(source.id)) {
+        throw RequestCancelledException(
+          taskId: token.taskId,
+          reason: '书源已不存在，已中止旧请求',
+        );
+      }
+      if (validator != null && !validator(source.id, accountKey)) {
+        throw RequestCancelledException(
+          taskId: token.taskId,
+          reason: '书源状态或账号已变更，已中止旧请求',
+        );
+      }
     }
   }
 

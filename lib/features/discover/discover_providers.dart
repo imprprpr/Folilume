@@ -61,6 +61,13 @@ final mangaSourceEngineProvider = Provider<MangaSourceEngine>(
   ),
 );
 
+/// O(1) lookup map derived from [bookSourcesProvider] so per-request session
+/// scope checks and UI live-source lookups never rescan 1,000+ sources.
+final bookSourcesByIdProvider = Provider<Map<String, BookSource>>((ref) {
+  final list = ref.watch(bookSourcesProvider);
+  return <String, BookSource>{for (final s in list) s.id: s};
+});
+
 final bookSourceServiceProvider = Provider<BookSourceService>(
   (ref) => BookSourceService(
     globalUserAgentProvider: () => ref.read(settingsProvider).defaultUserAgent,
@@ -71,14 +78,11 @@ final bookSourceServiceProvider = Provider<BookSourceService>(
         ref.read(offlineDownloadProvider.notifier).ensureNetworkAllowed(),
     hasPersistedSource: (sourceId) {
       if (!ref.mounted) return false;
-      return ref.read(bookSourcesProvider).any((s) => s.id == sourceId);
+      return ref.read(bookSourcesByIdProvider).containsKey(sourceId);
     },
     isSessionScopeValid: (sourceId, expectedAccountKey) {
       if (!ref.mounted) return false;
-      final current = ref
-          .read(bookSourcesProvider)
-          .cast<BookSource?>()
-          .firstWhere((s) => s?.id == sourceId, orElse: () => null);
+      final current = ref.read(bookSourcesByIdProvider)[sourceId];
       if (current == null || !current.enabled) return false;
       return SourceAuthPolicy.accountFingerprint(current) == expectedAccountKey;
     },
@@ -103,6 +107,7 @@ final sourceMigrationServiceProvider = Provider<SourceMigrationService>(
       }
     },
     onCancelSourceRequests: (id) {
+      ref.read(bookSourceServiceProvider).clearSession(id);
       ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
     },
     extraMigrationHooks: [
@@ -257,6 +262,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         .read(parentGroupsProvider.notifier)
         .ensureGroup(source.effectiveParentGroup);
     await _save([source, ...state]);
+    ref.read(bookSourceServiceProvider).notifySourceAdded(source.id);
     return true;
   });
 
@@ -334,6 +340,16 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     if (changedCount == 0) return 0;
     state = await store.loadBookSources();
     await ref.read(parentGroupsProvider.notifier).reload();
+    final svc = ref.read(bookSourceServiceProvider);
+    for (final src in applied.sources) {
+      if (!applied.sessionInvalidatedSourceIds.contains(src.id)) {
+        // Clear any deletion tombstone for freshly imported/re-created IDs
+        // without invalidating untouched unrelated sources.
+        if (incoming.any((inc) => inc.id == src.id)) {
+          svc.notifySourceAdded(src.id);
+        }
+      }
+    }
     for (final sid in applied.sessionInvalidatedSourceIds) {
       await _invalidateSourceRuntime(
         sid,
@@ -416,6 +432,19 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
           credentialChanged = transition.credentialChanged;
         }
 
+        final shouldInvalidate =
+            previous == null ||
+            originChanged ||
+            accountChanged ||
+            credentialChanged ||
+            previous.userAgent != effective.userAgent ||
+            (previous.enabled && !effective.enabled);
+        // Cancel queued & in-flight tasks immediately BEFORE persisting to disk
+        // so late responses cannot slip through during the disk write window.
+        if (shouldInvalidate) {
+          ref.read(bookSourceServiceProvider).clearSession(effective.id);
+        }
+
         await ref
             .read(parentGroupsProvider.notifier)
             .ensureGroup(effective.effectiveParentGroup);
@@ -423,12 +452,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
             .map((s) => s.id == effective.id ? effective : s)
             .toList();
         await _save(next);
-        if (previous == null ||
-            originChanged ||
-            accountChanged ||
-            credentialChanged ||
-            previous.userAgent != effective.userAgent ||
-            (previous.enabled && !effective.enabled)) {
+        if (shouldInvalidate) {
           await _invalidateSourceRuntime(
             effective.id,
             freezeDownloads:
@@ -445,6 +469,9 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
 
   Future<void> toggleEnabled(String id, bool enabled) =>
       _commit<void>(null, () async {
+        if (!enabled) {
+          ref.read(bookSourceServiceProvider).clearSession(id);
+        }
         final next = state
             .map((s) => s.id == id ? s.copyWith(enabled: enabled) : s)
             .toList();
@@ -461,9 +488,15 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
   Future<void> _stopAndInvalidateSources(
     Iterable<String> ids, {
     required String reason,
+    bool deleted = false,
   }) async {
+    final svc = ref.read(bookSourceServiceProvider);
     for (final id in ids) {
-      ref.read(bookSourceServiceProvider).clearSession(id);
+      if (deleted) {
+        svc.markSourceDeleted(id);
+      } else {
+        svc.clearSession(id);
+      }
       await ref.read(mangaSourceEngineProvider).clearSession(id);
       await ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
       await ref
@@ -474,18 +507,31 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
   }
 
   Future<void> removeSource(String id) => _commit<void>(null, () async {
+    ref.read(bookSourceServiceProvider).markSourceDeleted(id);
     final next = state.where((s) => s.id != id).toList();
     await _save(next);
-    await _stopAndInvalidateSources([id], reason: '对应书源已删除，已停止关联下载');
+    await _stopAndInvalidateSources(
+      [id],
+      reason: '对应书源已删除，已停止关联下载',
+      deleted: true,
+    );
   });
 
   /// Batch-delete multiple sources at once.
   Future<int> removeSources(Set<String> ids) => _commit<int>(-1, () async {
     if (ids.isEmpty) return 0;
+    final svc = ref.read(bookSourceServiceProvider);
+    for (final id in ids) {
+      svc.markSourceDeleted(id);
+    }
     final before = state.length;
     final next = state.where((s) => !ids.contains(s.id)).toList();
     await _save(next);
-    await _stopAndInvalidateSources(ids, reason: '对应书源已删除，已停止关联下载');
+    await _stopAndInvalidateSources(
+      ids,
+      reason: '对应书源已删除，已停止关联下载',
+      deleted: true,
+    );
     return before - next.length;
   });
 
@@ -513,6 +559,10 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         .where((s) => s.effectiveParentGroup == groupName)
         .map((s) => s.id)
         .toList(growable: false);
+    final svc = ref.read(bookSourceServiceProvider);
+    for (final id in removedIds) {
+      svc.markSourceDeleted(id);
+    }
     final before = state.length;
     final next = state
         .where((s) => s.effectiveParentGroup != groupName)
@@ -520,7 +570,11 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     await _save(next);
     await ref.read(parentGroupsProvider.notifier).removeGroup(groupName);
     if (removedIds.isNotEmpty) {
-      await _stopAndInvalidateSources(removedIds, reason: '所属父书源已删除，已停止关联下载');
+      await _stopAndInvalidateSources(
+        removedIds,
+        reason: '所属父书源已删除，已停止关联下载',
+        deleted: true,
+      );
     }
     return before - next.length;
   });
@@ -1022,6 +1076,17 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
           suffix: source.id,
           maxTimeout: const Duration(seconds: 16),
         );
+        final startEpoch = svc.cookieStore.sessionEpoch(source.id);
+        final startAccountKey = SourceAuthPolicy.accountFingerprint(source);
+
+        bool sourceStillCurrent() {
+          final live = ref.read(bookSourcesByIdProvider)[source.id];
+          if (live == null || !live.enabled) return false;
+          if (svc.cookieStore.sessionEpoch(source.id) != startEpoch) {
+            return false;
+          }
+          return SourceAuthPolicy.accountFingerprint(live) == startAccountKey;
+        }
 
         List<RemoteBookEntry> hits = const [];
         String? err;
@@ -1041,7 +1106,26 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
                 },
               );
         } on RequestCancelledException {
-          return;
+          if (gen != _searchGeneration || groupToken.isCancelled) return;
+          // Source-scoped invalidation (session cleared / disabled / deleted):
+          // stop this slot cleanly without keeping the global spinner spinning
+          // or polluting UI with stale results.
+          final updated = List<SourceSearchSectionState>.from(
+            state.globalSections,
+          );
+          final slot = updated.indexWhere((s) => s.source.id == source.id);
+          if (slot >= 0) {
+            updated[slot] = updated[slot].copyWith(
+              results: const [],
+              isLoading: false,
+              error: '书源会话已失效或已变更',
+            );
+          }
+          state = state.copyWith(
+            globalSections: updated,
+            isLoading: updated.any((s) => s.isLoading),
+          );
+          continue;
         } on TimeoutException catch (e) {
           if (groupToken.isCancelled) return;
           err = e.message ?? '请求超时';
@@ -1051,6 +1135,24 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         }
 
         if (gen != _searchGeneration || groupToken.isCancelled) return;
+        if (!sourceStillCurrent()) {
+          final updated = List<SourceSearchSectionState>.from(
+            state.globalSections,
+          );
+          final slot = updated.indexWhere((s) => s.source.id == source.id);
+          if (slot >= 0) {
+            updated[slot] = updated[slot].copyWith(
+              results: const [],
+              isLoading: false,
+              error: '书源会话已失效或已变更',
+            );
+          }
+          state = state.copyWith(
+            globalSections: updated,
+            isLoading: updated.any((s) => s.isLoading),
+          );
+          continue;
+        }
 
         final updated = List<SourceSearchSectionState>.from(
           state.globalSections,
@@ -1131,19 +1233,31 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
 
     final token = RequestToken(timeout: const Duration(seconds: 20));
     _activeSearchToken = token;
+    final svc = ref.read(bookSourceServiceProvider);
+    final startEpoch = svc.cookieStore.sessionEpoch(target.id);
+    final startAccountKey = SourceAuthPolicy.accountFingerprint(target);
 
     try {
-      final list = await ref
-          .read(bookSourceServiceProvider)
-          .searchOrBrowse(
-            target,
-            query: trimmed,
-            token: token,
-            priority: RequestPriority.interactive,
-          );
+      final list = await svc.searchOrBrowse(
+        target,
+        query: trimmed,
+        token: token,
+        priority: RequestPriority.interactive,
+      );
       if (gen != _searchGeneration || token.isCancelled) return;
+      final live = ref.read(bookSourcesByIdProvider)[target.id];
+      if (live == null ||
+          !live.enabled ||
+          svc.cookieStore.sessionEpoch(target.id) != startEpoch ||
+          SourceAuthPolicy.accountFingerprint(live) != startAccountKey) {
+        state = state.copyWith(results: const [], isLoading: false);
+        return;
+      }
       state = state.copyWith(results: list, isLoading: false);
     } on RequestCancelledException {
+      if (gen == _searchGeneration && !token.isCancelled) {
+        state = state.copyWith(results: const [], isLoading: false);
+      }
       return;
     } catch (e) {
       if (gen != _searchGeneration || token.isCancelled) return;
