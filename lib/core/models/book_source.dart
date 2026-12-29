@@ -288,6 +288,7 @@ class RemoteBookEntry {
     required this.sourceName,
     this.summary = '',
     this.coverUrl,
+    this.sourceEpoch,
     this.formatExtension = 'epub',
     this.language = '',
   });
@@ -302,6 +303,23 @@ class RemoteBookEntry {
   final String? coverUrl;
   final String formatExtension;
   final String language;
+
+  /// In-memory provenance only. A recreated source must not inherit old results.
+  final int? sourceEpoch;
+
+  RemoteBookEntry forEpoch(int epoch) => RemoteBookEntry(
+    id: id,
+    title: title,
+    author: author,
+    downloadUrl: downloadUrl,
+    sourceId: sourceId,
+    sourceName: sourceName,
+    summary: summary,
+    coverUrl: coverUrl,
+    formatExtension: formatExtension,
+    language: language,
+    sourceEpoch: epoch,
+  );
 
   /// 在线漫画书源条目：点击“加入书架”后直接进入内置阅读页，无需下载 CBZ。
   bool get isOnlineManga => formatExtension.toLowerCase() == 'manga';

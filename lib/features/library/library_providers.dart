@@ -751,6 +751,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
   }
 
   Future<BookItem?> importDownloadedBytes({
+    void Function()? beforeWrite,
     required Uint8List bytes,
     required String filename,
     String? title,
@@ -762,6 +763,7 @@ class LibraryNotifier extends Notifier<LibraryState> {
     final store = ref.read(libraryStoreProvider);
     if (!await ready) return null;
     final imported = await store.importBytes(
+      beforeWrite: beforeWrite,
       bytes: bytes,
       filename: filename,
       existingBooks: state.books,

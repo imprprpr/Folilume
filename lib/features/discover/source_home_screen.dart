@@ -123,7 +123,9 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
         return;
       }
       setState(() {
-        _results = list;
+        _results = list
+            .map((e) => e.forEpoch(startEpoch))
+            .toList(growable: false);
         _isLoading = false;
       });
     } on RequestCancelledException {
@@ -224,7 +226,9 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
         if (deletedOrDisabled || accountChanged) {
           _loadGeneration++;
           _activeLoadToken?.cancel(
-            reason: deletedOrDisabled ? 'source_unavailable' : 'account_changed',
+            reason: deletedOrDisabled
+                ? 'source_unavailable'
+                : 'account_changed',
           );
           if (mounted) {
             setState(() {
@@ -261,6 +265,7 @@ class _SourceHomeScreenState extends ConsumerState<SourceHomeScreen> {
         sessionRevision: sessionRev,
       );
     }
+
     return Scaffold(
       appBar: AppBar(
         title: Row(

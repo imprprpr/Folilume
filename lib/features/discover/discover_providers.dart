@@ -485,18 +485,11 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         }
       });
 
-  Future<void> _stopAndInvalidateSources(
+  Future<void> _stopDeletedSources(
     Iterable<String> ids, {
     required String reason,
-    bool deleted = false,
   }) async {
-    final svc = ref.read(bookSourceServiceProvider);
     for (final id in ids) {
-      if (deleted) {
-        svc.markSourceDeleted(id);
-      } else {
-        svc.clearSession(id);
-      }
       await ref.read(mangaSourceEngineProvider).clearSession(id);
       await ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
       await ref
@@ -506,32 +499,34 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     }
   }
 
+  // Block queued requests immediately. A failed save restores availability
+  // without reviving any token from before the attempted deletion.
+  Future<void> _saveRemoval(Iterable<String> ids, List<BookSource> next) async {
+    final svc = ref.read(bookSourceServiceProvider);
+    final existing = state.map((s) => s.id).toSet();
+    final removing = ids.where(existing.contains).toList();
+    removing.forEach(svc.markSourceDeleted);
+    try {
+      await _save(next);
+    } catch (_) {
+      removing.forEach(svc.notifySourceAdded);
+      rethrow;
+    }
+  }
+
   Future<void> removeSource(String id) => _commit<void>(null, () async {
-    ref.read(bookSourceServiceProvider).markSourceDeleted(id);
     final next = state.where((s) => s.id != id).toList();
-    await _save(next);
-    await _stopAndInvalidateSources(
-      [id],
-      reason: '对应书源已删除，已停止关联下载',
-      deleted: true,
-    );
+    await _saveRemoval([id], next);
+    await _stopDeletedSources([id], reason: '对应书源已删除，已停止关联下载');
   });
 
   /// Batch-delete multiple sources at once.
   Future<int> removeSources(Set<String> ids) => _commit<int>(-1, () async {
     if (ids.isEmpty) return 0;
-    final svc = ref.read(bookSourceServiceProvider);
-    for (final id in ids) {
-      svc.markSourceDeleted(id);
-    }
     final before = state.length;
     final next = state.where((s) => !ids.contains(s.id)).toList();
-    await _save(next);
-    await _stopAndInvalidateSources(
-      ids,
-      reason: '对应书源已删除，已停止关联下载',
-      deleted: true,
-    );
+    await _saveRemoval(ids, next);
+    await _stopDeletedSources(ids, reason: '对应书源已删除，已停止关联下载');
     return before - next.length;
   });
 
@@ -559,22 +554,14 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
         .where((s) => s.effectiveParentGroup == groupName)
         .map((s) => s.id)
         .toList(growable: false);
-    final svc = ref.read(bookSourceServiceProvider);
-    for (final id in removedIds) {
-      svc.markSourceDeleted(id);
-    }
     final before = state.length;
     final next = state
         .where((s) => s.effectiveParentGroup != groupName)
         .toList();
-    await _save(next);
+    await _saveRemoval(removedIds, next);
     await ref.read(parentGroupsProvider.notifier).removeGroup(groupName);
     if (removedIds.isNotEmpty) {
-      await _stopAndInvalidateSources(
-        removedIds,
-        reason: '所属父书源已删除，已停止关联下载',
-        deleted: true,
-      );
+      await _stopDeletedSources(removedIds, reason: '所属父书源已删除，已停止关联下载');
     }
     return before - next.length;
   });
@@ -1160,7 +1147,9 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         final slot = updated.indexWhere((s) => s.source.id == source.id);
         if (slot >= 0) {
           updated[slot] = updated[slot].copyWith(
-            results: hits,
+            results: hits
+                .map((e) => e.forEpoch(startEpoch))
+                .toList(growable: false),
             isLoading: false,
             error: err,
             clearError: err == null,
@@ -1253,7 +1242,12 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         state = state.copyWith(results: const [], isLoading: false);
         return;
       }
-      state = state.copyWith(results: list, isLoading: false);
+      state = state.copyWith(
+        results: list
+            .map((e) => e.forEpoch(startEpoch))
+            .toList(growable: false),
+        isLoading: false,
+      );
     } on RequestCancelledException {
       if (gen == _searchGeneration && !token.isCancelled) {
         state = state.copyWith(results: const [], isLoading: false);
@@ -1292,20 +1286,35 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         ? token.createChild(maxTimeout: const Duration(seconds: 45))
         : RequestToken(timeout: const Duration(seconds: 45));
 
-    state = state.copyWith(downloadingIds: {...state.downloadingIds, entry.id});
-
     final svc = ref.read(bookSourceServiceProvider);
     final source = ref.read(bookSourcesByIdProvider)[entry.sourceId];
-    final startEpoch = source != null
-        ? svc.cookieStore.sessionEpoch(source.id)
-        : null;
-    final startAccountKey = source != null
-        ? SourceAuthPolicy.accountFingerprint(source)
-        : null;
-    final detachLifecycle = svc.attachSourceLifecycleToken(
-      source?.id,
-      downloadToken,
-    );
+    if (source == null || !source.enabled) {
+      throw RequestCancelledException(
+        taskId: downloadToken.taskId,
+        reason: '书源已删除或停用，请重新搜索',
+      );
+    }
+    final startEpoch =
+        entry.sourceEpoch ?? svc.cookieStore.sessionEpoch(source.id);
+    final startAccountKey = SourceAuthPolicy.accountFingerprint(source);
+
+    void checkBeforeWrite() {
+      downloadToken.throwIfCancelled();
+      downloadToken.throwIfTimedOut();
+      final live = ref.read(bookSourcesByIdProvider)[source.id];
+      if (live == null ||
+          !live.enabled ||
+          svc.cookieStore.sessionEpoch(source.id) != startEpoch ||
+          SourceAuthPolicy.accountFingerprint(live) != startAccountKey) {
+        throw RequestCancelledException(
+          taskId: downloadToken.taskId,
+          reason: '书源会话、状态或账号已变更，请重新搜索',
+        );
+      }
+      if (ref.read(offlineDownloadProvider).blocksNetwork) {
+        throw OfflineModeBlockedException();
+      }
+    }
 
     Future<void> assertCommitAllowed() async {
       downloadToken.throwIfCancelled();
@@ -1315,27 +1324,18 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
           .ensureNetworkAllowed()) {
         throw OfflineModeBlockedException();
       }
-      if (source != null) {
-        final live = ref.read(bookSourcesByIdProvider)[source.id];
-        if (live == null ||
-            !live.enabled ||
-            svc.cookieStore.sessionEpoch(source.id) != startEpoch ||
-            SourceAuthPolicy.accountFingerprint(live) != startAccountKey) {
-          throw RequestCancelledException(
-            taskId: downloadToken.taskId,
-            reason: '书源会话、状态或账号已变更，已中止入库',
-          );
-        }
-      }
+      checkBeforeWrite();
     }
 
+    state = state.copyWith(downloadingIds: {...state.downloadingIds, entry.id});
+    final detachLifecycle = svc.attachSourceLifecycleToken(
+      source.id,
+      downloadToken,
+    );
     try {
       await assertCommitAllowed();
 
       if (entry.isOnlineManga) {
-        if (source == null) {
-          throw Exception('找不到对应书源，无法保存在线漫画');
-        }
         final resolvedCoverHeaders =
             entry.coverUrl != null && entry.coverUrl!.trim().isNotEmpty
             ? ImageRequestHeaders.resolve(
@@ -1392,6 +1392,7 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
       final imported = await ref
           .read(libraryProvider.notifier)
           .importDownloadedBytes(
+            beforeWrite: checkBeforeWrite,
             bytes: bytes,
             filename: safeName,
             title: entry.title,

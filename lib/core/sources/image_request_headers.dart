@@ -68,6 +68,28 @@ class ImageRequestHeaders {
   static const defaultAccept =
       'image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
 
+  // These headers describe the representation, never the source account.
+  // Unknown names (including custom API keys) stay at their original origin.
+  static bool isPublicHeader(String name) => const {
+    'accept',
+    'accept-language',
+    'accept-encoding',
+    'user-agent',
+  }.contains(name.trim().toLowerCase());
+
+  static void _retainPublicImageHeaders(Map<String, String> headers) {
+    headers.removeWhere((name, value) {
+      if (name.toLowerCase() != 'referer') return !isPublicHeader(name);
+      final uri = Uri.tryParse(value);
+      return uri == null ||
+          !const {'http', 'https'}.contains(uri.scheme) ||
+          uri.host.isEmpty ||
+          uri.userInfo.isNotEmpty ||
+          uri.hasQuery ||
+          uri.hasFragment;
+    });
+  }
+
   static int _effectivePort(Uri uri) {
     if (uri.hasPort) return uri.port;
     return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
@@ -151,10 +173,7 @@ class ImageRequestHeaders {
     }
 
     if (!allowCreds) {
-      sanitized.removeWhere(
-        (k, _) =>
-            k.toLowerCase() == 'cookie' || k.toLowerCase() == 'authorization',
-      );
+      _retainPublicImageHeaders(sanitized);
     }
     return sanitized;
   }
@@ -285,11 +304,7 @@ class ImageRequestHeaders {
           headers.removeWhere((k, _) => k.toLowerCase() == 'authorization');
         }
         if (!allowSessionCredentials) {
-          headers.removeWhere(
-            (k, _) =>
-                k.toLowerCase() == 'cookie' ||
-                k.toLowerCase() == 'authorization',
-          );
+          _retainPublicImageHeaders(headers);
         }
       } else {
         // Non-session sources still must not leak Authorization cross-origin /
@@ -299,11 +314,7 @@ class ImageRequestHeaders {
         }
         if (_isHttpsDowngrade(sourceBaseUri, imageUri) ||
             _isSameHostDifferentPort(sourceBaseUri, imageUri)) {
-          headers.removeWhere(
-            (k, _) =>
-                k.toLowerCase() == 'cookie' ||
-                k.toLowerCase() == 'authorization',
-          );
+          _retainPublicImageHeaders(headers);
         }
       }
 
@@ -387,7 +398,9 @@ class ImageRequestHeaders {
     final k = key.trim();
     final v = value.trim();
     if (k.isEmpty || v.isEmpty) return;
-    target.removeWhere((existing, _) => existing.toLowerCase() == k.toLowerCase());
+    target.removeWhere(
+      (existing, _) => existing.toLowerCase() == k.toLowerCase(),
+    );
     target[k] = v;
   }
 

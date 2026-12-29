@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' hide BytesBuilder;
 import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
+
 import '../models/book_source.dart';
 import '../parsers/media_format_utils.dart';
 import 'adapters/book_payload_validator.dart';
@@ -70,7 +72,7 @@ class BookSourceService {
     Future<bool> Function()? ensureNetworkAllowed,
     bool Function(String sourceId)? hasPersistedSource,
     bool Function(String sourceId, String expectedAccountKey)?
-        isSessionScopeValid,
+    isSessionScopeValid,
   }) : _client = client ?? http.Client(),
        _globalUserAgentProvider = globalUserAgentProvider,
        _cookieStore = cookieStore ?? SourceCookieStore(),
@@ -99,7 +101,7 @@ class BookSourceService {
   final Future<bool> Function()? _ensureNetworkAllowed;
   final bool Function(String sourceId)? _hasPersistedSource;
   final bool Function(String sourceId, String expectedAccountKey)?
-      _isSessionScopeValid;
+  _isSessionScopeValid;
   final MangaSourceEngine _mangaEngine;
   late final ZLibrarySourceAdapter _zLibraryAdapter;
 
@@ -241,7 +243,8 @@ class BookSourceService {
 
     void validateLifecycle() {
       opToken.throwIfCancelled();
-      if (isSessionSource && _cookieStore.sessionEpoch(sourceId) != startEpoch) {
+      if (isSessionSource &&
+          _cookieStore.sessionEpoch(sourceId) != startEpoch) {
         throw RequestCancelledException(
           taskId: opToken.taskId,
           reason: '会话已清理或变更，已放弃过期操作',
@@ -335,8 +338,7 @@ class BookSourceService {
           sourceBaseUri != null &&
           sourceBaseUri.host.isNotEmpty &&
           effectiveUri.host.isNotEmpty &&
-          sourceBaseUri.host.toLowerCase() ==
-              effectiveUri.host.toLowerCase() &&
+          sourceBaseUri.host.toLowerCase() == effectiveUri.host.toLowerCase() &&
           (sourceBaseUri.hasPort
                   ? sourceBaseUri.port
                   : (sourceBaseUri.scheme.toLowerCase() == 'https'
@@ -385,11 +387,7 @@ class BookSourceService {
             value.toLowerCase().startsWith('basic ')) {
           continue;
         }
-        if (stripCredsFromExtra &&
-            (lower == 'cookie' ||
-                lower == 'authorization' ||
-                lower == 'origin' ||
-                lower == 'referer')) {
+        if (stripCredsFromExtra && !ImageRequestHeaders.isPublicHeader(lower)) {
           continue;
         }
         headers.removeWhere((k, _) => k.toLowerCase() == lower);
@@ -884,9 +882,7 @@ class BookSourceService {
         declaredLength != null &&
         declaredLength > maxBytes) {
       onAbort?.call();
-      throw InvalidBookPayloadException(
-        '下载文件体积超出允许上限（$declaredLength 字节）',
-      );
+      throw InvalidBookPayloadException('下载文件体积超出允许上限（$declaredLength 字节）');
     }
 
     final builder = BytesBuilder(copy: false);
@@ -932,9 +928,7 @@ class BookSourceService {
         }
         if (maxBytes != null && builder.length + chunk.length > maxBytes) {
           finishError(
-            InvalidBookPayloadException(
-              '下载文件体积超出允许上限（>$maxBytes 字节）',
-            ),
+            InvalidBookPayloadException('下载文件体积超出允许上限（>$maxBytes 字节）'),
           );
           return;
         }
@@ -1568,9 +1562,10 @@ class BookSourceService {
           _firstChildText(entry, 'content') ??
           '';
 
-      final authorEl = entry.childElements
-          .cast<XmlElement?>()
-          .firstWhere((e) => e?.name.local == 'author', orElse: () => null);
+      final authorEl = entry.childElements.cast<XmlElement?>().firstWhere(
+        (e) => e?.name.local == 'author',
+        orElse: () => null,
+      );
       final author = authorEl != null
           ? (_firstChildText(authorEl, 'name') ?? '未知作者')
           : '未知作者';
@@ -1579,8 +1574,9 @@ class BookSourceService {
       var ext = 'epub';
       String? coverUrl;
 
-      for (final link
-          in entry.childElements.where((e) => e.name.local == 'link')) {
+      for (final link in entry.childElements.where(
+        (e) => e.name.local == 'link',
+      )) {
         final rel = (link.getAttribute('rel') ?? '').toLowerCase();
         final type = (link.getAttribute('type') ?? '').toLowerCase();
         final rawHref = link.getAttribute('href') ?? '';
@@ -1688,7 +1684,8 @@ class BookSourceService {
     for (final item in rawList) {
       idx++;
       if (item is! Map) continue;
-      final title = _readDotPath(item, source.titleKey)?.toString().trim() ?? '';
+      final title =
+          _readDotPath(item, source.titleKey)?.toString().trim() ?? '';
       final rawDl =
           _readDotPath(item, source.downloadUrlKey)?.toString().trim() ?? '';
       if (title.isEmpty || rawDl.isEmpty) continue;
@@ -1696,8 +1693,10 @@ class BookSourceService {
       final author =
           _readDotPath(item, source.authorKey)?.toString().trim() ?? '未知作者';
       final rawCover = _readDotPath(item, source.coverKey)?.toString().trim();
-      final fmtRaw =
-          _readDotPath(item, source.formatKey)?.toString().toLowerCase().trim();
+      final fmtRaw = _readDotPath(
+        item,
+        source.formatKey,
+      )?.toString().toLowerCase().trim();
       final ext = (fmtRaw != null && fmtRaw.isNotEmpty)
           ? fmtRaw.replaceAll('.', '')
           : _guessExtension(rawDl);

@@ -462,7 +462,8 @@ class LibraryStore {
   Future<String> loadFollowNotificationPermission() => serial(() async {
     try {
       final prefs = await _preferences();
-      return prefs.getString(_followNotificationPermissionKey) ?? 'notRequested';
+      return prefs.getString(_followNotificationPermissionKey) ??
+          'notRequested';
     } catch (_) {
       if (RestoreJournal.active) rethrow;
       return 'notRequested';
@@ -525,7 +526,11 @@ class LibraryStore {
 
   // A missing local file must not destroy an existing book's notes. Only
   // restore a hash match at its canonical vault location.
-  Future<BookItem> _restoreDuplicate(BookItem book, Uint8List bytes) async {
+  Future<BookItem> _restoreDuplicate(
+    BookItem book,
+    Uint8List bytes,
+    void Function()? beforeWrite,
+  ) async {
     final path = book.filePath;
     if (book.isOnlineManga || await File(path).exists()) return book;
     final vault = await _vaultDir();
@@ -535,16 +540,23 @@ class LibraryStore {
       throw const FormatException('书籍路径不属于当前书库');
     }
     await books.create(recursive: true);
-    await _writeMedia(path, bytes);
+    beforeWrite?.call();
+    await _writeMedia(path, bytes, beforeCommit: beforeWrite);
     return book;
   }
 
-  Future<void> _writeMedia(String path, Uint8List bytes) async {
+  Future<void> _writeMedia(
+    String path,
+    Uint8List bytes, {
+    void Function()? beforeCommit,
+  }) async {
     final temp = await File(path).parent.createTemp('.import-');
     MediaCacheBudget.track(temp);
     try {
       final file = File(p.join(temp.path, 'content'));
       await file.writeAsBytes(bytes, flush: true);
+      // Last cancellable point: after this rename the media must be indexed.
+      beforeCommit?.call();
       await file.rename(path);
     } finally {
       MediaCacheBudget.release(temp);
@@ -627,6 +639,7 @@ class LibraryStore {
   }
 
   Future<BookItem?> importBytes({
+    void Function()? beforeWrite,
     required Uint8List bytes,
     required String filename,
     required List<BookItem> existingBooks,
@@ -636,6 +649,7 @@ class LibraryStore {
     bool favorite = false,
     List<String> collections = const [],
   }) => serial(() async {
+    beforeWrite?.call();
     final ext = _extractCompositeExtension(filename);
     final format = BookFormat.fromFilename(filename);
     if (format == null) return null;
@@ -646,7 +660,7 @@ class LibraryStore {
       (b) => b?.fileHash == hash,
       orElse: () => null,
     );
-    if (dup != null) return _restoreDuplicate(dup, bytes);
+    if (dup != null) return _restoreDuplicate(dup, bytes, beforeWrite);
 
     final fallbackTitle = overrideTitle?.trim().isNotEmpty == true
         ? overrideTitle!.trim()
@@ -671,8 +685,10 @@ class LibraryStore {
       if (await computeFileSha256(File(storedBookPath)) != hash) {
         throw const FormatException('目标已存在且内容不符');
       }
+      beforeWrite?.call();
     } else {
-      await _writeMedia(storedBookPath, bytes);
+      beforeWrite?.call();
+      await _writeMedia(storedBookPath, bytes, beforeCommit: beforeWrite);
     }
 
     return _finalizeBookItem(

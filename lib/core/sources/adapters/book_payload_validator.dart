@@ -107,7 +107,9 @@ class BookPayloadValidator {
     String? contentEncoding,
     int maxBytes = defaultMaxBytes,
   }) async {
-    if (bytes.length >= isolateOffloadThresholdBytes) {
+    // A tiny ZIP can expand to many MiB. Never inflate archives on the UI isolate.
+    if (bytes.length >= isolateOffloadThresholdBytes ||
+        _startsWithZipSignature(bytes)) {
       await compute(
         _validatePayloadIsolateEntry,
         _PayloadValidationRequest(
@@ -162,9 +164,7 @@ class BookPayloadValidator {
       throw const InvalidBookPayloadException('下载文件为空，已取消导入');
     }
     if (bytes.length > maxBytes) {
-      throw InvalidBookPayloadException(
-        '下载文件体积超出允许上限（${bytes.length} 字节）',
-      );
+      throw InvalidBookPayloadException('下载文件体积超出允许上限（${bytes.length} 字节）');
     }
 
     final isCompressedTransfer = _hasTransportContentEncoding(contentEncoding);
@@ -351,7 +351,9 @@ class BookPayloadValidator {
         _validateSevenZip(bytes);
       case 'fb2':
         if (!lowerHead.contains('<fictionbook') ||
-            !_decodeTailSample(bytes).toLowerCase().contains('</fictionbook>')) {
+            !_decodeTailSample(bytes)
+                .toLowerCase()
+                .contains('</fictionbook>')) {
           throw const InvalidBookPayloadException('FB2 文件结构不完整或格式不匹配');
         }
       case 'rtf':
@@ -445,8 +447,9 @@ class BookPayloadValidator {
         end == null ||
         total == null ||
         start != 0 ||
-        end + 1 < total ||
-        (!isCompressedTransfer && actualBytes < total)) {
+        total <= 0 ||
+        end + 1 != total ||
+        (!isCompressedTransfer && actualBytes != total)) {
       throw InvalidBookPayloadException(
         '下载响应为残缺分段内容（Content-Range: $trimmed），已拒绝导入',
       );
@@ -508,10 +511,7 @@ class BookPayloadValidator {
 
     switch (ext) {
       case 'epub':
-        _validateEpubStructure(
-          fileMap,
-          verifyTailSpine: bytes.length > _fullZipVerifyMaxBytes,
-        );
+        _validateEpubStructure(fileMap);
       case 'docx':
         _validateDocxStructure(fileMap);
       case 'cbz':
@@ -533,10 +533,7 @@ class BookPayloadValidator {
     }
   }
 
-  static void _validateEpubStructure(
-    Map<String, ArchiveFile> fileMap, {
-    required bool verifyTailSpine,
-  }) {
+  static void _validateEpubStructure(Map<String, ArchiveFile> fileMap) {
     final mimetypeEntry = fileMap['mimetype'];
     if (mimetypeEntry != null) {
       if (mimetypeEntry.size > 256) {
@@ -606,7 +603,9 @@ class BookPayloadValidator {
 
     final opfEntry = fileMap[normalizedOpfPath.toLowerCase()];
     if (opfEntry == null) {
-      throw const InvalidBookPayloadException('EPUB 缺少 container.xml 指向的 OPF 清单文件');
+      throw const InvalidBookPayloadException(
+        'EPUB 缺少 container.xml 指向的 OPF 清单文件',
+      );
     }
     final opfBytes = _readBoundedZipEntry(
       opfEntry,
@@ -636,57 +635,52 @@ class BookPayloadValidator {
     }
 
     final opfDir = p.posix.dirname(normalizedOpfPath);
-    final resolvedSpineEntries = <ArchiveFile>[];
-    var spineRefCount = 0;
+    final checked = <ArchiveFile>{};
+    var chapterBytes = 0;
     for (final ref in opfXml.descendants.whereType<XmlElement>()) {
       if (ref.name.local.toLowerCase() != 'itemref') continue;
-      final idref = ref.getAttribute('idref')?.trim();
-      if (idref == null || idref.isEmpty) continue;
-      spineRefCount++;
-      final href = manifest[idref];
-      if (href == null) continue;
-      final cleanHref = href.split('#').first.split('?').first.trim();
-      if (cleanHref.isEmpty) continue;
-      String decodedHref;
+      final href = manifest[ref.getAttribute('idref')?.trim()];
+      final clean = href?.split('#').first.split('?').first.trim() ?? '';
+      String decoded;
       try {
-        decodedHref = Uri.decodeFull(cleanHref);
-      } catch (_) {
-        decodedHref = cleanHref;
+        decoded = Uri.decodeFull(clean);
+      } on FormatException {
+        decoded = clean;
       }
-      final resolved = _resolveRelativeZipPath(opfDir, decodedHref);
-      if (resolved == null) continue;
-      final entry = fileMap[resolved.toLowerCase()];
-      if (entry != null) {
-        resolvedSpineEntries.add(entry);
+      final path = _resolveRelativeZipPath(opfDir, decoded);
+      final entry = path == null ? null : fileMap[path.toLowerCase()];
+      if (entry == null) {
+        if (ref.getAttribute('linear')?.toLowerCase() == 'no') continue;
+        throw const InvalidBookPayloadException('EPUB 阅读顺序引用的章节缺失');
       }
-    }
-    if (spineRefCount == 0 || resolvedSpineEntries.isEmpty) {
-      throw const InvalidBookPayloadException(
-        'EPUB OPF spine 未指向归档内任何可读章节文档',
+      if (!checked.add(entry)) continue;
+      chapterBytes += entry.size;
+      if (chapterBytes > defaultMaxBytes) {
+        throw const InvalidBookPayloadException('EPUB 正文解压总量超过安全上限');
+      }
+      final data = _readBoundedZipEntry(
+        entry,
+        maxBytes: _maxSampleMediaEntryBytes,
+        label: 'EPUB 章节',
       );
-    }
-
-    // Verify first readable spine document actually decompresses cleanly and
-    // is non-empty (and last spine item on large archives).
-    final firstBytes = _readBoundedZipEntry(
-      resolvedSpineEntries.first,
-      maxBytes: _maxXmlMetadataEntryBytes,
-      label: 'EPUB 首个章节资源',
-    );
-    if (firstBytes.isEmpty) {
-      throw const InvalidBookPayloadException('EPUB 首个章节资源为空');
-    }
-    if (verifyTailSpine && resolvedSpineEntries.length > 1) {
-      final lastBytes = _readBoundedZipEntry(
-        resolvedSpineEntries.last,
-        maxBytes: _maxXmlMetadataEntryBytes,
-        label: 'EPUB 末尾章节资源',
-      );
-      if (lastBytes.isEmpty) {
-        throw const InvalidBookPayloadException('EPUB 末尾章节资源为空');
+      // Do not build a DOM for a large chapter. Check the actual document
+      // envelope, tolerating legacy HTML, XML declarations and UTF-16 markup.
+      final head = _decodeHeadSample(data).replaceAll('\u0000', '');
+      final tail = _decodeTailSample(data).replaceAll('\u0000', '');
+      final root = _chapterRoot.firstMatch(head)?.group(1)?.toLowerCase();
+      if (root == null || !tail.toLowerCase().contains('</$root>')) {
+        throw const InvalidBookPayloadException('EPUB 章节不是完整的 HTML 或 SVG 文档');
       }
+    }
+    if (checked.isEmpty) {
+      throw const InvalidBookPayloadException('EPUB 阅读顺序中没有可读章节');
     }
   }
+
+  static final _chapterRoot = RegExp(
+    r'<((?:[\w.-]+:)?(?:html|svg))(?=[\s>])',
+    caseSensitive: false,
+  );
 
   static void _validateDocxStructure(Map<String, ArchiveFile> fileMap) {
     final contentTypes = fileMap['[content_types].xml'];
@@ -727,16 +721,18 @@ class BookPayloadValidator {
   }
 
   static void _validateCbzStructure(List<ArchiveFile> files) {
-    final imageEntries = files.where((f) {
-      final lower = f.name.replaceAll('\\', '/').toLowerCase();
-      if (lower.startsWith('__macosx/') ||
-          lower.contains('/__macosx/') ||
-          p.posix.basename(lower).startsWith('._')) {
-        return false;
-      }
-      final ext = p.posix.extension(lower);
-      return _comicImageExts.contains(ext);
-    }).toList(growable: false);
+    final imageEntries = files
+        .where((f) {
+          final lower = f.name.replaceAll('\\', '/').toLowerCase();
+          if (lower.startsWith('__macosx/') ||
+              lower.contains('/__macosx/') ||
+              p.posix.basename(lower).startsWith('._')) {
+            return false;
+          }
+          final ext = p.posix.extension(lower);
+          return _comicImageExts.contains(ext);
+        })
+        .toList(growable: false);
 
     if (imageEntries.isEmpty) {
       throw const InvalidBookPayloadException('CBZ 归档不包含任何可识别的漫画图片文件');
@@ -975,9 +971,8 @@ class BookPayloadValidator {
     } catch (_) {
       // Truncated JSON error response starting with `{"success":` or `{"error":`
       final lower = trimmedHead.toLowerCase();
-      if (RegExp(
-        r'^\{\s*"(success|error|message|msg|code|status|detail)"\s*:',
-      ).hasMatch(lower)) {
+      if (RegExp(r'^\{\s*"(success|error|message|msg|code|status|detail)"\s*:')
+          .hasMatch(lower)) {
         return true;
       }
     }

@@ -426,6 +426,8 @@ void main() {
     late String crossHostBase;
     final originAudit = <_HeaderAuditRecord>[];
     final targetAudit = <_HeaderAuditRecord>[];
+    final keyAtTarget = <bool>[];
+    final keyAtOrigin = <bool>[];
 
     setUpAll(() async {
       originServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -435,6 +437,7 @@ void main() {
       crossHostBase = 'http://localhost:${targetServer.port}';
 
       originServer.listen((req) async {
+        keyAtOrigin.add(req.headers['x-api-key'] != null);
         originAudit.add(
           _HeaderAuditRecord(
             uri: req.uri,
@@ -484,6 +487,7 @@ void main() {
       });
 
       targetServer.listen((req) async {
+        keyAtTarget.add(req.headers['x-api-key'] != null);
         targetAudit.add(
           _HeaderAuditRecord(
             uri: req.uri,
@@ -558,6 +562,7 @@ void main() {
           final crossPortReq = ImageRequestHeaders.resolve(
             imageUrl: '$originBase/redir-cross-port',
             source: src,
+            perImageHeaders: const {'X-Api-Key': 'synthetic'},
             retryAttempt: 1,
           );
           await _resolveImageProvider(
@@ -567,6 +572,9 @@ void main() {
           expect(originAudit.single.hasAuthorization, isTrue);
           expect(targetAudit.single.hasCookie, isFalse);
           expect(targetAudit.single.hasAuthorization, isFalse);
+
+          expect(keyAtOrigin.last, isTrue);
+          expect(keyAtTarget.last, isFalse);
 
           // 3. Cross-host 302 redirect (127.0.0.1 -> localhost) strips BOTH!
           originAudit.clear();
