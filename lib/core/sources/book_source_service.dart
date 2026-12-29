@@ -170,6 +170,18 @@ class BookSourceService {
     return entry;
   }
 
+  /// Attaches an external caller [token] (such as an end-to-end download +
+  /// import transaction in [DiscoverNotifier]) to [sourceId]'s lifecycle so
+  /// `clearSession`, `disable`, `delete`, or account switches cancel it
+  /// immediately across async boundaries (F · P2-02).
+  void Function() attachSourceLifecycleToken(
+    String? sourceId,
+    RequestToken token,
+  ) {
+    final entry = _registerSourceToken(sourceId, token);
+    return () => _unregisterSourceToken(entry);
+  }
+
   void _unregisterSourceToken(_TrackedTokenEntry? entry) {
     if (entry == null) return;
     final current = _activeTokensBySource[entry.sourceId];
@@ -227,9 +239,8 @@ class BookSourceService {
             wasDeleted ||
             (_hasPersistedSource?.call(sourceId) ?? false));
 
-    void validate() {
+    void validateLifecycle() {
       opToken.throwIfCancelled();
-      opToken.throwIfTimedOut();
       if (isSessionSource && _cookieStore.sessionEpoch(sourceId) != startEpoch) {
         throw RequestCancelledException(
           taskId: opToken.taskId,
@@ -259,6 +270,11 @@ class BookSourceService {
       }
     }
 
+    void validate() {
+      validateLifecycle();
+      opToken.throwIfTimedOut();
+    }
+
     return SourceOperationScope(
       sourceId: sourceId,
       startEpoch: startEpoch,
@@ -267,6 +283,7 @@ class BookSourceService {
       isTemporaryPreview: isTemporaryPreview,
       token: opToken,
       validate: validate,
+      validateLifecycle: validateLifecycle,
     );
   }
 
@@ -697,6 +714,9 @@ class BookSourceService {
           token: token,
           timeout: streamBudget,
           maxBytes: maxResponseBytes,
+          onAbort: () {
+            if (!hopAbort.isCompleted) hopAbort.complete();
+          },
         );
         final response = http.Response.bytes(
           responseBytes,
@@ -852,15 +872,18 @@ class BookSourceService {
     required RequestToken token,
     required Duration timeout,
     int? maxBytes,
+    void Function()? onAbort,
   }) async {
     token.throwIfCancelled();
     if (timeout <= Duration.zero) {
+      onAbort?.call();
       throw TimeoutException('响应流读取超过剩余预算时间');
     }
     final declaredLength = streamed.contentLength;
     if (maxBytes != null &&
         declaredLength != null &&
         declaredLength > maxBytes) {
+      onAbort?.call();
       throw InvalidBookPayloadException(
         '下载文件体积超出允许上限（$declaredLength 字节）',
       );
@@ -871,6 +894,7 @@ class BookSourceService {
     StreamSubscription<List<int>>? sub;
 
     void finishError(Object err, [StackTrace? st]) {
+      onAbort?.call();
       if (!completer.isCompleted) {
         completer.completeError(err, st);
       }
@@ -1326,10 +1350,38 @@ class BookSourceService {
     BookSource? source,
     Map<String, String>? requestHeaders,
     RequestToken? token,
+    Duration timeout = const Duration(seconds: 12),
+    bool isTemporaryPreview = false,
   }) async {
+    token?.throwIfCancelled();
+    token?.throwIfTimedOut();
     if (url == null || url.trim().isEmpty) return null;
+
+    if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+      throw OfflineModeBlockedException();
+    }
+    token?.throwIfCancelled();
+    token?.throwIfTimedOut();
+
+    final coverBudgetToken = token != null
+        ? token.createChild(maxTimeout: timeout)
+        : RequestToken(timeout: timeout);
+    final scope = source != null
+        ? _captureOperationScope(
+            source,
+            callerToken: coverBudgetToken,
+            defaultTimeout: timeout,
+            isTemporaryPreview: isTemporaryPreview,
+          )
+        : null;
+    final effectiveToken = scope?.token ?? coverBudgetToken;
+    scope?.validate();
+    final tracked = source != null
+        ? _registerSourceToken(source.id, effectiveToken)
+        : null;
+
     try {
-      final uri = Uri.parse(url);
+      final uri = Uri.parse(url.trim());
       final isSessionSource = SourceAuthPolicy.isZLibrarySource(source);
       final stripCreds =
           source != null &&
@@ -1340,19 +1392,65 @@ class BookSourceService {
         uri: uri,
         source: stripCreds ? null : source,
         extraHeaders: requestHeaders,
-        timeout: const Duration(seconds: 12),
-        token: token,
+        timeout: timeout,
+        token: effectiveToken,
         allowRetry: false,
         followRedirects: true,
         stripSourceCredentials: stripCreds,
         forceSecureCookies: isSessionSource && !stripCreds,
+        expectedSessionEpoch: scope?.startEpoch,
+        validateScope: scope?.validate,
       );
-      if (detailed.response.statusCode >= 200 &&
-          detailed.response.statusCode < 300) {
+      effectiveToken.throwIfCancelled();
+      token?.throwIfCancelled();
+      if (token != null && token.remainingTimeout == Duration.zero) {
+        throw TimeoutException('下载总体预算已耗尽，已中止封面获取');
+      }
+      scope?.validate();
+      final code = detailed.response.statusCode;
+      if (code >= 200 &&
+          code < 300 &&
+          code != 204 &&
+          code != 206 &&
+          detailed.response.bodyBytes.isNotEmpty) {
         return detailed.response.bodyBytes;
       }
-    } catch (_) {}
-    return null;
+      return null;
+    } on RequestCancelledException {
+      rethrow;
+    } on OfflineModeBlockedException {
+      rethrow;
+    } on TimeoutException {
+      token?.throwIfCancelled();
+      scope?.validateLifecycle();
+      if (token != null && token.remainingTimeout == Duration.zero) {
+        rethrow;
+      }
+      if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+        throw OfflineModeBlockedException();
+      }
+      // Only the optional cover's shorter sub-budget expired while the parent
+      // download budget still has remaining time: degrade cleanly to no cover.
+      return null;
+    } catch (_) {
+      token?.throwIfCancelled();
+      if (effectiveToken.isCancelled) {
+        throw RequestCancelledException(
+          taskId: effectiveToken.taskId,
+          reason: effectiveToken.cancelReason,
+        );
+      }
+      if (token != null && token.remainingTimeout == Duration.zero) {
+        throw TimeoutException('下载总体预算已耗尽，已中止封面获取');
+      }
+      if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+        throw OfflineModeBlockedException();
+      }
+      scope?.validateLifecycle();
+      return null;
+    } finally {
+      _unregisterSourceToken(tracked);
+    }
   }
 
   static String? _extractExtensionFromUri(Uri uri) {

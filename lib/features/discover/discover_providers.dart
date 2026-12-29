@@ -1277,20 +1277,61 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
     RemoteBookEntry entry, {
     bool favorite = false,
     List<String> collections = const [],
+    RequestToken? token,
+    Duration coverTimeout = const Duration(seconds: 12),
   }) async {
     if (state.downloadingIds.contains(entry.id)) return false;
 
+    // Independent download token (or child of caller token) so cancelling
+    // search/switching tabs never interrupts an in-flight download, while
+    // explicit cancel / timeout / offline / source lifecycle mutations abort
+    // deterministically before writing anything to the vault (N4, F · P2-02).
+    token?.throwIfCancelled();
+    token?.throwIfTimedOut();
+    final downloadToken = token != null
+        ? token.createChild(maxTimeout: const Duration(seconds: 45))
+        : RequestToken(timeout: const Duration(seconds: 45));
+
     state = state.copyWith(downloadingIds: {...state.downloadingIds, entry.id});
-    // Independent download token so cancelling search/switching sources never
-    // interrupts an in-flight book download (N4).
-    final downloadToken = RequestToken(timeout: const Duration(seconds: 45));
+
+    final svc = ref.read(bookSourceServiceProvider);
+    final source = ref.read(bookSourcesByIdProvider)[entry.sourceId];
+    final startEpoch = source != null
+        ? svc.cookieStore.sessionEpoch(source.id)
+        : null;
+    final startAccountKey = source != null
+        ? SourceAuthPolicy.accountFingerprint(source)
+        : null;
+    final detachLifecycle = svc.attachSourceLifecycleToken(
+      source?.id,
+      downloadToken,
+    );
+
+    Future<void> assertCommitAllowed() async {
+      downloadToken.throwIfCancelled();
+      downloadToken.throwIfTimedOut();
+      if (!await ref
+          .read(offlineDownloadProvider.notifier)
+          .ensureNetworkAllowed()) {
+        throw OfflineModeBlockedException();
+      }
+      if (source != null) {
+        final live = ref.read(bookSourcesByIdProvider)[source.id];
+        if (live == null ||
+            !live.enabled ||
+            svc.cookieStore.sessionEpoch(source.id) != startEpoch ||
+            SourceAuthPolicy.accountFingerprint(live) != startAccountKey) {
+          throw RequestCancelledException(
+            taskId: downloadToken.taskId,
+            reason: '书源会话、状态或账号已变更，已中止入库',
+          );
+        }
+      }
+    }
 
     try {
-      final svc = ref.read(bookSourceServiceProvider);
-      final source = ref
-          .read(bookSourcesProvider)
-          .cast<BookSource?>()
-          .firstWhere((s) => s?.id == entry.sourceId, orElse: () => null);
+      await assertCommitAllowed();
+
       if (entry.isOnlineManga) {
         if (source == null) {
           throw Exception('找不到对应书源，无法保存在线漫画');
@@ -1308,6 +1349,7 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
             : source.buildRequestHeaders(
                 globalDefault: ref.read(settingsProvider).defaultUserAgent,
               );
+        await assertCommitAllowed();
         final book = await ref
             .read(libraryProvider.notifier)
             .addOnlineManga(
@@ -1323,19 +1365,27 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
             );
         return book != null;
       }
+
       final bytes = await svc.downloadBytes(
         entry.downloadUrl,
         source: source,
         token: downloadToken,
         expectedExtension: entry.formatExtension,
       );
+      await assertCommitAllowed();
+
       final coverBytes = await svc.downloadOptionalCover(
         entry.coverUrl,
         source: source,
-        token: downloadToken.createChild(
-          maxTimeout: const Duration(seconds: 12),
-        ),
+        token: downloadToken,
+        timeout: coverTimeout,
       );
+
+      // Final pre-commit boundary check right before writing to the vault:
+      // ensures late cancel, timeout, offline switch, clearSession, disable,
+      // delete, or account switch during cover fetch or post-fetch NEVER
+      // writes any book or file into the library (F · P2-02).
+      await assertCommitAllowed();
 
       final safeName =
           '${entry.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')}.${entry.formatExtension}';
@@ -1352,6 +1402,7 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
           );
       return imported != null;
     } finally {
+      detachLifecycle();
       final next = Set<String>.from(state.downloadingIds)..remove(entry.id);
       state = state.copyWith(downloadingIds: next);
     }

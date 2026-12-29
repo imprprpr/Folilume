@@ -17,6 +17,7 @@ class SourceOperationScope {
     required this.isTemporaryPreview,
     required this.token,
     required this.validate,
+    required this.validateLifecycle,
   });
 
   final String sourceId;
@@ -30,6 +31,10 @@ class SourceOperationScope {
   /// token was cancelled/expired, the source's session epoch changed, or its
   /// persisted enabled/account scope became invalid.
   final void Function() validate;
+
+  /// Validates cancellation, session epoch, and persisted enabled/account
+  /// scope WITHOUT throwing on this child token's own sub-budget expiry.
+  final void Function() validateLifecycle;
 }
 
 /// Identifies specialized custom-JSON adapters that use their own protocol
