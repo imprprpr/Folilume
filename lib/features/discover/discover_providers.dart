@@ -10,6 +10,7 @@ import '../../core/sources/book_source_service.dart';
 import '../../core/sources/image_request_headers.dart';
 import '../../core/sources/manga_source_engine.dart';
 import '../../core/sources/request_scheduler.dart';
+import '../../core/sources/source_auth_policy.dart';
 import '../../core/sources/source_cookie_store.dart';
 import '../../core/sources/source_diagnostics.dart';
 import '../../core/sources/source_identity.dart';
@@ -68,6 +69,19 @@ final bookSourceServiceProvider = Provider<BookSourceService>(
     scheduler: ref.read(sourceRequestSchedulerProvider),
     ensureNetworkAllowed: () =>
         ref.read(offlineDownloadProvider.notifier).ensureNetworkAllowed(),
+    hasPersistedSource: (sourceId) {
+      if (!ref.mounted) return false;
+      return ref.read(bookSourcesProvider).any((s) => s.id == sourceId);
+    },
+    isSessionScopeValid: (sourceId, expectedAccountKey) {
+      if (!ref.mounted) return false;
+      final current = ref
+          .read(bookSourcesProvider)
+          .cast<BookSource?>()
+          .firstWhere((s) => s?.id == sourceId, orElse: () => null);
+      if (current == null || !current.enabled) return false;
+      return SourceAuthPolicy.accountFingerprint(current) == expectedAccountKey;
+    },
   ),
 );
 
@@ -335,7 +349,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     required bool freezeDownloads,
     required String freezeReason,
   }) async {
-    ref.read(sourceCookieStoreProvider).clearSession(sourceId);
+    ref.read(bookSourceServiceProvider).clearSession(sourceId);
     await ref.read(mangaSourceEngineProvider).clearSession(sourceId);
     await ref.read(mangaSourceEngineProvider).cancelGroup('source_$sourceId');
     if (freezeDownloads) {
@@ -436,10 +450,11 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
             .toList();
         await _save(next);
         if (!enabled) {
-          await ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
-          await ref
-              .read(offlineDownloadManagerProvider)
-              .freezeTasksForSource(id, reason: '对应书源已停用，下载任务已暂停');
+          await _invalidateSourceRuntime(
+            id,
+            freezeDownloads: true,
+            freezeReason: '对应书源已停用，下载任务已暂停',
+          );
         }
       });
 
@@ -448,7 +463,7 @@ class BookSourcesNotifier extends Notifier<List<BookSource>> {
     required String reason,
   }) async {
     for (final id in ids) {
-      ref.read(sourceCookieStoreProvider).clearSession(id);
+      ref.read(bookSourceServiceProvider).clearSession(id);
       await ref.read(mangaSourceEngineProvider).clearSession(id);
       await ref.read(mangaSourceEngineProvider).cancelGroup('source_$id');
       await ref
@@ -1198,6 +1213,7 @@ class DiscoverNotifier extends Notifier<DiscoverState> {
         entry.downloadUrl,
         source: source,
         token: downloadToken,
+        expectedExtension: entry.formatExtension,
       );
       final coverBytes = await svc.downloadOptionalCover(
         entry.coverUrl,

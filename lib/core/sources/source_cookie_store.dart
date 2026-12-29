@@ -156,6 +156,7 @@ class SourceCookieStore {
     Iterable<String> setCookieHeaders, {
     CookieOrigin origin = CookieOrigin.server,
     int? expectedEpoch,
+    bool forceSecure = false,
   }) {
     final now = _clock();
     final host = responseUri.host.trim().toLowerCase();
@@ -171,6 +172,7 @@ class SourceCookieStore {
         raw: raw,
         origin: origin,
         now: now,
+        forceSecure: forceSecure,
       );
       if (parsed == null) continue;
       _upsertRuntimeCookie(parsed, now);
@@ -178,12 +180,14 @@ class SourceCookieStore {
   }
 
   /// Stores a script-written cookie (`Set-Cookie` format or `k=v; k2=v2`) for
-  /// [sourceId] scoped to [uri].
+  /// [sourceId] scoped to [uri]. Defaults [secure] to `true` whenever [uri]
+  /// uses HTTPS so session tokens cannot leak over plaintext HTTP (D · P1-02).
   void setScriptCookie(
     String sourceId,
     Uri uri,
     String rawCookie, {
     int? expectedEpoch,
+    bool? secure,
   }) {
     final trimmed = rawCookie.trim();
     if (sourceId.isEmpty || trimmed.isEmpty) return;
@@ -191,6 +195,7 @@ class SourceCookieStore {
       return;
     }
     final now = _clock();
+    final effectiveSecure = secure ?? (uri.scheme.toLowerCase() == 'https');
 
     // Detect if rawCookie carries cookie attributes (Set-Cookie style)
     final hasAttributes = RegExp(
@@ -204,6 +209,7 @@ class SourceCookieStore {
         raw: trimmed,
         origin: CookieOrigin.script,
         now: now,
+        forceSecure: effectiveSecure,
       );
       if (parsed != null) {
         _upsertRuntimeCookie(parsed, now);
@@ -228,7 +234,7 @@ class SourceCookieStore {
           domain: host,
           hostOnly: true,
           path: '/',
-          secure: false,
+          secure: effectiveSecure,
           origin: CookieOrigin.script,
         ),
         now,
@@ -344,6 +350,7 @@ class SourceCookieStore {
     required String raw,
     required CookieOrigin origin,
     required DateTime now,
+    bool forceSecure = false,
   }) {
     final segments = raw.split(';');
     if (segments.isEmpty) return null;
@@ -361,7 +368,7 @@ class SourceCookieStore {
     var domain = responseHost;
     var hostOnly = true;
     var path = _defaultPath(responseUri.path);
-    var secure = false;
+    var secure = forceSecure;
     DateTime? expiresAt;
     var explicitlyExpired = false;
 

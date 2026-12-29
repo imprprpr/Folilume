@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../models/book_source.dart';
+import 'source_auth_policy.dart';
 import 'source_cookie_store.dart';
 import 'source_identity.dart';
 import 'user_agent_resolver.dart';
@@ -134,8 +135,26 @@ class ImageRequestHeaders {
       }
     }
 
-    // 6. Domain/path/expiry-scoped Cookie & same-host Basic Auth (N3/N5).
+    // 6. Domain/path/expiry-scoped Cookie & shared auth-policy Basic Auth (N3/N5/B · P1-03).
     if (source != null) {
+      final authMode = SourceAuthPolicy.authModeFor(source);
+      // Session-login sources must never leak Basic Authorization via fallback
+      // or stale snapshot headers, and must never carry credentials across origins.
+      if (authMode == SourceAuthMode.sessionLogin) {
+        final existingAuth = _findHeader(headers, 'authorization');
+        if (existingAuth != null &&
+            existingAuth.toLowerCase().startsWith('basic ')) {
+          headers.removeWhere((k, _) => k.toLowerCase() == 'authorization');
+        }
+        if (!sameOriginHost || imageUri.scheme.toLowerCase() != 'https') {
+          headers.removeWhere(
+            (k, _) =>
+                k.toLowerCase() == 'cookie' ||
+                k.toLowerCase() == 'authorization',
+          );
+        }
+      }
+
       if (_findHeader(headers, 'cookie') == null &&
           imageUri != null &&
           imageUri.host.isNotEmpty) {
@@ -151,7 +170,7 @@ class ImageRequestHeaders {
       }
       if (_findHeader(headers, 'authorization') == null &&
           sameOriginHost &&
-          source.authUsername.trim().isNotEmpty) {
+          SourceAuthPolicy.allowsBasicAuth(source)) {
         final raw = '${source.authUsername.trim()}:${source.authPassword}';
         _putIgnoreCase(
           headers,

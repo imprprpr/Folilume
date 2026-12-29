@@ -1,16 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
+import 'dart:io' hide BytesBuilder;
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
 import '../models/book_source.dart';
 import '../parsers/media_format_utils.dart';
+import 'adapters/book_payload_validator.dart';
+import 'adapters/zlibrary_source_adapter.dart';
 import 'image_request_headers.dart';
 import 'manga_source_engine.dart';
 import 'request_scheduler.dart';
+import 'source_auth_policy.dart';
 import 'source_cookie_store.dart';
-import 'source_identity.dart';
 import 'user_agent_resolver.dart';
 
 /// Raw HTTP snapshot returned by [BookSourceService.fetchRawForDiagnostics]
@@ -55,6 +58,7 @@ class DiagnosticImageProbe {
 /// - Gutendex (Project Gutenberg public-domain JSON API)
 /// - OPDS 1.2 Atom XML catalogs (Calibre, Kavita, Komga, Standard Ebooks, etc.)
 /// - User-defined custom JSON book source rules
+/// - Isolated specialized adapters under `lib/core/sources/adapters/`
 class BookSourceService {
   BookSourceService({
     http.Client? client,
@@ -63,6 +67,9 @@ class BookSourceService {
     SourceCookieStore? cookieStore,
     SourceRequestScheduler? scheduler,
     Future<bool> Function()? ensureNetworkAllowed,
+    bool Function(String sourceId)? hasPersistedSource,
+    bool Function(String sourceId, String expectedAccountKey)?
+        isSessionScopeValid,
   }) : _client = client ?? http.Client(),
        _globalUserAgentProvider = globalUserAgentProvider,
        _cookieStore = cookieStore ?? SourceCookieStore(),
@@ -73,7 +80,14 @@ class BookSourceService {
            MangaSourceEngine(
              globalUserAgentProvider: globalUserAgentProvider,
              ensureNetworkAllowed: ensureNetworkAllowed,
-           );
+           ) {
+    _zLibraryAdapter = ZLibrarySourceAdapter(
+      cookieStore: _cookieStore,
+      sendRequest: _sendForAdapter,
+      hasPersistedSource: hasPersistedSource,
+      isSessionScopeValid: isSessionScopeValid,
+    );
+  }
 
   final http.Client _client;
   final String Function()? _globalUserAgentProvider;
@@ -81,33 +95,77 @@ class BookSourceService {
   final SourceRequestScheduler _scheduler;
   final Future<bool> Function()? _ensureNetworkAllowed;
   final MangaSourceEngine _mangaEngine;
+  late final ZLibrarySourceAdapter _zLibraryAdapter;
+
+  final Map<String, Set<RequestToken>> _activeTokensBySource =
+      <String, Set<RequestToken>>{};
 
   SourceCookieStore get cookieStore => _cookieStore;
   SourceRequestScheduler get scheduler => _scheduler;
   MangaSourceEngine get mangaEngine => _mangaEngine;
 
-  /// Clears runtime session cookies for [sourceId] without touching manual config.
-  void clearSession(String sourceId) => _cookieStore.clearSession(sourceId);
+  /// Clears runtime session cookies for [sourceId] without touching manual
+  /// config and cancels all in-flight Dart requests bound to [sourceId] so
+  /// stale responses cannot restore sessions or update UI (A · P1-01).
+  void clearSession(String sourceId) {
+    _cookieStore.clearSession(sourceId);
+    cancelRequestsForSource(sourceId, reason: 'session_cleared');
+  }
+
+  /// Cancels all active in-flight Dart requests tracked for [sourceId]
+  /// (e.g. when disabling, deleting, or switching accounts on a source).
+  void cancelRequestsForSource(String sourceId, {String reason = 'source_changed'}) {
+    final trimmed = sourceId.trim();
+    if (trimmed.isEmpty) return;
+    final tokens = _activeTokensBySource.remove(trimmed);
+    if (tokens == null || tokens.isEmpty) return;
+    for (final token in List<RequestToken>.from(tokens)) {
+      token.cancel(reason: reason);
+    }
+  }
+
+  Future<T> _trackSourceToken<T>(
+    String? sourceId,
+    RequestToken token,
+    Future<T> Function() body,
+  ) async {
+    final key = sourceId?.trim() ?? '';
+    if (key.isEmpty) return body();
+    final set = _activeTokensBySource.putIfAbsent(key, () => <RequestToken>{});
+    set.add(token);
+    try {
+      return await body();
+    } finally {
+      final current = _activeTokensBySource[key];
+      current?.remove(token);
+      if (current != null && current.isEmpty) {
+        _activeTokensBySource.remove(key);
+      }
+    }
+  }
 
   @visibleForTesting
   Map<String, String> buildHeadersForTest(
     BookSource? source, {
     Uri? targetUri,
     Map<String, String>? extraHeaders,
+    bool stripSourceCredentials = false,
   }) => _headersForSource(
     source,
     targetUri: targetUri,
     extraHeaders: extraHeaders,
+    stripSourceCredentials: stripSourceCredentials,
   );
 
   Map<String, String> _headersForSource(
     BookSource? source, {
     Uri? targetUri,
     Map<String, String>? extraHeaders,
+    bool stripSourceCredentials = false,
   }) {
     final globalUa = _globalUserAgentProvider?.call() ?? '';
     final resolvedUa = UserAgentResolver.resolve(
-      source: source,
+      source: stripSourceCredentials ? null : source,
       globalDefault: globalUa,
       requestHeaders: extraHeaders,
     );
@@ -115,7 +173,7 @@ class BookSourceService {
       'User-Agent': resolvedUa.value,
       'Accept': 'application/json, application/atom+xml, application/xml, */*',
     };
-    if (source != null) {
+    if (source != null && !stripSourceCredentials) {
       final effectiveUri =
           targetUri ?? Uri.tryParse(source.baseUrl.trim()) ?? Uri();
       if (effectiveUri.host.isNotEmpty) {
@@ -127,8 +185,8 @@ class BookSourceService {
           headers['Cookie'] = cookie;
         }
       }
-      if (source.authUsername.trim().isNotEmpty &&
-          _isSameOriginHost(source.baseUrl, effectiveUri)) {
+      if (SourceAuthPolicy.allowsBasicAuth(source) &&
+          SourceAuthPolicy.allowsSameOriginCredentials(source, effectiveUri)) {
         final raw = '${source.authUsername.trim()}:${source.authPassword}';
         headers['Authorization'] = 'Basic ${base64Encode(utf8.encode(raw))}';
       }
@@ -138,17 +196,20 @@ class BookSourceService {
         final key = entry.key.trim();
         final value = entry.value.trim();
         if (key.isEmpty || value.isEmpty) continue;
-        if (key.toLowerCase() == 'user-agent') continue;
-        headers.removeWhere((k, _) => k.toLowerCase() == key.toLowerCase());
+        final lower = key.toLowerCase();
+        if (lower == 'user-agent') continue;
+        if (stripSourceCredentials &&
+            (lower == 'cookie' ||
+                lower == 'authorization' ||
+                lower == 'origin' ||
+                lower == 'referer')) {
+          continue;
+        }
+        headers.removeWhere((k, _) => k.toLowerCase() == lower);
         headers[key] = value;
       }
     }
     return headers;
-  }
-
-  static bool _isSameOriginHost(String baseUrl, Uri targetUri) {
-    if (!targetUri.hasScheme || targetUri.host.isEmpty) return false;
-    return SourceIdentity.hasSameOriginHost(baseUrl, targetUri.toString());
   }
 
   static bool _isRetryableStatus(int code) =>
@@ -170,13 +231,40 @@ class BookSourceService {
     }
   }
 
+  Future<({http.Response response, Uri finalUri})> _sendForAdapter({
+    required String method,
+    required Uri uri,
+    BookSource? source,
+    Map<String, String>? extraHeaders,
+    String? body,
+    required Duration defaultTimeout,
+    required RequestToken token,
+    required bool allowRetry,
+    required bool followRedirects,
+    required bool stripSourceCredentials,
+    required bool forceSecureCookies,
+    int? expectedSessionEpoch,
+    void Function(Uri nextUri)? onBeforeRedirect,
+    int? maxResponseBytes,
+  }) => _sendWithSessionDetailed(
+    method: method,
+    uri: uri,
+    source: source,
+    extraHeaders: extraHeaders,
+    body: body,
+    timeout: defaultTimeout,
+    token: token,
+    allowRetry: allowRetry,
+    followRedirects: followRedirects,
+    stripSourceCredentials: stripSourceCredentials,
+    forceSecureCookies: forceSecureCookies,
+    expectedSessionEpoch: expectedSessionEpoch,
+    onBeforeRedirect: onBeforeRedirect,
+    maxResponseBytes: maxResponseBytes,
+  );
+
   /// Sends a cancellable GET request while managing redirects and bounded
-  /// transient retries (N3/N4/N6):
-  /// 1. Uses [http.AbortableRequest] tied to [token] so cancelling immediately
-  ///    aborts the underlying socket;
-  /// 2. Enforces remaining deadline budget on every hop;
-  /// 3. Captures `Set-Cookie` per source and strips cross-domain credentials;
-  /// 4. Applies bounded exponential backoff on retryable GET failures (429/5xx).
+  /// transient retries (N3/N4/N6).
   Future<http.Response> _getWithSession(
     Uri uri, {
     BookSource? source,
@@ -203,146 +291,469 @@ class BookSourceService {
     required Duration timeout,
     RequestToken? token,
     bool allowRetry = true,
+    int? maxResponseBytes,
+  }) => _sendWithSessionDetailed(
+    method: 'GET',
+    uri: uri,
+    source: source,
+    extraHeaders: extraHeaders,
+    timeout: timeout,
+    token: token,
+    allowRetry: allowRetry,
+    followRedirects: true,
+    stripSourceCredentials: false,
+    forceSecureCookies: false,
+    maxResponseBytes: maxResponseBytes,
+  );
+
+  /// Unified cancellable, deadline-aware HTTP transport for both GET and POST
+  /// across core [BookSourceService] and all specialized adapters (N3/N4/N6/F):
+  /// 1. Enforces offline mode before every attempt and every redirect hop;
+  /// 2. Uses [http.AbortableRequest] wired to BOTH [RequestToken.onCancelled]
+  ///    and a shared deadline timer so real sockets abort immediately on either
+  ///    cancellation or timeout;
+  /// 3. Shares remaining [RequestToken] deadline across send + chunked stream
+  ///    read + redirects (never granting duplicate fixed timeouts per stage);
+  /// 4. Guards cookie persistence with `expectedEpoch` and optional `forceSecure`;
+  /// 5. Applies bounded exponential backoff on retryable GET failures only.
+  Future<({http.Response response, Uri finalUri})> _sendWithSessionDetailed({
+    required String method,
+    required Uri uri,
+    BookSource? source,
+    Map<String, String>? extraHeaders,
+    String? body,
+    required Duration timeout,
+    RequestToken? token,
+    bool allowRetry = true,
+    bool followRedirects = true,
+    bool stripSourceCredentials = false,
+    bool forceSecureCookies = false,
+    int? expectedSessionEpoch,
+    void Function(Uri nextUri)? onBeforeRedirect,
+    int? maxResponseBytes,
   }) async {
     if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
       throw OfflineModeBlockedException();
     }
     final effectiveToken = token ?? RequestToken(timeout: timeout);
 
-    for (var attempt = 0; ; attempt++) {
-      effectiveToken.throwIfCancelled();
-      effectiveToken.throwIfTimedOut();
+    return _trackSourceToken(source?.id, effectiveToken, () async {
+      for (var attempt = 0; ; attempt++) {
+        effectiveToken.throwIfCancelled();
+        effectiveToken.throwIfTimedOut();
+        if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+          throw OfflineModeBlockedException();
+        }
 
-      try {
-        final detailed = await _getWithRedirectsOnce(
-          uri,
-          source: source,
-          extraHeaders: extraHeaders,
-          defaultTimeout: timeout,
-          token: effectiveToken,
-        );
-        final response = detailed.response;
+        try {
+          final detailed = await _sendWithRedirectsOnce(
+            method: method,
+            uri: uri,
+            source: source,
+            extraHeaders: extraHeaders,
+            body: body,
+            defaultTimeout: timeout,
+            token: effectiveToken,
+            followRedirects: followRedirects,
+            stripSourceCredentials: stripSourceCredentials,
+            forceSecureCookies: forceSecureCookies,
+            expectedSessionEpoch: expectedSessionEpoch,
+            onBeforeRedirect: onBeforeRedirect,
+            maxResponseBytes: maxResponseBytes,
+          );
+          final response = detailed.response;
 
-        if (allowRetry && _isRetryableStatus(response.statusCode)) {
-          final delay = _scheduler.computeRetryDelay(
-            attemptIndex: attempt,
-            token: effectiveToken,
-            retryAfter: _parseRetryAfter(response.headers['retry-after']),
-          );
-          if (delay != null) {
-            _scheduler.recordRetry();
-            await effectiveToken.sleep(delay);
-            continue;
+          if (allowRetry &&
+              method == 'GET' &&
+              _isRetryableStatus(response.statusCode)) {
+            final delay = _scheduler.computeRetryDelay(
+              attemptIndex: attempt,
+              token: effectiveToken,
+              retryAfter: _parseRetryAfter(response.headers['retry-after']),
+            );
+            if (delay != null) {
+              _scheduler.recordRetry();
+              await effectiveToken.sleep(delay);
+              continue;
+            }
           }
-        }
-        return detailed;
-      } on RequestCancelledException {
-        rethrow;
-      } on http.RequestAbortedException {
-        throw RequestCancelledException(
-          taskId: effectiveToken.taskId,
-          reason: effectiveToken.cancelReason,
-        );
-      } catch (e) {
-        if (effectiveToken.isCancelled) {
-          throw RequestCancelledException(
-            taskId: effectiveToken.taskId,
-            reason: effectiveToken.cancelReason,
-          );
-        }
-        final isTransient =
-            e is SocketException ||
-            e is HttpException ||
-            e is http.ClientException;
-        if (allowRetry && isTransient) {
-          final delay = _scheduler.computeRetryDelay(
-            attemptIndex: attempt,
-            token: effectiveToken,
-          );
-          if (delay != null) {
-            _scheduler.recordRetry();
-            await effectiveToken.sleep(delay);
-            continue;
+          return detailed;
+        } on RequestCancelledException {
+          rethrow;
+        } on TimeoutException {
+          rethrow;
+        } on OfflineModeBlockedException {
+          rethrow;
+        } on SourceSecurityException {
+          rethrow;
+        } on InvalidBookPayloadException {
+          rethrow;
+        } on http.RequestAbortedException {
+          if (effectiveToken.isCancelled) {
+            throw RequestCancelledException(
+              taskId: effectiveToken.taskId,
+              reason: effectiveToken.cancelReason,
+            );
           }
+          throw TimeoutException('请求已超过剩余预算时间');
+        } catch (e) {
+          if (effectiveToken.isCancelled) {
+            throw RequestCancelledException(
+              taskId: effectiveToken.taskId,
+              reason: effectiveToken.cancelReason,
+            );
+          }
+          final isTransient =
+              e is SocketException ||
+              e is HttpException ||
+              e is http.ClientException;
+          if (allowRetry && method == 'GET' && isTransient) {
+            final delay = _scheduler.computeRetryDelay(
+              attemptIndex: attempt,
+              token: effectiveToken,
+            );
+            if (delay != null) {
+              _scheduler.recordRetry();
+              await effectiveToken.sleep(delay);
+              continue;
+            }
+          }
+          rethrow;
         }
-        rethrow;
       }
-    }
+    });
   }
 
-  Future<({http.Response response, Uri finalUri})> _getWithRedirectsOnce(
-    Uri uri, {
+  static Duration _requireBudget(RequestToken token, Duration cap) {
+    final rem = token.remainingTimeout;
+    if (rem == null) return cap;
+    if (rem <= Duration.zero) {
+      throw TimeoutException('请求已超过剩余预算时间');
+    }
+    return rem < cap ? rem : cap;
+  }
+
+  Future<({http.Response response, Uri finalUri})> _sendWithRedirectsOnce({
+    required String method,
+    required Uri uri,
     BookSource? source,
     Map<String, String>? extraHeaders,
+    String? body,
     required Duration defaultTimeout,
     required RequestToken token,
+    required bool followRedirects,
+    required bool stripSourceCredentials,
+    required bool forceSecureCookies,
+    int? expectedSessionEpoch,
+    void Function(Uri nextUri)? onBeforeRedirect,
+    int? maxResponseBytes,
   }) async {
     var currentUri = uri;
+    var currentMethod = method;
+    var currentBody = body;
+    var currentStripCreds = stripSourceCredentials;
     const maxRedirects = 5;
 
     for (var hop = 0; hop <= maxRedirects; hop++) {
       token.throwIfCancelled();
-      final rem = token.remainingTimeout;
-      if (rem != null && rem <= Duration.zero) {
-        throw TimeoutException('请求已超过剩余预算时间');
+      if (_ensureNetworkAllowed != null && !(await _ensureNetworkAllowed())) {
+        throw OfflineModeBlockedException();
       }
-      final hopTimeout = rem != null && rem < defaultTimeout
-          ? rem
-          : defaultTimeout;
+      final sendBudget = _requireBudget(token, defaultTimeout);
 
-      final request = http.AbortableRequest(
-        'GET',
-        currentUri,
-        abortTrigger: token.onCancelled,
-      )
-        ..followRedirects = false
-        ..headers.addAll(
-          _headersForSource(
-            source,
-            targetUri: currentUri,
-            extraHeaders: extraHeaders,
-          ),
+      final hopAbort = Completer<void>();
+      var timedOutByTimer = false;
+      void onTokenCancel() {
+        if (!hopAbort.isCompleted) hopAbort.complete();
+      }
+
+      token.addOnCancel(onTokenCancel);
+      final deadlineTimer = Timer(sendBudget, () {
+        timedOutByTimer = true;
+        if (!hopAbort.isCompleted) hopAbort.complete();
+      });
+
+      try {
+        final request =
+            http.AbortableRequest(
+                currentMethod,
+                currentUri,
+                abortTrigger: hopAbort.future,
+              )
+              ..followRedirects = false
+              ..headers.addAll(
+                _headersForSource(
+                  source,
+                  targetUri: currentUri,
+                  extraHeaders: extraHeaders,
+                  stripSourceCredentials: currentStripCreds,
+                ),
+              );
+        if (currentBody != null) {
+          request.body = currentBody;
+        }
+
+        final startEpoch =
+            expectedSessionEpoch ??
+            (source != null ? _cookieStore.sessionEpoch(source.id) : null);
+
+        final streamed = await _raceAbortOrTimeout(
+          _client.send(request),
+          token: token,
+          timeout: sendBudget,
+          isTimedOut: () => timedOutByTimer,
         );
 
-      final startEpoch = source != null
-          ? _cookieStore.sessionEpoch(source.id)
-          : null;
-      final streamed = await _client.send(request).timeout(hopTimeout);
-      final response = await http.Response.fromStream(
-        streamed,
-      ).timeout(hopTimeout);
-      token.throwIfCancelled();
+        final streamBudget = _requireBudget(token, defaultTimeout);
+        final responseBytes = await _readStreamBytesBounded(
+          streamed,
+          token: token,
+          timeout: streamBudget,
+          maxBytes: maxResponseBytes,
+        );
+        final response = http.Response.bytes(
+          responseBytes,
+          streamed.statusCode,
+          request: streamed.request,
+          headers: streamed.headers,
+          isRedirect: streamed.isRedirect,
+          persistentConnection: streamed.persistentConnection,
+          reasonPhrase: streamed.reasonPhrase,
+        );
 
-      if (source != null) {
-        final rawSetCookie = response.headers['set-cookie'];
-        if (rawSetCookie != null && rawSetCookie.isNotEmpty) {
-          _cookieStore.saveFromSetCookieHeaders(
-            source.id,
-            currentUri,
-            SourceCookieStore.splitSetCookieHeader(rawSetCookie),
-            expectedEpoch: startEpoch,
+        token.throwIfCancelled();
+        token.throwIfTimedOut();
+
+        if (source != null && !currentStripCreds) {
+          final rawSetCookie = response.headers['set-cookie'];
+          if (rawSetCookie != null && rawSetCookie.isNotEmpty) {
+            _cookieStore.saveFromSetCookieHeaders(
+              source.id,
+              currentUri,
+              SourceCookieStore.splitSetCookieHeader(rawSetCookie),
+              expectedEpoch: startEpoch,
+              forceSecure: forceSecureCookies,
+            );
+          }
+        }
+
+        final isRedirect =
+            response.statusCode == 301 ||
+            response.statusCode == 302 ||
+            response.statusCode == 303 ||
+            response.statusCode == 307 ||
+            response.statusCode == 308;
+        final location = response.headers['location']?.trim();
+        if (followRedirects &&
+            isRedirect &&
+            location != null &&
+            location.isNotEmpty &&
+            hop < maxRedirects) {
+          final nextUri = currentUri.resolve(location);
+          onBeforeRedirect?.call(nextUri);
+          // If a redirect moves away from the source's origin, strip all
+          // source credentials on subsequent hops.
+          if (source != null &&
+              !SourceAuthPolicy.allowsSameOriginCredentials(source, nextUri)) {
+            currentStripCreds = true;
+          }
+          if (response.statusCode == 303 ||
+              ((response.statusCode == 301 || response.statusCode == 302) &&
+                  currentMethod == 'POST')) {
+            currentMethod = 'GET';
+            currentBody = null;
+          }
+          currentUri = nextUri;
+          continue;
+        }
+        return (response: response, finalUri: currentUri);
+      } on http.RequestAbortedException {
+        if (token.isCancelled) {
+          throw RequestCancelledException(
+            taskId: token.taskId,
+            reason: token.cancelReason,
           );
         }
+        if (timedOutByTimer || token.remainingTimeout == Duration.zero) {
+          throw TimeoutException('请求已超过剩余预算时间');
+        }
+        rethrow;
+      } finally {
+        deadlineTimer.cancel();
+        token.removeOnCancel(onTokenCancel);
       }
-
-      final isRedirect =
-          response.statusCode == 301 ||
-          response.statusCode == 302 ||
-          response.statusCode == 303 ||
-          response.statusCode == 307 ||
-          response.statusCode == 308;
-      final location = response.headers['location']?.trim();
-      if (isRedirect &&
-          location != null &&
-          location.isNotEmpty &&
-          hop < maxRedirects) {
-        currentUri = currentUri.resolve(location);
-        continue;
-      }
-      return (response: response, finalUri: currentUri);
     }
 
     throw Exception('重定向次数过多');
+  }
+
+  /// Races [future] against [token.onCancelled] and [timeout] so even clients
+  /// that do not natively honor [AbortableRequest.abortTrigger] (such as
+  /// [MockClient]) terminate immediately on cancellation or timeout (F · P2-02).
+  Future<T> _raceAbortOrTimeout<T>(
+    Future<T> future, {
+    required RequestToken token,
+    required Duration timeout,
+    required bool Function() isTimedOut,
+  }) async {
+    token.throwIfCancelled();
+    if (timeout <= Duration.zero) {
+      throw TimeoutException('请求已超过剩余预算时间');
+    }
+
+    final completer = Completer<T>();
+    void onCancel() {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          RequestCancelledException(
+            taskId: token.taskId,
+            reason: token.cancelReason,
+          ),
+        );
+      }
+    }
+
+    token.addOnCancel(onCancel);
+    final timer = Timer(timeout, () {
+      if (!completer.isCompleted) {
+        completer.completeError(TimeoutException('请求已超过剩余预算时间'));
+      }
+    });
+
+    future.then(
+      (value) {
+        if (!completer.isCompleted) {
+          completer.complete(value);
+        }
+      },
+      onError: (Object err, StackTrace st) {
+        if (!completer.isCompleted) {
+          if (err is http.RequestAbortedException &&
+              isTimedOut() &&
+              !token.isCancelled) {
+            completer.completeError(TimeoutException('请求已超过剩余预算时间'), st);
+          } else {
+            completer.completeError(err, st);
+          }
+        }
+      },
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      timer.cancel();
+      token.removeOnCancel(onCancel);
+    }
+  }
+
+  /// Reads response body chunks while enforcing cooperative cancellation,
+  /// remaining deadline budget, and maximum allowed byte size on every chunk.
+  Future<Uint8List> _readStreamBytesBounded(
+    http.StreamedResponse streamed, {
+    required RequestToken token,
+    required Duration timeout,
+    int? maxBytes,
+  }) async {
+    token.throwIfCancelled();
+    if (timeout <= Duration.zero) {
+      throw TimeoutException('响应流读取超过剩余预算时间');
+    }
+    final declaredLength = streamed.contentLength;
+    if (maxBytes != null &&
+        declaredLength != null &&
+        declaredLength > maxBytes) {
+      throw InvalidBookPayloadException(
+        '下载文件体积超出允许上限（$declaredLength 字节）',
+      );
+    }
+
+    final builder = BytesBuilder(copy: false);
+    final completer = Completer<Uint8List>();
+    StreamSubscription<List<int>>? sub;
+
+    void finishError(Object err, [StackTrace? st]) {
+      if (!completer.isCompleted) {
+        completer.completeError(err, st);
+      }
+      final s = sub;
+      sub = null;
+      if (s != null) {
+        unawaited(s.cancel());
+      }
+    }
+
+    void onCancel() {
+      finishError(
+        RequestCancelledException(
+          taskId: token.taskId,
+          reason: token.cancelReason,
+        ),
+      );
+    }
+
+    token.addOnCancel(onCancel);
+    final timer = Timer(timeout, () {
+      finishError(TimeoutException('响应流读取超过剩余预算时间'));
+    });
+
+    sub = streamed.stream.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        if (token.isCancelled) {
+          onCancel();
+          return;
+        }
+        if (token.remainingTimeout == Duration.zero) {
+          finishError(TimeoutException('响应流读取超过剩余预算时间'));
+          return;
+        }
+        if (maxBytes != null && builder.length + chunk.length > maxBytes) {
+          finishError(
+            InvalidBookPayloadException(
+              '下载文件体积超出允许上限（>$maxBytes 字节）',
+            ),
+          );
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: (Object err, StackTrace st) {
+        if (err is http.RequestAbortedException) {
+          if (token.isCancelled) {
+            finishError(
+              RequestCancelledException(
+                taskId: token.taskId,
+                reason: token.cancelReason,
+              ),
+              st,
+            );
+          } else {
+            finishError(TimeoutException('响应流读取超过剩余预算时间'), st);
+          }
+          return;
+        }
+        finishError(err, st);
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.complete(builder.takeBytes());
+        }
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      return await completer.future;
+    } finally {
+      timer.cancel();
+      token.removeOnCancel(onCancel);
+      final s = sub;
+      sub = null;
+      if (s != null) {
+        unawaited(s.cancel());
+      }
+    }
   }
 
   /// Fetches raw status, content-type, and body bytes for N7 diagnostics
@@ -393,27 +804,34 @@ class BookSourceService {
     effectiveToken.throwIfCancelled();
     effectiveToken.throwIfTimedOut();
     final uri = Uri.parse(resolved.url);
-    final rem = effectiveToken.remainingTimeout;
-    final hopTimeout = rem != null && rem < timeout ? rem : timeout;
+    final hopTimeout = _requireBudget(effectiveToken, timeout);
 
-    final request = http.AbortableRequest(
-      'GET',
-      uri,
-      abortTrigger: effectiveToken.onCancelled,
-    )
-      ..followRedirects = true
-      ..headers.addAll(resolved.headers);
+    final request =
+        http.AbortableRequest(
+            'GET',
+            uri,
+            abortTrigger: effectiveToken.onCancelled,
+          )
+          ..followRedirects = true
+          ..headers.addAll(resolved.headers);
 
     try {
-      final streamed = await _client.send(request).timeout(hopTimeout);
-      final response = await http.Response.fromStream(
+      final streamed = await _raceAbortOrTimeout(
+        _client.send(request),
+        token: effectiveToken,
+        timeout: hopTimeout,
+        isTimedOut: () => effectiveToken.remainingTimeout == Duration.zero,
+      );
+      final streamBudget = _requireBudget(effectiveToken, timeout);
+      final bytes = await _readStreamBytesBounded(
         streamed,
-      ).timeout(hopTimeout);
+        token: effectiveToken,
+        timeout: streamBudget,
+      );
       effectiveToken.throwIfCancelled();
-      final bytes = response.bodyBytes;
       return DiagnosticImageProbe(
-        statusCode: response.statusCode,
-        contentType: response.headers['content-type'] ?? '',
+        statusCode: streamed.statusCode,
+        contentType: streamed.headers['content-type'] ?? '',
         byteLength: bytes.length,
         looksLikeImage: MediaFormatUtils.isLikelyImageBytes(bytes),
       );
@@ -466,6 +884,22 @@ class BookSourceService {
       }).toList();
     }
 
+    if (SourceAuthPolicy.isZLibrarySource(source)) {
+      final effectiveToken =
+          token ?? RequestToken(timeout: const Duration(seconds: 30));
+      return _scheduler.run(
+        sourceId: source.id,
+        priority: priority,
+        rateLimited: source.rateLimitDownload,
+        token: effectiveToken,
+        action: () => _zLibraryAdapter.searchOrBrowse(
+          source,
+          query: trimmed,
+          token: effectiveToken,
+        ),
+      );
+    }
+
     final targetUrl = trimmed.isEmpty
         ? source.baseUrl
         : source.searchUrlTemplate.replaceAll(
@@ -512,23 +946,50 @@ class BookSourceService {
     BookSource? source,
     Map<String, String>? requestHeaders,
     RequestToken? token,
+    String? expectedExtension,
   }) async {
+    final effectiveToken =
+        token ?? RequestToken(timeout: const Duration(seconds: 45));
     return _scheduler.run(
       sourceId: source?.id ?? '_download',
       priority: RequestPriority.interactive,
       rateLimited: source?.rateLimitDownload ?? false,
-      token: token,
+      token: effectiveToken,
       action: () async {
-        final response = await _getWithSession(
-          Uri.parse(url),
+        if (source != null && SourceAuthPolicy.isZLibrarySource(source)) {
+          return _zLibraryAdapter.downloadBytes(
+            url,
+            source: source,
+            token: effectiveToken,
+            expectedExtension: expectedExtension,
+          );
+        }
+        final uri = Uri.parse(url);
+        final detailed = await _getWithSessionDetailed(
+          uri,
           source: source,
           extraHeaders: requestHeaders,
           timeout: const Duration(seconds: 45),
-          token: token,
+          token: effectiveToken,
+          maxResponseBytes: BookPayloadValidator.defaultMaxBytes,
         );
+        final response = detailed.response;
         if (response.statusCode < 200 || response.statusCode >= 300) {
           throw Exception('下载失败 (HTTP ${response.statusCode})');
         }
+        BookPayloadValidator.validate(
+          bytes: response.bodyBytes,
+          statusCode: response.statusCode,
+          contentType: response.headers['content-type'] ?? '',
+          expectedExtension:
+              expectedExtension ??
+              _extractExtensionFromUri(detailed.finalUri) ??
+              _extractExtensionFromUri(uri),
+          contentDisposition: response.headers['content-disposition'],
+          declaredContentLength: int.tryParse(
+            response.headers['content-length'] ?? '',
+          ),
+        );
         return response.bodyBytes;
       },
     );
@@ -542,18 +1003,54 @@ class BookSourceService {
   }) async {
     if (url == null || url.trim().isEmpty) return null;
     try {
-      final response = await _getWithSession(
-        Uri.parse(url),
-        source: source,
+      final uri = Uri.parse(url);
+      final isSessionSource = SourceAuthPolicy.isZLibrarySource(source);
+      final stripCreds =
+          source != null &&
+          isSessionSource &&
+          !SourceAuthPolicy.allowsSameOriginCredentials(source, uri);
+      final detailed = await _sendWithSessionDetailed(
+        method: 'GET',
+        uri: uri,
+        source: stripCreds ? null : source,
         extraHeaders: requestHeaders,
         timeout: const Duration(seconds: 12),
         token: token,
         allowRetry: false,
+        followRedirects: true,
+        stripSourceCredentials: stripCreds,
+        forceSecureCookies: isSessionSource && !stripCreds,
       );
-      if (response.statusCode >= 200 && response.statusCode < 300) {
-        return response.bodyBytes;
+      if (detailed.response.statusCode >= 200 &&
+          detailed.response.statusCode < 300) {
+        return detailed.response.bodyBytes;
       }
     } catch (_) {}
+    return null;
+  }
+
+  static String? _extractExtensionFromUri(Uri uri) {
+    final lower = uri.path.toLowerCase();
+    for (final ext in const [
+      'epub',
+      'azw3',
+      'mobi',
+      'azw',
+      'pdf',
+      'docx',
+      'cbz',
+      'cbr',
+      'cb7',
+      'cbt',
+      'zip',
+      'txt',
+      'fb2',
+      'md',
+      'html',
+      'rtf',
+    ]) {
+      if (lower.endsWith('.$ext')) return ext;
+    }
     return null;
   }
 
@@ -601,8 +1098,8 @@ class BookSourceService {
           .where((s) => s.isNotEmpty)
           .toList();
 
-      final coverUrl = formats['image/jpeg']?.toString() ??
-          formats['image/png']?.toString();
+      final coverUrl =
+          formats['image/jpeg']?.toString() ?? formats['image/png']?.toString();
       final subjects = (item['subjects'] as List<dynamic>? ?? const [])
           .map((e) => e.toString())
           .take(2)
@@ -643,19 +1140,23 @@ class BookSourceService {
       final title = _firstChildText(entry, 'title') ?? '未命名书籍';
       final id = _firstChildText(entry, 'id') ?? title;
       final summary =
-          _firstChildText(entry, 'summary') ?? _firstChildText(entry, 'content') ?? '';
+          _firstChildText(entry, 'summary') ??
+          _firstChildText(entry, 'content') ??
+          '';
 
       final authorEl = entry.childElements
           .cast<XmlElement?>()
           .firstWhere((e) => e?.name.local == 'author', orElse: () => null);
-      final author =
-          authorEl != null ? (_firstChildText(authorEl, 'name') ?? '未知作者') : '未知作者';
+      final author = authorEl != null
+          ? (_firstChildText(authorEl, 'name') ?? '未知作者')
+          : '未知作者';
 
       String? downloadUrl;
       var ext = 'epub';
       String? coverUrl;
 
-      for (final link in entry.childElements.where((e) => e.name.local == 'link')) {
+      for (final link
+          in entry.childElements.where((e) => e.name.local == 'link')) {
         final rel = (link.getAttribute('rel') ?? '').toLowerCase();
         final type = (link.getAttribute('type') ?? '').toLowerCase();
         final rawHref = link.getAttribute('href') ?? '';
@@ -711,7 +1212,8 @@ class BookSourceService {
             downloadUrl = resolved;
             ext = 'cbt';
           } else if (downloadUrl == null &&
-              (type.contains('wordprocessingml') || lowerUrl.endsWith('.docx'))) {
+              (type.contains('wordprocessingml') ||
+                  lowerUrl.endsWith('.docx'))) {
             downloadUrl = resolved;
             ext = 'docx';
           } else if (downloadUrl == null &&
