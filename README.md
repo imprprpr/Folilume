@@ -161,7 +161,7 @@ Folilume/
 
 前往 [GitHub Releases](https://github.com/imprprpr/Folilume/releases/latest) 下载最新安装包：
 
-- [Folilume-v1.7.3+18.apk](https://github.com/imprprpr/Folilume/releases/download/v1.7.3/Folilume-v1.7.3%2B18.apk) 支持 arm64-v8a、armeabi-v7a 和 x86_64。升级前建议先导出整库备份。
+- [Folilume-v1.7.4+19.apk](https://github.com/imprprpr/Folilume/releases/download/v1.7.4/Folilume-v1.7.4%2B19.apk) 支持 arm64-v8a、armeabi-v7a 和 x86_64。升级前建议先导出整库备份。
 - 校验文件：`SHA256SUMS.txt`
 
 ### 方式二：从源码本地运行与测试
@@ -212,6 +212,9 @@ flutter test --no-pub -r expanded test/benchmarks/v160_baseline_bench_test.dart
 
 ### v1.7.4+19
 
+- 删除书源后阻止旧搜索结果继续下载。删除保存失败时恢复书源可用性。
+- 修复图片跨站重定向时转发自定义凭据的问题，并在文件最终写入前再次确认任务仍有效。
+- 将 ZIP 校验移到后台，检查 EPUB 阅读顺序中的必需章节，兼容较大章节。
 - 将特殊会话书源（Z-Library eAPI）独立拆分至 `lib/core/sources/adapters/`，并抽出与封面加载共用的无副作用识别及认证策略 `SourceAuthPolicy`。
 - 修复清除会话/切号/停用/删除后迟到登录响应重新写入 Cookie 的会话版本竞态，强制会话 Cookie 仅在 HTTPS 传输且拦截明文 HTTP 登录与降级重定向。
 - 修复封面请求对会话登录源错误派生 Basic Authorization 的问题，同时保留普通 Basic 书源与合法同源会话。
